@@ -390,4 +390,69 @@ describe("CodeIndexOrchestrator telemetry", () => {
     expect(store.deleteCount).toBe(0)
     expect(orchestrator.state).toBe("Error")
   })
+
+  test("resumes a partial store without clearing existing vectors or cache hashes", async () => {
+    let receivedOptions: { resume?: boolean; fresh?: boolean } | undefined
+    const cache = {
+      clears: 0,
+      flushes: 0,
+      async clearCacheFile() {
+        this.clears += 1
+      },
+      async flush() {
+        this.flushes += 1
+      },
+    }
+    class PartialStore extends Store {
+      public bulkBegins = 0
+      public bulkEnds: Array<boolean | undefined> = []
+      async getIndexingState() {
+        return "partial" as const
+      }
+      beginBulkWrite() {
+        this.bulkBegins += 1
+      }
+      async endBulkWrite(opts?: { compact?: boolean }) {
+        this.bulkEnds.push(opts?.compact)
+      }
+    }
+    const store = new PartialStore(false, false)
+    const scanner = {
+      isCancelled: false,
+      async scanDirectory(
+        _dir: string,
+        _onError?: (e: Error) => void,
+        onFilesIndexed?: (n: number) => void,
+        onFileParsed?: () => void,
+        _mode?: string,
+        options?: { resume?: boolean; fresh?: boolean },
+      ) {
+        receivedOptions = options
+        onFileParsed?.()
+        onFilesIndexed?.(1)
+        return { stats: { processed: 1, skipped: 4 }, totalBlockCount: 2 }
+      },
+      cancel() {},
+      updateBatchSegmentThreshold() {},
+    }
+    const orchestrator = new CodeIndexOrchestrator(
+      createConfig(),
+      new CodeIndexStateManager(),
+      "/tmp/ws",
+      cache as unknown as CacheManager,
+      store as unknown as IVectorStore,
+      scanner as unknown as DirectoryScanner,
+      new Watcher() as unknown as IFileWatcher,
+    )
+
+    await orchestrator.startIndexing("background")
+
+    expect(store.clearCount).toBe(0)
+    expect(cache.clears).toBe(0)
+    expect(receivedOptions).toEqual({ resume: true, fresh: false })
+    expect(store.bulkBegins).toBe(1)
+    expect(store.bulkEnds).toEqual([true])
+    expect(store.completeCount).toBe(1)
+    expect(orchestrator.state).toBe("Indexed")
+  })
 })

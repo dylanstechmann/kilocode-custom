@@ -96,7 +96,9 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
       // kilocode_change start
       if (result.changed) {
         yield* bridge.run(
-          disposeAllInstancesAndEmitGlobalDisposed({ swallowErrors: true }).pipe(Effect.catchCause(() => Effect.void)),
+          disposeAllInstancesAndEmitGlobalDisposed({ swallowErrors: true, reason: "config" }).pipe(
+            Effect.catchCause(() => Effect.void),
+          ),
         )
       }
       // kilocode_change end

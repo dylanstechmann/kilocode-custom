@@ -251,7 +251,7 @@ export namespace IndexingWorker {
               if (message.ok && message.method === "dispose") return message.value
               throw new Error("Unexpected indexing worker dispose response.")
             }),
-            5000,
+            30_000,
             "Indexing worker reset timed out",
           )
         } catch (err) {

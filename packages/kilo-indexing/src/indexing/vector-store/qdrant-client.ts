@@ -1,7 +1,12 @@
 import { QdrantClient, type Schemas } from "@qdrant/js-client-rest"
 import { createHash } from "crypto"
 import * as path from "path"
-import type { IVectorStore } from "../interfaces/vector-store"
+import type {
+  EndBulkWriteOptions,
+  IndexingStoreState,
+  IVectorStore,
+  UpsertPointsOptions,
+} from "../interfaces/vector-store"
 import type { Payload, VectorStoreSearchResult } from "../interfaces"
 import { DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_SEARCH_MIN_SCORE } from "../constants"
 import { Log } from "../../util/log"
@@ -429,6 +434,10 @@ export class QdrantVectorStore implements IVectorStore {
     }
   }
 
+  beginBulkWrite(): void {}
+
+  async endBulkWrite(_options?: EndBulkWriteOptions): Promise<void> {}
+
   /**
    * Upserts points into the vector store
    * @param points Array of points to upsert
@@ -439,6 +448,7 @@ export class QdrantVectorStore implements IVectorStore {
       vector: number[]
       payload: Record<string, any>
     }>,
+    _options?: UpsertPointsOptions,
   ): Promise<void> {
     try {
       const processedPoints = points.map((point) => {
@@ -674,45 +684,55 @@ export class QdrantVectorStore implements IVectorStore {
     return collectionInfo !== null
   }
 
-  /**
-   * Checks if the collection exists and has indexed points
-   * @returns Promise resolving to boolean indicating if the collection exists and has points
-   */
-  async hasIndexedData(): Promise<boolean> {
+  async getIndexingState(): Promise<IndexingStoreState> {
     try {
       const collectionInfo = await this.client.getCollection(this.collectionName)
-      // Check if the collection has any points indexed
       const pointsCount = collectionInfo.points_count ?? 0
       if (pointsCount === 0) {
         log.info("Qdrant collection has no indexed data", {
           collection: this.collectionName,
           reason: "points_zero",
         })
-        return false
+        return "empty"
       }
 
-      // Check if the indexing completion marker exists
       const payload = await this.getMetadataPayload()
-
-      // If marker exists, use it to determine completion status
       if (payload) {
-        const indexed = payload[KEY.complete] === true
+        if (payload[KEY.complete] === true) {
+          log.info("Qdrant indexing metadata evaluated", {
+            collection: this.collectionName,
+            pointsCount,
+            state: "complete",
+          })
+          return "complete"
+        }
+        const profile = this.getStoredProfile(payload)
+        const compatible = payload[KEY.schema] === SCHEMA && profile !== undefined && this.isProfileMatch(profile)
+        // Metadata itself occupies one point in Qdrant, so more than one point is required for resumable data.
+        const state: IndexingStoreState = compatible && pointsCount > 1 ? "partial" : "empty"
         log.info("Qdrant indexing metadata evaluated", {
           collection: this.collectionName,
           pointsCount,
-          indexed,
+          state,
         })
-        return indexed
+        return state
       }
 
       // Backward compatibility: No marker exists (old index or pre-marker version)
-      // Fall back to old logic - assume complete if collection has points
       log.info("No indexing metadata marker found. Using backward compatibility mode (checking points_count > 0).")
-      return pointsCount > 0
+      return pointsCount > 0 ? "complete" : "empty"
     } catch (error) {
       log.error("Failed to check if collection has data", { error })
       throw error
     }
+  }
+
+  /**
+   * Checks if the collection exists and has indexed points
+   * @returns Promise resolving to boolean indicating if the collection exists and has points
+   */
+  async hasIndexedData(): Promise<boolean> {
+    return (await this.getIndexingState()) === "complete"
   }
 
   /**

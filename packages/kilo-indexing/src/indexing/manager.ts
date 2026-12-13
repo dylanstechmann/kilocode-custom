@@ -675,6 +675,10 @@ export class CodeIndexManager {
           await this._cacheManager.initialize()
         }
         await this._recreateServices()
+        if (!this._disposed && !this.waiting()) {
+          this.emitStart("background")
+          void this._orchestrator?.startIndexing("background")
+        }
       } catch (err) {
         log.error("failed to recreate services on settings change", { err })
         throw err

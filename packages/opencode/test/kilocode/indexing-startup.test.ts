@@ -1387,4 +1387,100 @@ describe("indexing startup degradation", () => {
       init.mockRestore()
     }
   })
+
+  test("preserves running indexing worker across non-indexing global config edits and restarts on indexing edits", async () => {
+    let created = 0
+    let disposed = 0
+    const seenModels: Array<string | undefined> = []
+
+    IndexingWorker.override(() => {
+      created += 1
+      return {
+        async init(input) {
+          seenModels.push(input.modelId)
+          return {
+            state: "In Progress",
+            message: "Scanning workspace...",
+            processedFiles: 5,
+            totalFiles: 100,
+            percent: 5,
+          }
+        },
+        async search() {
+          return []
+        },
+        async dispose() {
+          disposed += 1
+        },
+      }
+    })
+
+    await using tmp = await tmpdir({
+      git: true,
+      init: async (dir) => {
+        const global = path.join(dir, "global")
+        const project = path.join(dir, "project")
+        await fs.mkdir(global, { recursive: true })
+        await fs.mkdir(project, { recursive: true })
+        await Bun.write(path.join(global, "kilo.jsonc"), JSON.stringify(cfg))
+        return { global, project }
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmp.extra.global
+
+    const app = Server.Default().app
+    const headers = { "x-kilo-directory": tmp.extra.project }
+
+    // Initial boot starts indexing worker once
+    const initialStatus = await wait(
+      async () => {
+        const res = await app.request("/indexing/status", { headers })
+        expect(res.status).toBe(200)
+        return res.json()
+      },
+      "In Progress",
+      1_000,
+      "Scanning workspace...",
+    )
+    expect(initialStatus.processedFiles).toBe(5)
+    expect(created).toBe(1)
+    expect(disposed).toBe(0)
+
+    // Non-indexing global config edit (subagent_model + model) MUST NOT retire or recreate the worker
+    const nonIndexing = await app.request("/global/config", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "openai/gpt-5", subagent_model: "anthropic/claude-haiku-4-5" }),
+    })
+    expect(nonIndexing.status).toBe(200)
+    expect(disposed).toBe(0)
+
+    const afterNonIndexing = await app.request("/indexing/status", { headers })
+    expect(afterNonIndexing.status).toBe(200)
+    expect(await afterNonIndexing.json()).toMatchObject({ state: "In Progress", processedFiles: 5 })
+    expect(created).toBe(1)
+    expect(disposed).toBe(0)
+
+    // Indexing config edit (changing embedding model) MUST retire old worker and start a fresh one
+    const indexingEdit = await app.request("/global/config", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ indexing: { ...cfg.indexing, model: "nomic-embed-text" } }),
+    })
+    expect(indexingEdit.status).toBe(200)
+    expect(disposed).toBe(1)
+
+    await wait(
+      async () => {
+        const res = await app.request("/indexing/status", { headers })
+        expect(res.status).toBe(200)
+        return res.json()
+      },
+      "In Progress",
+      1_000,
+      "Scanning workspace...",
+    )
+    expect(created).toBe(2)
+    expect(seenModels.at(-1)).toBe("nomic-embed-text")
+  })
 })

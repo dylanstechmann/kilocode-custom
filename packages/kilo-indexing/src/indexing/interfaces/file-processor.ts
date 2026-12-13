@@ -15,6 +15,13 @@ export interface ICodeParser {
   ): Promise<CodeBlock[]>
 }
 
+export type ScanDirectoryOptions = {
+  /** Resume an interrupted partial scan (deletes potential orphan chunks for uncached files). */
+  resume?: boolean
+  /** Collection was freshly created or cleared before this scan. */
+  fresh?: boolean
+}
+
 export interface IDirectoryScanner {
   scanDirectory(
     directory: string,
@@ -22,6 +29,7 @@ export interface IDirectoryScanner {
     onFilesIndexed?: (indexedCount: number) => void,
     onFileParsed?: () => void,
     mode?: IndexingTelemetryMode,
+    options?: ScanDirectoryOptions,
   ): Promise<{
     stats: {
       processed: number

@@ -105,6 +105,23 @@ describe("loadIgnore", () => {
     expect(ig.watchIgnoreGlobs?.()).toEqual([])
   })
 
+  test("keeps watcher prunes for unrelated subtrees when a nested ignore file uses negation", async () => {
+    await writeFile(path.join(root, ".gitignore"), "/root-only-build/\n")
+    await mkdir(path.join(root, "pkgA"), { recursive: true })
+    await mkdir(path.join(root, "pkgB"), { recursive: true })
+    await writeFile(path.join(root, "pkgA", ".gitignore"), "data/\n!data/keep.ts\n")
+    await writeFile(path.join(root, "pkgB", ".gitignore"), "generated/\n")
+
+    const ig = await loadIgnore(root)
+
+    expect(ig.ignores("pkgB/sub/generated/out.ts")).toBe(true)
+    expect(ig.ignores("root-only-build/out.ts")).toBe(true)
+    const globs = ig.watchIgnoreGlobs?.() ?? []
+    expect(globs).toContain("root-only-build")
+    expect(globs).toContain("pkgB/**/generated")
+    expect(globs.some((g) => g.startsWith("pkgA"))).toBe(false)
+  })
+
   test("lets child ignore files override parent rules with negation", async () => {
     await mkdir(path.join(root, "pkg"), { recursive: true })
     await writeFile(path.join(root, ".gitignore"), "*.ts\n")

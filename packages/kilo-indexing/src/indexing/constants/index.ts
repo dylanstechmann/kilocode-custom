@@ -51,6 +51,10 @@ export const MAX_PENDING_BATCHES = 20 // Maximum number of batches to accumulate
 // so this fires roughly every 20 upserts). LanceDB recommends optimizing after
 // ~20 modifications; keeping the backlog small avoids heavy compactions.
 export const LANCEDB_COMPACT_EVERY_WRITES = 40
+// Safety ceiling during bulk directory scans where per-batch compaction causes
+// O(N^2) rewrites and massive version retention bloat; a single compaction runs
+// when the bulk scan completes via endBulkWrite().
+export const LANCEDB_BULK_COMPACT_EVERY_WRITES = 1_000
 // Grace period before old versions may be pruned. Pruning with a zero-length
 // window (new Date()) installs an auto-cleanup that races concurrent writers and
 // logs "manifest not found"; keep recent versions available for active readers.

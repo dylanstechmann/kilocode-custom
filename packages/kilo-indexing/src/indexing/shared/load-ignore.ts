@@ -108,10 +108,41 @@ const GLOB_META = /[*?![\]{}()]/
 // parcel matches glob entries (those containing `*`) against paths relative to the
 // subscribed root and resolves plain entries to absolute paths, so both the
 // `**/name` / `dir/**/name` globs and the anchored plain forms prune correctly.
+function intersectsSubtree(globPattern: string, negatedDir: string): boolean {
+  if (!negatedDir) return true
+  if (globPattern.startsWith("**/")) return true
+  const base = globPattern.includes("/**/") ? globPattern.split("/**/")[0]! : globPattern
+  return (
+    base === negatedDir ||
+    base.startsWith(`${negatedDir}/`) ||
+    negatedDir.startsWith(`${base}/`)
+  )
+}
+
 function pruneGlobs(entries: Entry[]): string[] {
+  const negatedDirs = new Set<string>()
+  for (const entry of entries) {
+    for (const line of (entry.txt ?? "").split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith("#")) continue
+      if (trimmed.startsWith("!")) {
+        // A root negation can re-include any path in the workspace; skip all prunes.
+        if (!entry.dir) return []
+        negatedDirs.add(entry.dir)
+        break
+      }
+    }
+  }
+
   const result = new Set<string>()
 
   for (const entry of entries) {
+    // Skip emitting prunes for an ignore file whose own directory (or ancestor)
+    // contains a negation rule.
+    if ([...negatedDirs].some((dir) => entry.dir === dir || entry.dir.startsWith(`${dir}/`))) {
+      continue
+    }
+
     // The ignore file's own directory is interpolated raw into the emitted globs.
     // If it contains glob metacharacters (e.g. a Next.js `[slug]` route), that glob
     // would prune the wrong tree — skip emitting for it (shouldIndex() still filters
@@ -123,7 +154,7 @@ function pruneGlobs(entries: Entry[]): string[] {
         continue
       }
       if (trimmed.startsWith("!")) {
-        return []
+        continue
       }
 
       const anchored = trimmed.startsWith("/")
@@ -138,13 +169,20 @@ function pruneGlobs(entries: Entry[]): string[] {
         continue
       }
 
-      if (anchored || body.includes("/")) {
-        // Anchored/pathful: a specific subtree, matched relative to root.
-        result.add(scoped)
-      } else {
-        // Bare name: prune that directory at any depth under its ignore file.
-        result.add(entry.dir ? `${entry.dir}/**/${body}` : `**/${body}`)
+      const candidate =
+        anchored || body.includes("/")
+          ? scoped
+          : entry.dir
+            ? `${entry.dir}/**/${body}`
+            : `**/${body}`
+
+      // Drop any prune glob that could reach into a subtree with a `!` negation rule,
+      // while preserving prunes for all unrelated subtrees.
+      if ([...negatedDirs].some((dir) => intersectsSubtree(candidate, dir))) {
+        continue
       }
+
+      result.add(candidate)
     }
   }
 

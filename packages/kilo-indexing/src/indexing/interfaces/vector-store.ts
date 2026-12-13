@@ -7,6 +7,18 @@ export type PointStruct = {
   payload: Record<string, any>
 }
 
+export type IndexingStoreState = "empty" | "partial" | "complete"
+
+export type UpsertPointsOptions = {
+  /** Skip per-batch delete-by-id when callers already removed stale points or are writing to a fresh collection. */
+  skipDelete?: boolean
+}
+
+export type EndBulkWriteOptions = {
+  /** Whether to run a final compaction/optimization pass (default true; pass false on cancel/shutdown). */
+  compact?: boolean
+}
+
 export interface IVectorStore {
   /**
    * Opens an existing complete store without mutating it.
@@ -23,8 +35,26 @@ export interface IVectorStore {
   /**
    * Upserts points into the vector store
    * @param points Array of points to upsert
+   * @param options Optional write behavior hints
    */
-  upsertPoints(points: PointStruct[]): Promise<void>
+  upsertPoints(points: PointStruct[], options?: UpsertPointsOptions): Promise<void>
+
+  /**
+   * Signals the start of a bulk scan so the store can defer frequent compactions
+   * until the scan finishes.
+   */
+  beginBulkWrite?(): void
+
+  /**
+   * Signals the end of a bulk scan and optionally runs a single compaction pass.
+   */
+  endBulkWrite?(options?: EndBulkWriteOptions): Promise<void>
+
+  /**
+   * Returns whether the store is empty/incompatible, partially populated from an
+   * interrupted scan with matching profile, or complete.
+   */
+  getIndexingState?(): Promise<IndexingStoreState>
 
   /**
    * Searches for similar vectors

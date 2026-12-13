@@ -1,11 +1,17 @@
 import { createHash } from "crypto"
 import * as path from "path"
 import type { Connection, Table, VectorQuery } from "@lancedb/lancedb"
-import type { IVectorStore } from "../interfaces/vector-store"
+import type {
+  EndBulkWriteOptions,
+  IndexingStoreState,
+  IVectorStore,
+  UpsertPointsOptions,
+} from "../interfaces/vector-store"
 import type { Payload, VectorStoreSearchResult } from "../interfaces"
 import {
   DEFAULT_MAX_SEARCH_RESULTS,
   DEFAULT_SEARCH_MIN_SCORE,
+  LANCEDB_BULK_COMPACT_EVERY_WRITES,
   LANCEDB_CLEANUP_RETENTION_MS,
   LANCEDB_COMPACT_EVERY_WRITES,
 } from "../constants"
@@ -64,6 +70,8 @@ export class LanceDBVectorStore implements IVectorStore {
   private readonly metadataTableName = "metadata"
   private lancedbModule: any = null
   private _writesSinceCompact = 0
+  private _bulkDepth = 0
+  private _corruptDetected = false
   private compacting = false
   private compactQueued = false
   private pending: Promise<void> = Promise.resolve()
@@ -200,10 +208,11 @@ export class LanceDBVectorStore implements IVectorStore {
    * @param db The LanceDB connection.
    */
   private async _createVectorTable(db: Connection): Promise<void> {
-    this.table = await native(this.dbPath, () => db.createTable(this.vectorTableName, this._createSampleData()))
-    if (this.table) {
-      await this.table.delete("id = 'sample'")
-    }
+    this.table = await native(this.dbPath, async () => {
+      const table = await db.createTable(this.vectorTableName, this._createSampleData())
+      await table.delete("id = 'sample'")
+      return table
+    })
   }
 
   /**
@@ -220,10 +229,12 @@ export class LanceDBVectorStore implements IVectorStore {
    * @param tableName The name of the table to drop.
    */
   private async _dropTableIfExists(db: Connection, tableName: string): Promise<void> {
-    const tableNames = await db.tableNames()
-    if (tableNames.includes(tableName)) {
-      await db.dropTable(tableName)
-    }
+    await native(this.dbPath, async () => {
+      const tableNames = await db.tableNames()
+      if (tableNames.includes(tableName)) {
+        await db.dropTable(tableName)
+      }
+    })
   }
 
   /**
@@ -252,9 +263,11 @@ export class LanceDBVectorStore implements IVectorStore {
     if (!this.isValidMetadataKey(key)) {
       throw new Error(`Invalid metadata key: ${key}`)
     }
-    const metadataTable = await native(this.dbPath, () => db.openTable(this.metadataTableName))
-    const rows = await metadataTable.query().where(`key = '${key}'`).toArray()
-    return rows.length > 0 ? rows[0].value : undefined
+    return native(this.dbPath, async () => {
+      const metadataTable = await db.openTable(this.metadataTableName)
+      const rows = await metadataTable.query().where(`key = '${key}'`).toArray()
+      return rows.length > 0 ? rows[0].value : undefined
+    })
   }
 
   private async _getStoredEmbeddingProfile(db: Connection): Promise<EmbeddingProfile | undefined> {
@@ -279,25 +292,50 @@ export class LanceDBVectorStore implements IVectorStore {
     )
   }
 
+  private async resetCorruptStore(operation: string, error?: unknown): Promise<void> {
+    this._corruptDetected = false
+    log.warn(`Resetting corrupt LanceDB store after zero-byte error during ${operation}`, {
+      workspacePath: this.workspacePath,
+      dbPath: this.dbPath,
+      error: error instanceof Error ? error.message : error ? String(error) : undefined,
+    })
+    await this.deleteCollection().catch((deleteErr) => {
+      log.warn("Failed to remove corrupt LanceDB directory", {
+        workspacePath: this.workspacePath,
+        dbPath: this.dbPath,
+        error: deleteErr,
+      })
+    })
+  }
+
   async openExisting(): Promise<void> {
     if (!fs.existsSync(this.dbPath)) throw new Error("Baseline LanceDB store does not exist")
 
-    const db = await this.getDb()
-    const tables = await db.tableNames()
-    if (!tables.includes(this.vectorTableName) || !tables.includes(this.metadataTableName)) {
-      throw new Error("Baseline LanceDB store is incomplete")
-    }
+    try {
+      const db = await this.getDb()
+      const tables = await native(this.dbPath, () => db.tableNames())
+      if (!tables.includes(this.vectorTableName) || !tables.includes(this.metadataTableName)) {
+        throw new Error("Baseline LanceDB store is incomplete")
+      }
 
-    const profile = await this._getStoredEmbeddingProfile(db)
-    if (!profile || !this._isEmbeddingProfileMatch(profile)) {
-      throw new Error("Baseline LanceDB embedding profile does not match the worktree")
-    }
+      const profile = await this._getStoredEmbeddingProfile(db)
+      if (!profile || !this._isEmbeddingProfileMatch(profile)) {
+        throw new Error("Baseline LanceDB embedding profile does not match the worktree")
+      }
 
-    const schema = await this._getMetadataValue(db, KEY.schema)
-    if (String(schema) !== SCHEMA) throw new Error("Baseline LanceDB index schema does not match the worktree")
-    const complete = await this._getMetadataValue(db, KEY.complete)
-    if (String(complete) !== "true") throw new Error("Baseline LanceDB index is not complete")
-    this.table = await native(this.dbPath, () => db.openTable(this.vectorTableName))
+      const schema = await this._getMetadataValue(db, KEY.schema)
+      if (String(schema) !== SCHEMA) throw new Error("Baseline LanceDB index schema does not match the worktree")
+      const complete = await this._getMetadataValue(db, KEY.complete)
+      if (String(complete) !== "true") throw new Error("Baseline LanceDB index is not complete")
+      this.table = await native(this.dbPath, () => db.openTable(this.vectorTableName))
+      await native(this.dbPath, () => this.table!.countRows())
+    } catch (error) {
+      if (corrupt(error)) {
+        await this.closeConnect().catch(() => {})
+        throw new Error(`Baseline LanceDB store is corrupt: ${(error as Error).message}`, { cause: error })
+      }
+      throw error
+    }
   }
 
   async initialize(): Promise<boolean> {
@@ -306,10 +344,14 @@ export class LanceDBVectorStore implements IVectorStore {
 
   private async open(recovered = false): Promise<boolean> {
     try {
+      if (this._corruptDetected && !recovered) {
+        await this.resetCorruptStore("initialize")
+        return this.open(true)
+      }
       await this.closeConnect()
       const db = await this.getDb()
 
-      const tableNames = await db.tableNames()
+      const tableNames = await native(this.dbPath, () => db.tableNames())
       const vectorTableExists = tableNames.includes(this.vectorTableName)
       const metadataTableExists = tableNames.includes(this.metadataTableName)
 
@@ -331,7 +373,7 @@ export class LanceDBVectorStore implements IVectorStore {
 
       const storedVectorSize = metadataTableExists ? await this._getStoredVectorSize(db) : null
       const storedSchema = metadataTableExists ? await this._getMetadataValue(db, KEY.schema) : undefined
-      const pointCount = await this.table.countRows()
+      const pointCount = await native(this.dbPath, () => this.table!.countRows())
 
       if (String(storedSchema) !== SCHEMA || storedVectorSize === null || storedVectorSize !== this.vectorSize) {
         needsRecreation = true
@@ -349,7 +391,6 @@ export class LanceDBVectorStore implements IVectorStore {
         await this._dropTableIfExists(db, this.metadataTableName)
         await this._createVectorTable(db)
         await this._createMetadataTable(db)
-        this.optimizeTable()
 
         log.info("LanceDB store reinitialized for embedding profile change", {
           workspacePath: this.workspacePath,
@@ -360,7 +401,6 @@ export class LanceDBVectorStore implements IVectorStore {
 
         return true
       }
-      this.optimizeTable()
       log.info("LanceDB store initialized", {
         workspacePath: this.workspacePath,
         dbPath: this.dbPath,
@@ -374,11 +414,30 @@ export class LanceDBVectorStore implements IVectorStore {
           workspacePath: this.workspacePath,
           dbPath: this.dbPath,
         })
+        this._corruptDetected = false
         await this.deleteCollection()
         return this.open(true)
       }
       log.error("Failed to initialize LanceDB store", { error })
       throw new Error(`Failed to initialize LanceDB store: ${(error as Error).message}`, { cause: error })
+    }
+  }
+
+  beginBulkWrite(): void {
+    this._bulkDepth += 1
+  }
+
+  async endBulkWrite(options?: EndBulkWriteOptions): Promise<void> {
+    this._bulkDepth = Math.max(0, this._bulkDepth - 1)
+    if (this._bulkDepth > 0) return
+    if (options?.compact === false) return
+    if (this._writesSinceCompact > 0) {
+      this._writesSinceCompact = 0
+      this.queueCompact()
+    }
+    for (;;) {
+      await this.pending
+      if (!this.compacting && !this.compactQueued) break
     }
   }
 
@@ -388,9 +447,15 @@ export class LanceDBVectorStore implements IVectorStore {
       vector: number[]
       payload: Record<string, any>
     }>,
+    options?: UpsertPointsOptions,
   ): Promise<void> {
     if (points.length === 0) {
       return
+    }
+
+    if (this._corruptDetected) {
+      await this.resetCorruptStore("upsertPoints")
+      throw new Error("LanceDB store was corrupt and has been reset; retry indexing to rebuild.")
     }
 
     const table = await this.getTable()
@@ -399,6 +464,8 @@ export class LanceDBVectorStore implements IVectorStore {
     if (valids.length === 0) {
       return
     }
+
+    const skipDelete = options?.skipDelete === true
 
     try {
       // Convert points to LanceDB format
@@ -412,16 +479,17 @@ export class LanceDBVectorStore implements IVectorStore {
         endLine: point.payload.endLine,
       }))
 
+      // Always validate point IDs before writing.
+      const existingIds = lanceData.map((d) => d.id)
+      const bad = existingIds.find((id) => !this.isValidId(id))
+      if (bad) {
+        throw new Error(`Invalid point id format: ${bad}`)
+      }
+
       // Serialize the delete+add commit against other stores' native work so
       // concurrent batches cannot race each other or a compaction.
       await native(this.dbPath, async () => {
-        // Delete existing points with same IDs first
-        const existingIds = lanceData.map((d) => d.id)
-        if (existingIds.length > 0) {
-          const bad = existingIds.find((id) => !this.isValidId(id))
-          if (bad) {
-            throw new Error(`Invalid point id format: ${bad}`)
-          }
+        if (!skipDelete && existingIds.length > 0) {
           const escapedIds = existingIds.map((id) => `'${this.escapeSqlString(id)}'`).join(", ")
           const idFilter = `id IN (${escapedIds})`
           await table.delete(idFilter)
@@ -431,10 +499,16 @@ export class LanceDBVectorStore implements IVectorStore {
         await table.add(lanceData)
       })
     } catch (error) {
+      if (corrupt(error)) {
+        await this.resetCorruptStore("upsertPoints", error)
+        throw new Error(`LanceDB store is corrupt and was reset for rebuild: ${(error as Error).message}`, {
+          cause: error,
+        })
+      }
       log.error("Failed to upsert points", { error })
       throw error
     }
-    this.noteWrites(2)
+    this.noteWrites(skipDelete ? 1 : 2)
   }
 
   // Temporary till lancedb implements parameter support
@@ -472,28 +546,38 @@ export class LanceDBVectorStore implements IVectorStore {
     maxResults?: number,
   ): Promise<VectorStoreSearchResult[]> {
     try {
+      if (this._corruptDetected) {
+        await this.resetCorruptStore("search")
+        throw new Error("LanceDB store was corrupt and has been reset; retry indexing to rebuild.")
+      }
       const table = await this.getTable()
       const actualMinScore = minScore ?? DEFAULT_SEARCH_MIN_SCORE
       const actualMaxResults = maxResults ?? DEFAULT_MAX_SEARCH_RESULTS
 
-      // Build filter condition
+      // Build filter condition with directory boundary matching so `proj` does not match `proj-2/foo.ts`.
       let filter = ""
       if (directoryPrefix) {
-        const escapedPrefix = this.escapeSqlLikePattern(directoryPrefix)
-        filter = `\`filePath\` LIKE '${escapedPrefix}%'`
+        const trimmed = directoryPrefix.replace(/^(?:\.[\\/])+/, "").replace(/[\\/]+$/, "")
+        if (trimmed && trimmed !== ".") {
+          const escapedExact = this.escapeSqlString(trimmed)
+          const escapedLike = this.escapeSqlLikePattern(trimmed)
+          filter = `(\`filePath\` = '${escapedExact}' OR \`filePath\` LIKE '${escapedLike}/%' OR \`filePath\` LIKE '${escapedLike}\\\\%')`
+        }
       }
 
-      // Perform vector search with distance range filtering
-      let searchQuery = (await table.search(queryVector)) as VectorQuery
-      if (filter !== "") {
-        searchQuery = searchQuery.where(filter)
-      }
-      searchQuery = searchQuery
-        .distanceType("cosine")
-        .distanceRange(0, 1 - actualMinScore)
-        .limit(actualMaxResults)
+      const list = await native(this.dbPath, async () => {
+        // Perform vector search with distance range filtering
+        let searchQuery = (await table.search(queryVector)) as VectorQuery
+        if (filter !== "") {
+          searchQuery = searchQuery.where(filter)
+        }
+        searchQuery = searchQuery
+          .distanceType("cosine")
+          .distanceRange(0, 1 - actualMinScore)
+          .limit(actualMaxResults)
 
-      const list = await searchQuery.toArray()
+        return searchQuery.toArray()
+      })
       const results = list.map((result: any) => ({
         id: result.id,
         score: 1 - result._distance, // Convert distance to similarity score
@@ -508,6 +592,12 @@ export class LanceDBVectorStore implements IVectorStore {
 
       return results
     } catch (error) {
+      if (corrupt(error)) {
+        await this.resetCorruptStore("search", error)
+        throw new Error(`LanceDB store is corrupt and was reset for rebuild: ${(error as Error).message}`, {
+          cause: error,
+        })
+      }
       log.error("Failed to search points", { error })
       throw error
     }
@@ -562,21 +652,23 @@ export class LanceDBVectorStore implements IVectorStore {
   async clearCollection(): Promise<void> {
     try {
       const table = await this.getTable()
-      // Delete all records from the table
-      await table.delete("true") // Delete all records
+      const db = await this.getDb()
+      await native(this.dbPath, async () => {
+        // Delete all records from the table
+        await table.delete("true") // Delete all records
 
-      // Also clear metadata table
-      try {
-        const db = await this.getDb()
-        const tableNames = await db.tableNames()
+        // Also clear metadata table
+        try {
+          const tableNames = await db.tableNames()
 
-        if (tableNames.includes(this.metadataTableName)) {
-          const metadataTable = await native(this.dbPath, () => db.openTable(this.metadataTableName))
-          await metadataTable.delete("true")
+          if (tableNames.includes(this.metadataTableName)) {
+            const metadataTable = await db.openTable(this.metadataTableName)
+            await metadataTable.delete("true")
+          }
+        } catch (metadataError) {
+          log.warn("Failed to clear metadata table", { error: metadataError })
         }
-      } catch (metadataError) {
-        log.warn("Failed to clear metadata table", { error: metadataError })
-      }
+      })
 
       // Run optimization to clean up disk space after clearing
       await this.optimizeTable()
@@ -589,7 +681,7 @@ export class LanceDBVectorStore implements IVectorStore {
   async collectionExists(): Promise<boolean> {
     try {
       const db = await this.getDb()
-      const tableNames = await db.tableNames()
+      const tableNames = await native(this.dbPath, () => db.tableNames())
       return tableNames.includes(this.vectorTableName)
     } catch (error) {
       return false
@@ -625,7 +717,8 @@ export class LanceDBVectorStore implements IVectorStore {
    */
   private noteWrites(ops: number): void {
     this._writesSinceCompact += ops
-    if (this._writesSinceCompact < LANCEDB_COMPACT_EVERY_WRITES) return
+    const threshold = this._bulkDepth > 0 ? LANCEDB_BULK_COMPACT_EVERY_WRITES : LANCEDB_COMPACT_EVERY_WRITES
+    if (this._writesSinceCompact < threshold) return
     this._writesSinceCompact = 0
     this.queueCompact()
   }
@@ -664,7 +757,73 @@ export class LanceDBVectorStore implements IVectorStore {
         }),
       )
     } catch (error) {
+      if (corrupt(error)) {
+        this._corruptDetected = true
+        log.warn("Detected zero-byte corruption during LanceDB optimization; store will rebuild on next operation", {
+          workspacePath: this.workspacePath,
+          dbPath: this.dbPath,
+          error: (error as Error).message,
+        })
+        return
+      }
       log.error("Failed to optimize table", { error })
+    }
+  }
+
+  /**
+   * Returns whether the collection is empty/incompatible, partially populated
+   * from an interrupted scan with matching profile, or complete.
+   */
+  async getIndexingState(): Promise<IndexingStoreState> {
+    try {
+      if (this._corruptDetected) {
+        await this.resetCorruptStore("getIndexingState")
+        await this.open(true)
+        return "empty"
+      }
+      const db = await this.getDb()
+      const table = await this.getTable()
+      const pointCount = await native(this.dbPath, () => table.countRows())
+      if (pointCount === 0) {
+        log.info("LanceDB has no indexed data", {
+          workspacePath: this.workspacePath,
+          reason: "points_zero",
+        })
+        return "empty"
+      }
+      const rows = await native(this.dbPath, async () => {
+        const metadataTable = await db.openTable(this.metadataTableName)
+        return metadataTable.query().where(`key = '${KEY.complete}'`).toArray()
+      })
+      const complete = rows.length > 0 ? String(rows[0].value) === "true" : false
+      if (complete) {
+        log.info("LanceDB indexing metadata evaluated", {
+          workspacePath: this.workspacePath,
+          pointCount,
+          state: "complete",
+        })
+        return "complete"
+      }
+
+      const storedSchema = await this._getMetadataValue(db, KEY.schema)
+      const storedProfile = await this._getStoredEmbeddingProfile(db)
+      const compatible =
+        String(storedSchema) === SCHEMA && storedProfile !== undefined && this._isEmbeddingProfileMatch(storedProfile)
+      const state: IndexingStoreState = compatible ? "partial" : "empty"
+      log.info("LanceDB indexing metadata evaluated", {
+        workspacePath: this.workspacePath,
+        pointCount,
+        state,
+      })
+      return state
+    } catch (error) {
+      if (corrupt(error)) {
+        await this.resetCorruptStore("getIndexingState", error)
+        await this.open(true)
+        return "empty"
+      }
+      log.error("Failed to check if collection has data", { error })
+      throw error
     }
   }
 
@@ -673,48 +832,36 @@ export class LanceDBVectorStore implements IVectorStore {
    * @returns Promise resolving to boolean indicating if the collection exists and has points
    */
   async hasIndexedData(): Promise<boolean> {
-    try {
-      const db = await this.getDb()
-      const table = await this.getTable()
-      const pointCount = await table.countRows()
-      if (pointCount === 0) {
-        log.info("LanceDB has no indexed data", {
-          workspacePath: this.workspacePath,
-          reason: "points_zero",
-        })
-        return false
-      }
-      const metadataTable = await native(this.dbPath, () => db.openTable(this.metadataTableName))
-      const metadataResults = await metadataTable.query().where(`key = '${KEY.complete}'`).toArray()
-      const indexed = metadataResults.length > 0 ? String(metadataResults[0].value) === "true" : false
-      log.info("LanceDB indexing metadata evaluated", {
-        workspacePath: this.workspacePath,
-        pointCount,
-        indexed,
-      })
-      return indexed
-    } catch (error) {
-      log.error("Failed to check if collection has data", { error })
-      throw error
-    }
+    return (await this.getIndexingState()) === "complete"
   }
 
-  private async _upsertMetadata(metadataTable: Table, key: string, value: unknown): Promise<void> {
-    if (!this.isValidMetadataKey(key)) {
-      throw new Error(`Invalid metadata key: ${key}`)
+  private async _writeMetadataBatch(entries: Array<{ key: string; value: unknown }>): Promise<void> {
+    for (const entry of entries) {
+      if (!this.isValidMetadataKey(entry.key)) {
+        throw new Error(`Invalid metadata key: ${entry.key}`)
+      }
     }
-    await metadataTable.delete(`key = '${key}'`)
+    const db = await this.getDb()
+    const keyList = entries.map((entry) => `'${entry.key}'`).join(", ")
     // All values must be strings to prevent LanceDB from inferring the value column
     // type as number from the first row, which corrupts subsequent string/boolean values.
-    await metadataTable.add([{ key, value: String(value) }])
+    const rows = entries.map((entry) => ({ key: entry.key, value: String(entry.value) }))
+    await native(this.dbPath, async () => {
+      const metadataTable = await db.openTable(this.metadataTableName)
+      await metadataTable.delete(`key IN (${keyList})`)
+      await metadataTable.add(rows)
+    })
   }
 
-  private async _persistEmbeddingProfile(metadataTable: Table): Promise<void> {
-    await this._upsertMetadata(metadataTable, KEY.schema, SCHEMA)
-    await this._upsertMetadata(metadataTable, KEY.provider, this.profile.provider)
-    await this._upsertMetadata(metadataTable, KEY.model, this.profile.modelId)
-    await this._upsertMetadata(metadataTable, KEY.dimension, this.profile.dimension)
-    await this._upsertMetadata(metadataTable, KEY.size, this.vectorSize)
+  private _profileMetadataEntries(complete: "true" | "false"): Array<{ key: string; value: unknown }> {
+    return [
+      { key: KEY.schema, value: SCHEMA },
+      { key: KEY.provider, value: this.profile.provider },
+      { key: KEY.model, value: this.profile.modelId },
+      { key: KEY.dimension, value: this.profile.dimension },
+      { key: KEY.size, value: this.vectorSize },
+      { key: KEY.complete, value: complete },
+    ]
   }
 
   /**
@@ -723,10 +870,7 @@ export class LanceDBVectorStore implements IVectorStore {
    */
   async markIndexingComplete(): Promise<void> {
     try {
-      const db = await this.getDb()
-      const metadataTable = await native(this.dbPath, () => db.openTable(this.metadataTableName))
-      await this._persistEmbeddingProfile(metadataTable)
-      await this._upsertMetadata(metadataTable, KEY.complete, "true")
+      await this._writeMetadataBatch(this._profileMetadataEntries("true"))
       log.info("Marked indexing as complete")
     } catch (error) {
       log.error("Failed to mark indexing as complete", { error })
@@ -740,10 +884,7 @@ export class LanceDBVectorStore implements IVectorStore {
    */
   async markIndexingIncomplete(): Promise<void> {
     try {
-      const db = await this.getDb()
-      const metadataTable = await native(this.dbPath, () => db.openTable(this.metadataTableName))
-      await this._persistEmbeddingProfile(metadataTable)
-      await this._upsertMetadata(metadataTable, KEY.complete, "false")
+      await this._writeMetadataBatch(this._profileMetadataEntries("false"))
       log.info("Marked indexing as incomplete (in progress)")
     } catch (error) {
       log.error("Failed to mark indexing as incomplete", { error })

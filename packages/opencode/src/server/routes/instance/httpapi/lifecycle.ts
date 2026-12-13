@@ -1,4 +1,5 @@
 import { EffectBridge } from "@/effect/bridge"
+import type { DisposeReason } from "@/effect/instance-registry" // kilocode_change
 import type { InstanceContext } from "@/project/instance-context"
 import { InstanceStore } from "@/project/instance-store"
 import { Effect } from "effect"
@@ -8,6 +9,7 @@ type MarkedInstance = {
   ctx: InstanceContext
   store: InstanceStore.Interface
   bridge: EffectBridge.Shape
+  reason?: DisposeReason
 }
 
 // Disposal is requested by an endpoint handler, but must run from the outer
@@ -15,14 +17,14 @@ type MarkedInstance = {
 // object is the stable handoff key between those two phases.
 const disposeAfterResponse = new WeakMap<object, MarkedInstance>()
 
-const mark = (ctx: InstanceContext) =>
+const mark = (ctx: InstanceContext, reason?: DisposeReason) =>
   Effect.gen(function* () {
-    return { ctx, store: yield* InstanceStore.Service, bridge: yield* EffectBridge.make() }
+    return { ctx, store: yield* InstanceStore.Service, bridge: yield* EffectBridge.make(), reason }
   })
 
-export const markInstanceForDisposal = (ctx: InstanceContext) =>
+export const markInstanceForDisposal = (ctx: InstanceContext, reason?: DisposeReason) =>
   Effect.gen(function* () {
-    const marked = yield* mark(ctx)
+    const marked = yield* mark(ctx, reason)
     return yield* HttpEffect.appendPreResponseHandler((request, response) =>
       Effect.sync(() => {
         // The response is sent before disposeMiddleware performs the teardown.
@@ -47,7 +49,7 @@ export const disposeMiddleware: HttpMiddleware.HttpMiddleware = (effect) =>
     const marked = disposeAfterResponse.get(request.source)
     if (!marked) return response
     disposeAfterResponse.delete(request.source)
-    yield* Effect.uninterruptible(marked.bridge.run(marked.store.dispose(marked.ctx))).pipe(
+    yield* Effect.uninterruptible(marked.bridge.run(marked.store.dispose(marked.ctx, marked.reason))).pipe(
       Effect.catchCause((cause) => Effect.logWarning("instance disposal failed", { cause })),
     )
     return response

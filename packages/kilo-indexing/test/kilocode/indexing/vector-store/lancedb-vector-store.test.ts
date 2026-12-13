@@ -835,8 +835,10 @@ describe("LocalVectorStore", () => {
 
       await store.search([1, 2, 3], maliciousPrefix)
 
-      // Verify proper escaping in the where clause
-      expect(whereSpy).toHaveBeenCalledWith("`filePath` LIKE 'src'' OR ''1''=''1%'")
+      // Verify proper escaping in both exact and prefix LIKE clauses
+      expect(whereSpy).toHaveBeenCalledWith(
+        "(`filePath` = 'src'' OR ''1''=''1' OR `filePath` LIKE 'src'' OR ''1''=''1/%' OR `filePath` LIKE 'src'' OR ''1''=''1\\\\%')",
+      )
     })
 
     test("should prevent injection with wildcards in directory prefix", async () => {
@@ -852,7 +854,9 @@ describe("LocalVectorStore", () => {
 
       await store.search([1, 2, 3], maliciousPrefix)
 
-      expect(whereSpy).toHaveBeenCalledWith("`filePath` LIKE '50\\%\\_test%'")
+      expect(whereSpy).toHaveBeenCalledWith(
+        "(`filePath` = '50%_test' OR `filePath` LIKE '50\\%\\_test/%' OR `filePath` LIKE '50\\%\\_test\\\\%')",
+      )
     })
 
     test("should handle Windows paths with backslashes in search", async () => {
@@ -868,8 +872,10 @@ describe("LocalVectorStore", () => {
 
       await store.search([1, 2, 3], windowsPrefix)
 
-      // Backslashes should be escaped in LIKE patterns
-      expect(whereSpy).toHaveBeenCalledWith("`filePath` LIKE 'C:\\\\Users\\\\test%'")
+      // Backslashes should be escaped in LIKE patterns while exact equality preserves them
+      expect(whereSpy).toHaveBeenCalledWith(
+        "(`filePath` = 'C:\\Users\\test' OR `filePath` LIKE 'C:\\\\Users\\\\test/%' OR `filePath` LIKE 'C:\\\\Users\\\\test\\\\%')",
+      )
     })
 
     test("should prevent injection via file paths in deletePointsByFilePath", async () => {
@@ -900,6 +906,46 @@ describe("LocalVectorStore", () => {
 
       // Backslashes should be preserved, only quotes escaped
       expect(mockTable.delete).toHaveBeenCalledWith(`\`filePath\` IN ('dir\\file.ts')`)
+    })
+  })
+
+  describe("bulk write & batched metadata", () => {
+    const point = () => ({
+      id: "123e4567-e89b-12d3-a456-426614174000",
+      vector: [1, 2, 3],
+      payload: { filePath: "src/a.ts", fileHash: "hash", codeChunk: "code", startLine: 1, endLine: 2 },
+    })
+
+    test("defers periodic compaction during bulk writes and compacts once at endBulkWrite", async () => {
+      store.beginBulkWrite()
+      for (let i = 0; i < LANCEDB_COMPACT_EVERY_WRITES; i += 1) {
+        await store.upsertPoints([point()], { skipDelete: true })
+      }
+      expect(mockTable.delete).not.toHaveBeenCalled()
+      expect(mockTable.optimize).not.toHaveBeenCalled()
+
+      await store.endBulkWrite({ compact: true })
+      expect(mockTable.optimize).toHaveBeenCalledTimes(1)
+    })
+
+    test("endBulkWrite({ compact: false }) skips compaction on cancel/shutdown", async () => {
+      store.beginBulkWrite()
+      await store.upsertPoints([point()], { skipDelete: true })
+      await store.endBulkWrite({ compact: false })
+      expect(mockTable.optimize).not.toHaveBeenCalled()
+    })
+
+    test("skipDelete still rejects invalid UUID point ids", async () => {
+      await expect(
+        store.upsertPoints([{ ...point(), id: "not-a-uuid" }], { skipDelete: true }),
+      ).rejects.toThrow("Invalid point id format")
+      expect(mockTable.add).not.toHaveBeenCalled()
+    })
+
+    test("markIndexingComplete writes all metadata keys in a single delete+add batch", async () => {
+      await store.markIndexingComplete()
+      expect(mockTable.delete).toHaveBeenCalledTimes(1)
+      expect(mockTable.add).toHaveBeenCalledTimes(1)
     })
   })
 })

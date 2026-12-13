@@ -474,4 +474,87 @@ describe("DirectoryScanner", () => {
       await rm(cacheDir, { recursive: true, force: true })
     }
   })
+
+  test("checkpoints completed files on cancel and cleans orphan chunks when resuming", async () => {
+    const root = await mkdtemp(join(tmpdir(), "scanner-resume-"))
+    const cacheDir = await mkdtemp(join(tmpdir(), "scanner-resume-cache-"))
+    try {
+      const fileA = join(root, "a.ts")
+      const fileB = join(root, "b.ts")
+      await Bun.write(fileA, "export const a = 1\n")
+      await Bun.write(fileB, "export const b = 2\n")
+
+      const cache = new CacheManager(cacheDir, root)
+      await cache.initialize()
+
+      const store = new Store()
+      let batchCalls = 0
+      const scanRef: { current?: DirectoryScanner } = {}
+      class CancelAfterFirstBatchEmb extends Emb {
+        override async createEmbeddings(texts: string[]): Promise<{ embeddings: number[][] }> {
+          batchCalls += 1
+          if (batchCalls === 2) {
+            scanRef.current?.cancel()
+          }
+          return super.createEmbeddings(texts)
+        }
+      }
+
+      // batchSegmentThreshold = 1 so each file's block triggers its own batch;
+      // ManyParser produces 3 blocks per file, so cancelling during batch 2 leaves
+      // fileB incomplete (or only whichever file didn't finish all batches).
+      const parser = new Parser()
+      const scan1 = new DirectoryScanner(new CancelAfterFirstBatchEmb(), store, parser, cache, ignore(), 1, 1)
+      scanRef.current = scan1
+      await scan1.scanDirectory(root, undefined, undefined, undefined, "full", { fresh: true })
+
+      const savedAfterCancel = Object.keys(cache.getAllHashes())
+      expect(savedAfterCancel).toHaveLength(1)
+      const uncachedFile = savedAfterCancel[0] === fileA ? fileB : fileA
+
+      // Reopen cache from disk to confirm flush persisted checkpointed hashes.
+      const reloaded = new CacheManager(cacheDir, root)
+      await reloaded.initialize()
+      expect(reloaded.getHash(savedAfterCancel[0]!)).toBeDefined()
+      expect(reloaded.getHash(uncachedFile)).toBeUndefined()
+
+      // Resume scan: skips already-cached file, deletes potential orphans for uncached file before upserting.
+      const resumeStore = new Store()
+      const scan2 = new DirectoryScanner(new Emb(), resumeStore, parser, reloaded, ignore(), 1, 1)
+      const res = await scan2.scanDirectory(root, undefined, undefined, undefined, "full", { resume: true })
+
+      expect(res.stats.skipped).toBe(1)
+      expect(res.stats.processed).toBe(1)
+      expect(resumeStore.multi).toEqual([[uncachedFile]])
+      expect(reloaded.getHash(fileA)).toBeDefined()
+      expect(reloaded.getHash(fileB)).toBeDefined()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+      await rm(cacheDir, { recursive: true, force: true })
+    }
+  })
+
+  test("checkpoints healthy files even when another file's batch fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "scanner-partial-fail-"))
+    const cacheDir = await mkdtemp(join(tmpdir(), "scanner-partial-fail-cache-"))
+    try {
+      const fileA = join(root, "a.ts")
+      const fileB = join(root, "b.ts")
+      await Bun.write(fileA, "export const a = 1\n")
+      await Bun.write(fileB, "export const b = 2\n")
+
+      const cache = new CacheManager(cacheDir, root)
+      await cache.initialize()
+
+      const store = new FailStore()
+      const scan = new DirectoryScanner(new Emb(), store, new Parser(), cache, ignore(), 1, 1)
+      await scan.scanDirectory(root)
+
+      const cached = Object.keys(cache.getAllHashes())
+      expect(cached).toHaveLength(1)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+      await rm(cacheDir, { recursive: true, force: true })
+    }
+  })
 })

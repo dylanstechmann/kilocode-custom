@@ -16,13 +16,13 @@ import { Telemetry, type TelemetryScope } from "@kilocode/kilo-telemetry"
 import * as OptionalTelemetry from "@/kilocode/telemetry"
 import { fetchKiloEmbeddingModelCatalog, HEADER_FEATURE, resolveKiloGatewayBaseUrl } from "@kilocode/kilo-gateway"
 import { allowed, message } from "@opencode-ai/core/kilocode/fff"
-import { Instance } from "@/kilocode/instance"
+import { Instance, type InstanceContext } from "@/kilocode/instance"
 import { Bus } from "@/bus"
 import { Config } from "@/config/config"
 import { AppRuntime } from "@/effect/app-runtime"
 import { Auth } from "@/auth"
 import { InstanceRef } from "@/effect/instance-ref"
-import { registerDisposer } from "@/effect/instance-registry"
+import { registerAfterDisposer, registerDisposer } from "@/effect/instance-registry"
 import { Global } from "@opencode-ai/core/global"
 import * as Log from "@opencode-ai/core/util/log"
 import { NamedError } from "@opencode-ai/core/util/error"
@@ -349,6 +349,8 @@ export namespace KiloIndexing {
   }
 
   type Cache = {
+    instance: InstanceContext
+    fingerprint?: string
     promise: Promise<Entry>
     ready: Promise<Entry>
     resolve(entry: Entry): void
@@ -371,9 +373,126 @@ export namespace KiloIndexing {
   const cache = new Map<string, Cache>()
   const projects = new Map<string, string>()
 
-  const inert = async (current: () => Status): Promise<Entry> => {
+  function providerFingerprint(resolved: IndexingConfigInput, managed: boolean) {
+    switch (resolved.embedderProvider) {
+      case "kilo":
+        return managed
+          ? { managed: true, revision: accountRevision() ?? "" }
+          : {
+              managed: false,
+              apiKey: resolved.kiloApiKey ?? "",
+              baseUrl: resolved.kiloBaseUrl ?? "",
+              organizationId: resolved.kiloOrganizationId ?? "",
+            }
+      case "openai":
+        return { apiKey: resolved.openAiKey ?? "" }
+      case "ollama":
+        return { baseUrl: resolved.ollamaBaseUrl ?? "" }
+      case "openai-compatible":
+        return {
+          baseUrl: resolved.openAiCompatibleBaseUrl ?? "",
+          apiKey: resolved.openAiCompatibleApiKey ?? "",
+        }
+      case "gemini":
+        return { apiKey: resolved.geminiApiKey ?? "" }
+      case "mistral":
+        return { apiKey: resolved.mistralApiKey ?? "" }
+      case "vercel-ai-gateway":
+        return { apiKey: resolved.vercelAiGatewayApiKey ?? "" }
+      case "bedrock":
+        return { region: resolved.bedrockRegion ?? "", profile: resolved.bedrockProfile ?? "" }
+      case "openrouter":
+        return {
+          apiKey: resolved.openRouterApiKey ?? "",
+          specificProvider: resolved.openRouterSpecificProvider ?? "",
+        }
+      case "voyage":
+        return { apiKey: resolved.voyageApiKey ?? "" }
+    }
+  }
+
+  function computeFingerprint(input: {
+    disabledEnv: boolean
+    platform: string
+    consented: boolean
+    hasPlugin: boolean
+    baseline?: string
+    resolved: IndexingConfigInput
+    managed: boolean
+  }) {
+    const r = input.resolved
+    return JSON.stringify({
+      disabledEnv: input.disabledEnv,
+      platform: input.platform,
+      consented: input.consented,
+      hasPlugin: input.hasPlugin,
+      baseline: input.baseline ?? "",
+      enabled: r.enabled,
+      embedderProvider: r.embedderProvider,
+      modelId: r.modelId ?? "",
+      modelDimension: r.modelDimension ?? null,
+      vectorStoreProvider: r.vectorStoreProvider ?? "",
+      lancedbDir: r.lancedbVectorStoreDirectory ?? "",
+      qdrantUrl: r.qdrantUrl ?? "",
+      qdrantApiKey: r.qdrantApiKey ?? "",
+      fileExtensions: r.fileExtensions ?? [],
+      searchMinScore: r.searchMinScore ?? null,
+      searchMaxResults: r.searchMaxResults ?? null,
+      embeddingBatchSize: r.embeddingBatchSize ?? null,
+      scannerMaxBatchRetries: r.scannerMaxBatchRetries ?? null,
+      providerAuth: providerFingerprint(r, input.managed),
+    })
+  }
+
+  async function resolveEffectiveConfig(instance: InstanceContext) {
+    const dir = instance.directory
+    const disabledEnv = process.env["KILO_DISABLE_CODEBASE_INDEXING"] === "vscode-no-workspace"
+    const platform = process.env["KILO_PLATFORM"] ?? ""
+    const startup = await AppRuntime.runPromise(
+      Effect.gen(function* () {
+        const baseline = yield* baselineDirectory(dir)
+        const cfg = yield* Config.Service.use((svc) => svc.get())
+        const globalConfig = yield* Config.Service.use((svc) => svc.getGlobal())
+        return { baseline, cfg, globalConfig }
+      }).pipe(Effect.provideService(InstanceRef, instance)),
+    )
+    const project = (await AppRuntime.runPromise(primaryWorktree(dir))) ?? dir
+    const consented = platform === "vscode" ? consent.get(project) === true : true
+    const hasPlugin = hasIndexingPlugin(startup.cfg.plugin)
+    const auth = kiloAuth()
+    const global = startup.globalConfig.indexing
+    const merged = indexingWithKiloDefault({ ...global, ...startup.cfg.indexing }, auth) ?? {}
+    const indexingConfig = input(
+      { ...merged, enabled: platform === "vscode" ? true : merged.enabled },
+      global,
+    )
+    const resolved = enrichKilo(indexingConfig, auth)
+    const managed = Boolean(resolved.enabled && auth.managed && resolved.embedderProvider === "kilo")
+    const fingerprint = computeFingerprint({
+      disabledEnv,
+      platform,
+      consented,
+      hasPlugin,
+      baseline: startup.baseline,
+      resolved,
+      managed,
+    })
+    return {
+      baseline: startup.baseline,
+      cfg: startup.cfg,
+      project,
+      consented,
+      hasPlugin,
+      auth,
+      resolved,
+      managed,
+      fingerprint,
+    }
+  }
+
+  const inert = async (hit: Cache, current: () => Status): Promise<Entry> => {
     const publish = async () => {
-      await Bus.publish(Instance.current, Event, { status: current() })
+      await Bus.publish(hit.instance, Event, { status: current() })
     }
 
     return {
@@ -405,7 +524,7 @@ export namespace KiloIndexing {
   }
 
   const boot = async (hit: Cache, attempt: number): Promise<Entry> => {
-    const instance = Instance.current
+    const instance = hit.instance
     const rev = OptionalTelemetry.revision()
     const permit =
       rev === undefined
@@ -415,49 +534,32 @@ export namespace KiloIndexing {
               const auth = yield* Auth.Service
               const cfg = yield* Config.Service
               return yield* OptionalTelemetry.account(auth, cfg, rev)
-            }).pipe(Effect.provideService(InstanceRef, instance)),
+            }).pipe(Effect.provideService(InstanceRef, hit.instance)),
           ).catch(() => null)
     const dir = instance.directory
     if (process.env["KILO_DISABLE_CODEBASE_INDEXING"] === "vscode-no-workspace") {
-      return track(hit, await inert(() => noWorkspace()))
+      return track(hit, await inert(hit, () => noWorkspace()))
     }
     try {
-      if (!allowed(realpathSync.native(dir))) return track(hit, await inert(() => unsafeRoot()))
+      if (!allowed(realpathSync.native(dir))) return track(hit, await inert(hit, () => unsafeRoot()))
     } catch (err) {
       log.warn("indexing directory resolution failed", { err, workspacePath: dir })
-      return track(hit, await inert(() => failed(err)))
+      return track(hit, await inert(hit, () => failed(err)))
     }
-    const startup = await AppRuntime.runPromise(
-      Effect.gen(function* () {
-        const baseline = yield* baselineDirectory(dir)
-        const cfg = yield* Config.Service.use((svc) => svc.get())
-        return { baseline, cfg }
-      }),
-    )
-    const baseline = startup.baseline
-    const cfg = startup.cfg
-    const project = (await AppRuntime.runPromise(primaryWorktree(dir))) ?? dir
+    const effective = await resolveEffectiveConfig(hit.instance)
+    hit.fingerprint = effective.fingerprint
+    const { baseline, project, consented, hasPlugin, resolved, managed } = effective
     projects.set(dir, project)
-    if (process.env["KILO_PLATFORM"] === "vscode" && !consent.get(project)) {
-      return track(hit, await inert(() => noConsent()))
+    if (process.env["KILO_PLATFORM"] === "vscode" && !consented) {
+      return track(hit, await inert(hit, () => noConsent()))
     }
-    if (!hasIndexingPlugin(cfg.plugin)) {
-      return track(hit, await inert(() => missing()))
+    if (!hasPlugin) {
+      return track(hit, await inert(hit, () => missing()))
     }
 
     log.info("initializing project indexing", { workspacePath: dir, baselineDirectory: baseline })
     const root = path.join(Global.Path.state, "indexing")
-    const auth = kiloAuth()
-    const globalConfig = await AppRuntime.runPromise(Config.Service.use((svc) => svc.getGlobal()))
-    const global = globalConfig.indexing
-    const merged = indexingWithKiloDefault({ ...global, ...cfg.indexing }, auth) ?? {}
-    const indexingConfig = input(
-      { ...merged, enabled: process.env["KILO_PLATFORM"] === "vscode" ? true : merged.enabled },
-      global,
-    )
-    const resolved = enrichKilo(indexingConfig, auth)
-    const managedBaseURL =
-      resolved.enabled && auth.managed && resolved.embedderProvider === "kilo" ? gatewayBase() : undefined
+    const managedBaseURL = managed ? gatewayBase() : undefined
     const authorize = async () => {
       await AppRuntime.runPromise(
         Effect.gen(function* () {
@@ -465,7 +567,7 @@ export namespace KiloIndexing {
           const config = yield* Config.Service
           const credential = managedBaseURL ? ManagedInference.gateway(undefined, undefined, true) : embedding(resolved)
           yield* ManagedInference.check(auth, config)({ credential })
-        }).pipe(Effect.provideService(InstanceRef, instance)),
+        }).pipe(Effect.provideService(InstanceRef, hit.instance)),
       )
     }
     let cfgInput: IndexingConfigInput
@@ -474,29 +576,29 @@ export namespace KiloIndexing {
     let catalogDeadline: AbortSignal | undefined
     try {
       if (managedBaseURL) {
-        const managed: NonNullable<Cache["managed"]> = { revision: accountRevision(), attempt }
-        hit.managed = managed
+        const managedState: NonNullable<Cache["managed"]> = { revision: accountRevision(), attempt }
+        hit.managed = managedState
         const account = await readIndexingAccount()
         if ("problem" in account) {
           const { problem } = account
-          rememberProblem(managed, problem)
+          rememberProblem(managedState, problem)
           return track(
             hit,
-            await inert(() => (account.disabled ? disabledIndexingStatus(problem.message) : failed(problem))),
+            await inert(hit, () => (account.disabled ? disabledIndexingStatus(problem.message) : failed(problem))),
           )
         }
         const endpoint = managedBaseURL.replace(/\/$/, "") + "/embeddings"
         const capture = (err: unknown) => {
           const problem = accountProblem(err)
-          if (!lifetime.aborted && rememberProblem(managed, problem)) status(failed(problem))
+          if (!lifetime.aborted && rememberProblem(managedState, problem)) status(failed(problem))
           return problem
         }
         const checkCurrent = () => {
           lifetime.throwIfAborted()
           const revision = accountRevision()
           if (revision === undefined) throw capture(new AccountError("", "store_unavailable"))
-          if (revision !== managed.revision) throw capture(new EmbeddingProblem(reconnect))
-          if (managed.problem) throw managed.problem
+          if (revision !== managedState.revision) throw capture(new EmbeddingProblem(reconnect))
+          if (managedState.problem) throw managedState.problem
         }
         transport = {
           checkCurrent,
@@ -570,7 +672,7 @@ export namespace KiloIndexing {
       }
       if (hit.managed && err instanceof EmbeddingProblem) rememberProblem(hit.managed, err)
       log.warn("indexing model resolution failed", { err })
-      return track(hit, await inert(() => failed(err)))
+      return track(hit, await inert(hit, () => failed(err)))
     }
     const workspaces = new Set<WorkspaceV2.ID | undefined>([WorkspaceContext.workspaceID])
     const box = { status: pending() }
@@ -590,18 +692,18 @@ export namespace KiloIndexing {
       left.processedFiles === right.processedFiles &&
       left.totalFiles === right.totalFiles &&
       left.percent === right.percent
-    const report = Instance.bind((next = current()) => {
+    const report = (next = current()) => {
       delivery.task = delivery.task
         .then(async () => {
           if (disposed || same(delivery.last, next)) return
-          await Bus.publish(Instance.current, Event, { status: next })
+          await Bus.publish(hit.instance, Event, { status: next })
           delivery.last = next
         })
         .catch((err) => {
           log.error("failed to publish indexing status", { err })
         })
       return delivery.task
-    })
+    }
     const clear = () => {
       if (!delivery.timer) return
       clearTimeout(delivery.timer)
@@ -643,7 +745,7 @@ export namespace KiloIndexing {
         })
         .catch((err) => log.warn("indexing telemetry failed", { err }))
     })
-    const warning = Instance.bind((item: IndexingWarning) => {
+    const warning = (item: IndexingWarning) => {
       if (disposed) return
       const key = indexingWarningKey(item)
       if (warnings.has(key)) return
@@ -652,13 +754,13 @@ export namespace KiloIndexing {
         [...workspaces].map((workspaceID) =>
           WorkspaceContext.provide({
             workspaceID,
-            fn: () => Bus.publish(Instance.current, Warning, item),
+            fn: () => Bus.publish(hit.instance, Warning, item),
           }),
         ),
       ).catch((err) => {
         log.error("failed to publish indexing warning", { err, workspacePath: dir })
       })
-    })
+    }
     const output = Instance.bind((event: Parameters<IndexingWorker.Hooks["log"]>[0]) => {
       if (disposed) return
       log[event.level](event.message, { source: "worker", workspacePath: dir })
@@ -765,7 +867,7 @@ export namespace KiloIndexing {
           watch(dir, hit)
           return
         }
-        const replacement = start(dir, changed ? 0 : Math.min(managed.attempt + 1, 5), retire(hit))
+        const replacement = start(dir, hit.instance, changed ? 0 : Math.min(managed.attempt + 1, 5), retire(hit))
         await replacement.promise
           .then((entry) => entry.publish())
           .catch((err) => log.error("failed to rebuild indexing", { err }))
@@ -775,10 +877,11 @@ export namespace KiloIndexing {
     managed.timer.unref()
   }
 
-  function start(dir: string, attempt = 0, retiring?: Promise<void>) {
+  function start(dir: string, instance: InstanceContext, attempt = 0, retiring?: Promise<void>) {
     const gate = Promise.withResolvers<Entry>()
     void gate.promise.catch(() => {})
     const next: Cache = {
+      instance,
       ready: gate.promise,
       resolve: gate.resolve,
       reject: gate.reject,
@@ -803,15 +906,51 @@ export namespace KiloIndexing {
   }
 
   const hit = () => {
-    const dir = Instance.directory
-    return cache.get(dir) ?? start(dir)
+    const instance = Instance.current
+    const dir = instance.directory
+    const existing = cache.get(dir)
+    if (existing) {
+      existing.instance = instance
+      return existing
+    }
+    return start(dir, instance)
   }
 
-  registerDisposer(async (dir) => {
-    const hit = cache.get(dir)
+  registerDisposer(async (dir, _workspaceID, reason) => {
+    if (reason === "config") return
+    const existing = cache.get(dir)
     cache.delete(dir)
     projects.delete(dir)
-    if (hit) await retire(hit)
+    if (existing) await retire(existing)
+  })
+
+  registerAfterDisposer(async (dir, _workspaceID, reason) => {
+    if (reason !== "config") return
+    const existing = cache.get(dir)
+    if (!existing) return
+    if (!existing.fingerprint) {
+      if (cache.get(dir) === existing) {
+        cache.delete(dir)
+        projects.delete(dir)
+      }
+      await retire(existing)
+      return
+    }
+    try {
+      const next = await resolveEffectiveConfig(existing.instance)
+      if (next.fingerprint === existing.fingerprint) {
+        log.info("preserving running indexing worker after non-indexing config change", { workspacePath: dir })
+        return
+      }
+      log.info("retiring indexing worker after indexing config change", { workspacePath: dir })
+    } catch (err) {
+      log.warn("failed to compare indexing config after reload; retiring worker", { err, workspacePath: dir })
+    }
+    if (cache.get(dir) === existing) {
+      cache.delete(dir)
+      projects.delete(dir)
+    }
+    await retire(existing)
   })
 
   export async function init() {

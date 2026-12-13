@@ -216,8 +216,20 @@ export class CodeIndexOrchestrator {
         })
       }
 
-      const hasExistingData = this.overlay ? false : await this.vectorStore.hasIndexedData()
-      if (!this.overlay && !hasExistingData) {
+      const storeState = this.overlay
+        ? "empty"
+        : collectionCreated
+          ? "empty"
+          : this.vectorStore.getIndexingState
+            ? await this.vectorStore.getIndexingState()
+            : (await this.vectorStore.hasIndexedData())
+              ? "complete"
+              : "empty"
+      const hasExistingData = storeState === "complete"
+      const resuming = !this.overlay && storeState === "partial"
+      const fresh = Boolean(this.overlay || collectionCreated || storeState === "empty")
+
+      if (!this.overlay && storeState === "empty") {
         if (!collectionCreated) await this.vectorStore.clearCollection()
         await this.cacheManager.clearCacheFile()
         log.info("cleared indexing cache before full scan", {
@@ -227,7 +239,9 @@ export class CodeIndexOrchestrator {
       }
       log.info("checked vector store indexed data", {
         workspacePath: this.workspacePath,
+        storeState,
         hasExistingData,
+        resuming,
         collectionCreated,
       })
 
@@ -243,7 +257,14 @@ export class CodeIndexOrchestrator {
 
         this.stateManager.setSystemState("Indexing", "Checking for new or modified files...")
         await this.vectorStore.markIndexingIncomplete()
-        await this._runScan(mode, trigger)
+        await this._runScan(mode, trigger, { resuming: false, fresh: false })
+      } else if (resuming) {
+        log.info("collection has partial data from an interrupted scan, resuming", {
+          workspacePath: this.workspacePath,
+        })
+        this.stateManager.setSystemState("Indexing", "Resuming interrupted workspace scan...")
+        await this.vectorStore.markIndexingIncomplete()
+        await this._runScan(mode, trigger, { resuming: true, fresh: false })
       } else {
         log.info("running full scan", {
           workspacePath: this.workspacePath,
@@ -252,7 +273,7 @@ export class CodeIndexOrchestrator {
         })
         this.stateManager.setSystemState("Indexing", "Services ready. Starting workspace scan...")
         await this.vectorStore.markIndexingIncomplete()
-        await this._runScan(mode, trigger)
+        await this._runScan(mode, trigger, { resuming: false, fresh })
       }
     } catch (err) {
       log.error("error during indexing", { err })
@@ -276,15 +297,19 @@ export class CodeIndexOrchestrator {
     }
   }
 
-  private async _runScan(mode: IndexingTelemetryMode, trigger: IndexingTelemetryTrigger): Promise<void> {
+  private async _runScan(
+    mode: IndexingTelemetryMode,
+    trigger: IndexingTelemetryTrigger,
+    options: { resuming: boolean; fresh: boolean },
+  ): Promise<void> {
     if (this._cancelRequested) {
-      if (mode === "incremental") await this.vectorStore.markIndexingComplete()
+      if (mode === "incremental" && !options.resuming) await this.vectorStore.markIndexingComplete()
       this.stateManager.setSystemState("Standby", "Indexing cancelled.")
       log.info("scan skipped: cancellation was requested", { workspacePath: this.workspacePath, mode })
       return
     }
 
-    log.info("starting workspace scan", { workspacePath: this.workspacePath, mode })
+    log.info("starting workspace scan", { workspacePath: this.workspacePath, mode, resuming: options.resuming })
     let cumulativeFilesIndexed = 0
     let cumulativeFilesFound = 0
     const batchErrors: Error[] = []
@@ -299,92 +324,112 @@ export class CodeIndexOrchestrator {
       this.stateManager.reportFileProgress(cumulativeFilesIndexed, cumulativeFilesFound)
     }
 
-    const result = await this.scanner.scanDirectory(
-      this.workspacePath,
-      (batchError: Error) => {
-        log.error(`error during ${mode} scan batch`, { err: batchError })
-        batchErrors.push(batchError)
-      },
-      handleFilesIndexed,
-      handleFileParsed,
-      mode,
-    )
+    let bulkEnded = false
+    this.vectorStore.beginBulkWrite?.()
+    try {
+      const result = await this.scanner.scanDirectory(
+        this.workspacePath,
+        (batchError: Error) => {
+          log.error(`error during ${mode} scan batch`, { err: batchError })
+          batchErrors.push(batchError)
+        },
+        handleFilesIndexed,
+        handleFileParsed,
+        mode,
+        { resume: options.resuming, fresh: options.fresh },
+      )
 
-    log.info("workspace scan completed", {
-      workspacePath: this.workspacePath,
-      mode,
-      filesDiscovered: cumulativeFilesFound,
-      filesIndexed: cumulativeFilesIndexed,
-      scanProcessed: result.stats.processed,
-      scanSkipped: result.stats.skipped,
-      totalBlocks: result.totalBlockCount,
-      batchErrorCount: batchErrors.length,
-    })
+      log.info("workspace scan completed", {
+        workspacePath: this.workspacePath,
+        mode,
+        resuming: options.resuming,
+        filesDiscovered: cumulativeFilesFound,
+        filesIndexed: cumulativeFilesIndexed,
+        scanProcessed: result.stats.processed,
+        scanSkipped: result.stats.skipped,
+        totalBlocks: result.totalBlockCount,
+        batchErrorCount: batchErrors.length,
+      })
 
-    if (this._cancelRequested || this.scanner.isCancelled) {
-      if (mode === "incremental" && result.stats.processed === 0 && batchErrors.length === 0) {
-        await this.vectorStore.markIndexingComplete()
-        log.info("preserved unchanged index after cancelled scan", { workspacePath: this.workspacePath })
-      }
-      this._isProcessing = false
-      if (this.stateManager.state !== "Error") {
-        this.stateManager.setSystemState("Standby", "Indexing cancelled.")
-      }
-      log.info("workspace scan cancelled", { workspacePath: this.workspacePath, mode })
-      return
-    }
-
-    const problem = batchErrors.find((error) => error instanceof EmbeddingProblem)
-    if (problem) throw problem
-
-    if (this.overlay && batchErrors.length > 0) {
-      throw batchErrors[0]
-    }
-
-    if (mode === "full") {
-      // Validate full scan results
-      if (cumulativeFilesIndexed === 0 && cumulativeFilesFound > 0) {
-        const first = batchErrors.at(0)
-        const msg = first ? first.message : "No blocks were indexed"
-        throw new Error(`Indexing failed: ${msg}`)
+      if (this._cancelRequested || this.scanner.isCancelled) {
+        await this.cacheManager.flush?.()
+        if (mode === "incremental" && !options.resuming && result.stats.processed === 0 && batchErrors.length === 0) {
+          await this.vectorStore.markIndexingComplete()
+          log.info("preserved unchanged index after cancelled scan", { workspacePath: this.workspacePath })
+        }
+        this._isProcessing = false
+        if (this.stateManager.state !== "Error") {
+          this.stateManager.setSystemState("Standby", "Indexing cancelled.")
+        }
+        log.info("workspace scan cancelled", { workspacePath: this.workspacePath, mode })
+        return
       }
 
-      if (batchErrors.length > 0) {
-        const failureRate = (cumulativeFilesFound - cumulativeFilesIndexed) / cumulativeFilesFound
-        if (failureRate > 0.1) {
+      const problem = batchErrors.find((error) => error instanceof EmbeddingProblem)
+      if (problem) throw problem
+
+      if (this.overlay && batchErrors.length > 0) {
+        throw batchErrors[0]
+      }
+
+      if (mode === "full") {
+        // Validate scan results; during a resumed scan, 0 new files found (or 0 errors)
+        // is expected when prior progress already indexed the workspace.
+        if (!options.resuming && cumulativeFilesIndexed === 0 && cumulativeFilesFound > 0) {
           const first = batchErrors.at(0)
-          const msg = first ? first.message : "Unknown batch error"
-          throw new Error(
-            `Indexing partially failed: Only ${cumulativeFilesIndexed} of ${cumulativeFilesFound} files were indexed. ${msg}`,
-          )
+          const msg = first ? first.message : "No blocks were indexed"
+          throw new Error(`Indexing failed: ${msg}`)
+        }
+
+        if (batchErrors.length > 0 && cumulativeFilesFound > 0) {
+          if (cumulativeFilesIndexed === 0) {
+            const first = batchErrors.at(0)
+            const msg = first ? first.message : "No blocks were indexed"
+            throw new Error(`Indexing failed: ${msg}`)
+          }
+          const failureRate = (cumulativeFilesFound - cumulativeFilesIndexed) / cumulativeFilesFound
+          if (failureRate > 0.1) {
+            const first = batchErrors.at(0)
+            const msg = first ? first.message : "Unknown batch error"
+            throw new Error(
+              `Indexing partially failed: Only ${cumulativeFilesIndexed} of ${cumulativeFilesFound} files were indexed. ${msg}`,
+            )
+          }
         }
       }
+
+      this.overlay?.reconcile(this.cacheManager.getAllHashes())
+      await this.cacheManager.flush?.()
+      bulkEnded = true
+      await this.vectorStore.endBulkWrite?.({ compact: true })
+      await this.vectorStore.markIndexingComplete()
+      await this.vectorStore.close?.()
+      this.fileWatcher.setCollecting(true)
+      this.stateManager.setSystemState("Indexed", "File watcher started. Index up-to-date.")
+      log.info("workspace scan finalized", {
+        workspacePath: this.workspacePath,
+        mode,
+        resuming: options.resuming,
+        filesIndexed: cumulativeFilesIndexed,
+        filesDiscovered: cumulativeFilesFound,
+      })
+
+      this.emitTelemetry({
+        ...this.getTelemetryMeta(),
+        type: "completed",
+        source: "scan",
+        trigger,
+        mode,
+        filesIndexed: cumulativeFilesIndexed,
+        filesDiscovered: cumulativeFilesFound,
+        totalBlocks: result.totalBlockCount,
+        batchErrors: batchErrors.length,
+      })
+    } finally {
+      if (!bulkEnded) {
+        await this.vectorStore.endBulkWrite?.({ compact: false })
+      }
     }
-
-    this.overlay?.reconcile(this.cacheManager.getAllHashes())
-    await this.cacheManager.flush?.()
-    await this.vectorStore.markIndexingComplete()
-    await this.vectorStore.close?.()
-    this.fileWatcher.setCollecting(true)
-    this.stateManager.setSystemState("Indexed", "File watcher started. Index up-to-date.")
-    log.info("workspace scan finalized", {
-      workspacePath: this.workspacePath,
-      mode,
-      filesIndexed: cumulativeFilesIndexed,
-      filesDiscovered: cumulativeFilesFound,
-    })
-
-    this.emitTelemetry({
-      ...this.getTelemetryMeta(),
-      type: "completed",
-      source: "scan",
-      trigger,
-      mode,
-      filesIndexed: cumulativeFilesIndexed,
-      filesDiscovered: cumulativeFilesFound,
-      totalBlocks: result.totalBlockCount,
-      batchErrors: batchErrors.length,
-    })
   }
 
   public async shutdown(): Promise<void> {
@@ -396,6 +441,7 @@ export class CodeIndexOrchestrator {
     this._fileWatcherSubscriptions = []
     if (this.fileWatcher.shutdown) await this.fileWatcher.shutdown()
     else this.fileWatcher.dispose()
+    await this.cacheManager.flush?.()
     await this.vectorStore.close?.()
     this._isProcessing = false
   }

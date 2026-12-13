@@ -593,4 +593,38 @@ describe("CodeIndexManager", () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(calls).toBe(2)
   })
+
+  test("handleSettingsChange restarts background indexing after recreating services", async () => {
+    const mgr = new CodeIndexManager("/tmp/ws", "/tmp/cache")
+    const data = mgr as unknown as {
+      _cacheManager: { clearCacheFile(): Promise<void> }
+      _orchestrator?: {
+        state: string
+        stopWatcher(): void
+        startIndexing(trigger: IndexingTelemetryTrigger): Promise<void>
+      }
+      _searchService?: {}
+      _recreateServices(): Promise<void>
+    }
+    let starts = 0
+    data._cacheManager = {
+      async clearCacheFile() {},
+    }
+    data._recreateServices = async () => {
+      data._orchestrator = {
+        state: "Standby",
+        stopWatcher() {},
+        async startIndexing() {
+          starts += 1
+        },
+      }
+      data._searchService = {}
+    }
+
+    await mgr.initialize(createInput({ openAiKey: "sk-1", modelId: "text-embedding-3-small" }))
+    expect(starts).toBe(1)
+
+    await mgr.handleSettingsChange(createInput({ openAiKey: "sk-1", modelId: "text-embedding-3-large" }))
+    expect(starts).toBe(2)
+  })
 })

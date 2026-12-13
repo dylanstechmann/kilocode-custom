@@ -170,11 +170,11 @@ export const configConsoleHandlers = HttpApiBuilder.group(InstanceHttpApi, "conf
             }),
           ).pipe(Effect.catchCause(() => Effect.void))
         }
-        yield* markInstanceForDisposal(instance)
+        yield* markInstanceForDisposal(instance, "config")
       }
       const output = yield* overlay({ query: { scope: body.scope } })
       if (body.scope === "global" && result.changed && !hot) {
-        yield* disposeAllInstancesAndEmitGlobalDisposed({ swallowErrors: true }).pipe(
+        yield* disposeAllInstancesAndEmitGlobalDisposed({ swallowErrors: true, reason: "config" }).pipe(
           Effect.catchCause(() => Effect.void),
         )
       }

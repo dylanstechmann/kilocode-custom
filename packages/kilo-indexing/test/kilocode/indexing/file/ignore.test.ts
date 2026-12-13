@@ -26,4 +26,11 @@ describe("FileIgnore.globs", () => {
     const globs = FileIgnore.globs()
     expect(globs).not.toContain("**/*.log/**")
   })
+
+  test("ignores .venv and venv folders by default", () => {
+    expect(FileIgnore.match(".venv/lib/python.py")).toBe(true)
+    expect(FileIgnore.match("services/api/venv/lib/site.py")).toBe(true)
+    expect(FileIgnore.globs()).toContain("**/.venv/**")
+    expect(FileIgnore.globs()).toContain("**/venv/**")
+  })
 })
