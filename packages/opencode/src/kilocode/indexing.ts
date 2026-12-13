@@ -41,7 +41,8 @@ import { IndexingWorker } from "./indexing-worker-client"
 import { LanceDBRuntime } from "./lancedb"
 import { indexingWithKiloDefault, type KiloIndexingAuth } from "./indexing-auth"
 import { primaryWorktree } from "./primary-worktree"
-import { resolveSessionIndexing, type SessionIndexingOverride } from "./session-indexing"
+import { parseSessionIndexing, resolveSessionIndexing, type SessionIndexingOverride } from "./session-indexing"
+import { mergeSessionTabConfig, resolveSessionTabConfig } from "./session-config"
 import * as ManagedInference from "@/kilocode/provider/managed-inference"
 import { serveAccount } from "@/kilocode/account/serve"
 import { AccountError, GatewayReauthorizationRequired } from "@/kilocode/account/uts"
@@ -382,6 +383,7 @@ export namespace KiloIndexing {
     isDefaultConfig: boolean
     watcherMode: IndexingWatcherMode
     sessionOverride: SessionIndexingOverride | null
+    openRouterProviderSort?: OpenRouterProviderSort
     fingerprint: string
   }
 
@@ -396,6 +398,7 @@ export namespace KiloIndexing {
     isDefaultConfig: boolean
     watcherMode: IndexingWatcherMode
     sessionOverride: SessionIndexingOverride | null
+    openRouterProviderSort?: OpenRouterProviderSort
     lastUsedAt: number
     instance: InstanceContext
     fingerprint?: string
@@ -512,6 +515,9 @@ export namespace KiloIndexing {
   function applySessionOverride(base: IndexingConfig, override: SessionIndexingOverride | null): IndexingConfig {
     if (!override) return base
     const next: IndexingConfig = { ...base }
+    if (override.enabled !== undefined && override.enabled !== null) {
+      next.enabled = override.enabled
+    }
     if (override.provider !== undefined && override.provider !== null) {
       const providerChanged = override.provider !== base.provider
       next.provider = override.provider
@@ -531,6 +537,36 @@ export namespace KiloIndexing {
     }
     if (override.watcherMode !== undefined && override.watcherMode !== null) {
       next.watcherMode = override.watcherMode
+    }
+    if (override.vectorStore !== undefined && override.vectorStore !== null) {
+      next.vectorStore = override.vectorStore
+    }
+    if (override.lancedbDirectory !== undefined && override.lancedbDirectory !== null) {
+      next.lancedb = { ...next.lancedb, directory: override.lancedbDirectory }
+    }
+    if (override.qdrantUrl !== undefined && override.qdrantUrl !== null) {
+      next.qdrant = { ...next.qdrant, url: override.qdrantUrl }
+    }
+    if (override.openrouterSpecificProvider !== undefined && override.openrouterSpecificProvider !== null) {
+      next.openrouter = { ...next.openrouter, specificProvider: override.openrouterSpecificProvider }
+    }
+    if (override.fileExtensions !== undefined && override.fileExtensions !== null) {
+      next.fileExtensions = override.fileExtensions.length > 0 ? override.fileExtensions : undefined
+    }
+    if (override.searchMinScore !== undefined && override.searchMinScore !== null) {
+      next.searchMinScore = override.searchMinScore
+    }
+    if (override.searchMaxResults !== undefined && override.searchMaxResults !== null) {
+      next.searchMaxResults = override.searchMaxResults
+    }
+    if (override.embeddingBatchSize !== undefined && override.embeddingBatchSize !== null) {
+      next.embeddingBatchSize = override.embeddingBatchSize
+    }
+    if (override.scannerMaxBatchRetries !== undefined && override.scannerMaxBatchRetries !== null) {
+      next.scannerMaxBatchRetries = override.scannerMaxBatchRetries
+    }
+    if (override.watcherDebounceMs !== undefined && override.watcherDebounceMs !== null) {
+      next.watcherDebounceMs = override.watcherDebounceMs
     }
     return next
   }
@@ -652,6 +688,8 @@ export namespace KiloIndexing {
     unitDir = instance.directory,
     ancestorRoot?: string,
     unitBaseline?: string,
+    sessionID?: string,
+    openRouterSortOverride?: OpenRouterProviderSort,
   ) {
     const dir = instance.directory
     const disabledEnv = process.env["KILO_DISABLE_CODEBASE_INDEXING"] === "vscode-no-workspace"
@@ -659,25 +697,37 @@ export namespace KiloIndexing {
     const startup = await AppRuntime.runPromise(
       Effect.gen(function* () {
         const baseline = unitBaseline === undefined ? yield* baselineDirectory(dir) : unitBaseline
-        const cfg = yield* Config.Service.use((svc) => svc.get())
+        const rawCfg = yield* Config.Service.use((svc) => svc.get())
+        const tabCfg = sessionID ? yield* resolveSessionTabConfig(sessionID) : null
+        const cfg = mergeSessionTabConfig(rawCfg, tabCfg)
         const globalConfig = yield* Config.Service.use((svc) => svc.getGlobal())
         return { baseline, cfg, globalConfig }
       }).pipe(Effect.provideService(InstanceRef, instance)),
     )
     const project = (await AppRuntime.runPromise(primaryWorktree(dir))) ?? dir
-    const consented = platform === "vscode" ? consent.get(project) === true : true
+    const explicitTabEnable = sessionOverride?.enabled === true
+    const explicitTabDisable = sessionOverride?.enabled === false
+    // Explicit per-tab enable acts as consent for this tab's scoped folders without requiring workspace-wide consent.
+    const consented = platform === "vscode" ? (explicitTabEnable ? true : consent.get(project) === true) : true
     const hasPlugin = hasIndexingPlugin(startup.cfg.plugin)
     const auth = kiloAuth()
     const global = startup.globalConfig.indexing
     const baseMerged = applySessionOverride({ ...global, ...startup.cfg.indexing }, sessionOverride)
     const merged = indexingWithKiloDefault(baseMerged, auth) ?? {}
+    const effectiveEnabled = explicitTabDisable
+      ? false
+      : explicitTabEnable
+        ? true
+        : platform === "vscode"
+          ? merged.enabled !== false
+          : merged.enabled
     const indexingConfig = input(
-      { ...merged, enabled: platform === "vscode" ? true : merged.enabled },
+      { ...merged, enabled: effectiveEnabled },
       global,
     )
     const inheritedSort =
       indexingConfig.embedderProvider === "openrouter" && !indexingConfig.openRouterSpecificProvider
-        ? extractOpenRouterProviderSort(startup.cfg, startup.globalConfig)
+        ? (openRouterSortOverride ?? extractOpenRouterProviderSort(startup.cfg, startup.globalConfig))
         : undefined
     const resolved = enrichKilo(
       inheritedSort ? { ...indexingConfig, openRouterProviderSort: inheritedSort } : indexingConfig,
@@ -892,10 +942,15 @@ export namespace KiloIndexing {
           : hit.relPath
             ? ""
             : undefined,
+      undefined,
+      hit.openRouterProviderSort,
     )
     hit.fingerprint = effective.fingerprint
     const { baseline, project, consented, hasPlugin, resolved, managed } = effective
     projects.set(hit.workspaceDir, project)
+    if (!resolved.enabled) {
+      return track(hit, await inert(hit, () => disabledIndexingStatus()))
+    }
     if (process.env["KILO_PLATFORM"] === "vscode" && !consented) {
       return track(hit, await inert(hit, () => noConsent()))
     }
@@ -1267,6 +1322,7 @@ export namespace KiloIndexing {
             isDefaultConfig: hit.isDefaultConfig,
             watcherMode: hit.watcherMode,
             sessionOverride: hit.sessionOverride,
+            openRouterProviderSort: hit.openRouterProviderSort,
             fingerprint: hit.fingerprint ?? "",
           },
           hit.instance,
@@ -1296,6 +1352,7 @@ export namespace KiloIndexing {
       isDefaultConfig: spec.isDefaultConfig,
       watcherMode: spec.watcherMode,
       sessionOverride: spec.sessionOverride,
+      openRouterProviderSort: spec.openRouterProviderSort,
       lastUsedAt: Date.now(),
       instance,
       fingerprint: spec.fingerprint || undefined,
@@ -1327,7 +1384,10 @@ export namespace KiloIndexing {
     return next
   }
 
-  async function resolveTargets(sessionID?: string): Promise<{
+  async function resolveTargets(
+    sessionID?: string,
+    inlineOverride?: SessionIndexingOverride | null,
+  ): Promise<{
     caches: Cache[]
     missing: string[]
     maxResults: number
@@ -1336,11 +1396,14 @@ export namespace KiloIndexing {
     const workspaceDir = instance.directory
     const root = path.join(Global.Path.state, "indexing")
 
-    const sessionOverride = sessionID
-      ? await AppRuntime.runPromise(
-          resolveSessionIndexing(sessionID).pipe(Effect.provideService(InstanceRef, instance)),
-        ).catch(() => null)
-      : null
+    const sessionOverride =
+      inlineOverride !== undefined
+        ? parseSessionIndexing(inlineOverride)
+        : sessionID
+          ? await AppRuntime.runPromise(
+              resolveSessionIndexing(sessionID).pipe(Effect.provideService(InstanceRef, instance)),
+            ).catch(() => null)
+          : null
 
     // Fast path for default workspace without session override when no conflicting
     // override watcher demands exist on the default unit.
@@ -1410,7 +1473,7 @@ export namespace KiloIndexing {
       return { caches: [created], missing: [], maxResults: DEFAULT_SEARCH_LIMIT }
     }
 
-    const effective = await resolveEffectiveConfig(instance, sessionOverride)
+    const effective = await resolveEffectiveConfig(instance, sessionOverride, undefined, undefined, undefined, sessionID)
     const maxResults = effective.resolved.searchMaxResults ?? DEFAULT_SEARCH_LIMIT
     const { units: folderSpecs, missing } = resolveSubfolderUnits(
       workspaceDir,
@@ -1423,7 +1486,7 @@ export namespace KiloIndexing {
     }
 
     const isDefaultScope = sessionOverride === null
-    const scopeKey = `${workspaceDir}\0${sessionID ?? "__default__"}`
+    const scopeKey = `${workspaceDir}\0${sessionID ?? (inlineOverride !== undefined ? "__draft__" : "__default__")}`
     const demandedMode: IndexingWatcherMode = effective.resolved.watcherMode === "manual" ? "manual" : "live"
     const platform = process.env["KILO_PLATFORM"] ?? ""
 
@@ -1501,6 +1564,7 @@ export namespace KiloIndexing {
           isDefaultConfig: isDefaultScope,
           watcherMode: effectiveWatcherMode,
           sessionOverride: effectiveOverride,
+          openRouterProviderSort: effective.resolved.openRouterProviderSort,
           fingerprint: unitFingerprint,
         },
         instance,
@@ -1578,6 +1642,8 @@ export namespace KiloIndexing {
           existing.unitDir,
           existing.ancestorRoot,
           expectedBaseline ?? "",
+          undefined,
+          existing.openRouterProviderSort,
         )
         const defaultScopeChanged =
           existing.isDefaultConfig &&
@@ -1653,8 +1719,11 @@ export namespace KiloIndexing {
     return consent.get(project) === true
   }
 
-  export async function current(sessionID?: string): Promise<Status> {
-    const { caches, missing } = await resolveTargets(sessionID)
+  export async function current(
+    sessionID?: string,
+    inlineOverride?: SessionIndexingOverride | null,
+  ): Promise<Status> {
+    const { caches, missing } = await resolveTargets(sessionID, inlineOverride)
     if (caches.length === 0) {
       if (missing.length > 0) {
         return failed(new Error(`Selected indexing folder(s) not found: ${missing.join(", ")}`))
@@ -1669,8 +1738,11 @@ export namespace KiloIndexing {
     )
   }
 
-  export async function rescan(sessionID?: string): Promise<Status> {
-    const { caches, missing } = await resolveTargets(sessionID)
+  export async function rescan(
+    sessionID?: string,
+    inlineOverride?: SessionIndexingOverride | null,
+  ): Promise<Status> {
+    const { caches, missing } = await resolveTargets(sessionID, inlineOverride)
     if (caches.length === 0) {
       if (missing.length > 0) {
         return failed(new Error(`Selected indexing folder(s) not found: ${missing.join(", ")}`))
@@ -1687,8 +1759,11 @@ export namespace KiloIndexing {
     return fetchKiloEmbeddingModelCatalog()
   }
 
-  export async function warnings(sessionID?: string): Promise<IndexingWarning[]> {
-    const { caches } = await resolveTargets(sessionID)
+  export async function warnings(
+    sessionID?: string,
+    inlineOverride?: SessionIndexingOverride | null,
+  ): Promise<IndexingWarning[]> {
+    const { caches } = await resolveTargets(sessionID, inlineOverride)
     const entries = await Promise.all(caches.map((item) => item.ready))
     const merged = new Map<string, IndexingWarning>()
     for (const entry of entries) {

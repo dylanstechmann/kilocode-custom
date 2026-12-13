@@ -302,6 +302,10 @@ export const Info = Schema.Struct({
         description:
           "Percentage of the model input/context window that triggers automatic compaction. The reserved safety buffer still applies if it would compact sooner.",
       }),
+      context_window: Schema.optional(Schema.NullOr(PositiveInt)).annotate({
+        description:
+          "Optional context window size in tokens used for automatic compaction percentage calculation (useful for custom models that do not report a context limit).",
+      }),
       // kilocode_change end
       prune: Schema.optional(Schema.Boolean).annotate({
         description: "Enable pruning of old tool outputs (default: true)",

@@ -18,6 +18,7 @@ import { KiloSessionMessageOrder } from "@/kilocode/session/message-order"
 import { KiloSessionPromptQueue } from "@/kilocode/session/prompt-queue"
 import { KiloSessionTurn } from "@/kilocode/session/turn"
 import { Permission } from "@/permission"
+import { sessionTabPermissionRuleset } from "@/kilocode/session-config"
 import { refusal } from "@/kilocode/permission/managed"
 import { PermissionProvenance } from "@/kilocode/permission/provenance"
 import { Question } from "@/question"
@@ -297,9 +298,10 @@ export namespace KiloSessionPrompt {
 
   export function guardPermissions(input: {
     agent: { name: string; permission: Permission.Ruleset }
-    session: Pick<Session.Info, "permission">
+    session: Pick<Session.Info, "permission"> & { metadata?: Record<string, unknown> }
   }) {
-    const rules = input.session.permission ?? []
+    const tabRules = sessionTabPermissionRuleset(input.session.metadata)
+    const rules = tabRules.length > 0 ? Permission.merge(tabRules, input.session.permission ?? []) : (input.session.permission ?? [])
     if (!modes.includes(mode(input.agent.name))) return rules
     return Permission.merge(
       rules,
@@ -343,7 +345,7 @@ export namespace KiloSessionPrompt {
   /** Assemble the ruleset and hard ruleset for a permission ask, deduped. */
   export function buildAskRuleset(input: {
     agent: Pick<Agent.Info, "name" | "permission">
-    session: Pick<Session.Info, "permission">
+    session: Pick<Session.Info, "permission"> & { metadata?: Record<string, unknown> }
     origins?: PermissionProvenance.Origins
   }): { ruleset: Permission.Ruleset; hardRuleset?: Permission.Ruleset } {
     // Tag every rule with its true origin before merging, so the winning rule (chosen by
@@ -357,7 +359,7 @@ export namespace KiloSessionPrompt {
         taggedAgent,
         guardPermissions({
           agent: { name: input.agent.name, permission: taggedAgent },
-          session: { permission: taggedSession },
+          session: { permission: taggedSession, metadata: input.session.metadata },
         }),
       ),
     )

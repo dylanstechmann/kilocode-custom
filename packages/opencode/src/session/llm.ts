@@ -32,6 +32,7 @@ import { KiloSession } from "@/kilocode/session"
 import { KiloLLM } from "@/kilocode/session/llm"
 import { KiloWorkflowTools } from "@/kilocode/session/workflow-tools"
 import { KiloSessionOverflow } from "@/kilocode/session/overflow"
+import { mergeSessionTabConfig } from "@/kilocode/session-config"
 import { KiloToolSchema } from "@/kilocode/session/tool-schema"
 import { KiloMessageDiagnostics } from "@/kilocode/session/message-diagnostics"
 import { SessionExport } from "@/kilocode/session-export"
@@ -71,6 +72,8 @@ export type StreamInput = {
   retries?: number
   toolChoice?: "auto" | "required" | "none"
   preflight?: boolean // kilocode_change - enable proactive threshold compaction for normal session turns
+  justCompacted?: boolean // kilocode_change - suppress economic threshold re-compaction immediately after a summary
+  tabConfig?: Partial<Config.Info> | null // kilocode_change - isolated per-tab settings overlay
   reportedContextTokens?: number // kilocode_change - provider-reported context size from the last finished turn, source of truth for the output cap
 }
 
@@ -192,7 +195,7 @@ const live: Layer.Layer<
         mode: input.agent.mode,
       })
 
-      const [language, cfg, item, info] = yield* Effect.all(
+      const [language, baseCfg, baseItem, info] = yield* Effect.all(
         [
           provider.getLanguage(input.model),
           config.get(),
@@ -201,6 +204,25 @@ const live: Layer.Layer<
         ],
         { concurrency: "unbounded" },
       )
+      // kilocode_change start - overlay per-tab settings (compaction, OpenRouter provider routing)
+      const cfg = mergeSessionTabConfig(baseCfg, input.tabConfig ?? null)
+      const tabOpenRouterRouting =
+        baseItem.id === "openrouter" && input.tabConfig?.provider?.openrouter?.options
+          ? (input.tabConfig.provider.openrouter.options as Record<string, unknown>).provider
+          : undefined
+      const item =
+        baseItem.id === "openrouter" && tabOpenRouterRouting !== undefined
+          ? {
+              ...baseItem,
+              options: {
+                ...baseItem.options,
+                ...(tabOpenRouterRouting === null
+                  ? { provider: undefined }
+                  : { provider: tabOpenRouterRouting }),
+              },
+            }
+          : baseItem
+      // kilocode_change end
       const isWorkflow = language instanceof GitLabWorkflowLanguageModel
       const base = yield* LLMRequestPrep.prepare({
         ...input,
@@ -247,6 +269,7 @@ const live: Layer.Layer<
           overhead: usage.overhead,
           continuation: usage.continuation,
           reported: input.reportedContextTokens,
+          justCompacted: input.justCompacted, // kilocode_change
         })
       ) {
         return yield* Effect.fail(new KiloSessionOverflow.PreflightError())

@@ -34,6 +34,7 @@ const IndexingConsent = Schema.Struct({
 export const IndexingSessionQuery = Schema.Struct({
   ...WorkspaceRoutingQuery.fields,
   sessionID: Schema.optional(Schema.String),
+  override: Schema.optional(Schema.String),
 })
 
 export const IndexingPaths = {

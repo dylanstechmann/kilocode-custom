@@ -24,6 +24,8 @@ import { KiloCompactionPayloadRecovery } from "@/kilocode/session/compaction-pay
 import { KiloCompactionChunks } from "@/kilocode/session/compaction-chunks"
 import { SessionExport } from "@/kilocode/session-export"
 import { KiloSession } from "@/kilocode/session"
+import { KiloSessionOverflow } from "@/kilocode/session/overflow"
+import { mergeSessionTabConfig, resolveSessionTabConfig } from "@/kilocode/session-config"
 // kilocode_change end
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -130,10 +132,14 @@ function completedCompactions(messages: SessionV1.WithParts[]) {
 
 // kilocode_change start
 function preserveRecentBudget(input: { cfg: ConfigV1.Info; model: Provider.Model; outputTokenMax?: number }) {
-  return (
-    input.cfg.compaction?.preserve_recent_tokens ??
-    Math.min(MAX_PRESERVE_RECENT_TOKENS, Math.max(MIN_PRESERVE_RECENT_TOKENS, Math.floor(usable(input) * 0.25)))
-  )
+  if (input.cfg.compaction?.preserve_recent_tokens !== undefined) {
+    return input.cfg.compaction.preserve_recent_tokens
+  }
+  const usableBudget = usable(input)
+  const cap = KiloSessionOverflow.limit({ cfg: input.cfg, model: input.model, usable: usableBudget })
+  const base = cap > 0 ? cap : usableBudget
+  if (base <= 0) return MIN_PRESERVE_RECENT_TOKENS
+  return Math.min(MAX_PRESERVE_RECENT_TOKENS, Math.max(Math.min(MIN_PRESERVE_RECENT_TOKENS, Math.floor(base * 0.25)), Math.floor(base * 0.25)))
 }
 // kilocode_change end
 
@@ -184,6 +190,7 @@ export interface Interface {
   readonly isOverflow: (input: {
     tokens: SessionV1.Assistant["tokens"]
     model: Provider.Model
+    sessionID?: SessionID // kilocode_change
   }) => Effect.Effect<boolean>
   // kilocode_change start - callers that already loaded the transcript pass it as messages; returns cleared outputs
   readonly prune: (input: {
@@ -225,12 +232,21 @@ const layer = Layer.effect(
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service // kilocode_change
 
+    const sessionConfig = (sessionID?: SessionID) =>
+      Effect.gen(function* () {
+        const base = yield* config.get()
+        if (!sessionID) return base
+        const tab = yield* resolveSessionTabConfig(sessionID).pipe(Effect.provideService(Session.Service, session))
+        return mergeSessionTabConfig(base, tab)
+      })
+
     const isOverflow = Effect.fn("SessionCompaction.isOverflow")(function* (input: {
       tokens: SessionV1.Assistant["tokens"]
       model: Provider.Model
+      sessionID?: SessionID
     }) {
       return overflow({
-        cfg: yield* config.get(),
+        cfg: yield* sessionConfig(input.sessionID),
         tokens: input.tokens,
         model: input.model,
         outputTokenMax: flags.outputTokenMax,
@@ -307,7 +323,7 @@ const layer = Layer.effect(
       reason?: PruneReason
       messages?: SessionV1.WithParts[]
     }) {
-      const cfg = yield* config.get()
+      const cfg = yield* sessionConfig(input.sessionID)
       const reason = input.reason ?? "normal"
       if (cfg.compaction?.prune === false) return 0
       if (reason === "normal" && cfg.compaction?.prune !== true) return 0
@@ -424,11 +440,13 @@ const layer = Layer.effect(
       }
       // kilocode_change end
 
+      const cfg = yield* sessionConfig(input.sessionID)
       const agent = yield* agents.get("compaction")
-      const model = agent.model
-        ? yield* provider.getModel(agent.model.providerID, agent.model.modelID).pipe(Effect.orDie)
+      const tabCompactionModel = cfg.agent?.compaction?.model ? Provider.parseModel(cfg.agent.compaction.model) : undefined
+      const compactionModelRef = tabCompactionModel ?? agent.model
+      const model = compactionModelRef
+        ? yield* provider.getModel(compactionModelRef.providerID, compactionModelRef.modelID).pipe(Effect.orDie)
         : yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
-      const cfg = yield* config.get()
       const history = compactionPart && messages.at(-1)?.info.id === input.parentID ? messages.slice(0, -1) : messages
       const prior = completedCompactions(history)
       const hidden = new Set(prior.flatMap((item) => [item.userIndex, item.assistantIndex]))

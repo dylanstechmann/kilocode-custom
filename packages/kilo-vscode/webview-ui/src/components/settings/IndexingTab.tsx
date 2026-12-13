@@ -1,6 +1,7 @@
-import { Component, For, Show, createMemo, createSignal } from "solid-js"
+import { Component, For, Show, createEffect, createMemo, createSignal, onMount } from "solid-js"
 import { Button } from "@kilocode/kilo-ui/button"
 import { Card } from "@kilocode/kilo-ui/card"
+import { Collapsible } from "@kilocode/kilo-ui/collapsible"
 import {
   DEFAULT_VECTOR_STORE,
   isFileExtension,
@@ -12,39 +13,41 @@ import { Select } from "@kilocode/kilo-ui/select"
 import { Switch } from "@kilocode/kilo-ui/switch"
 import { TextField } from "@kilocode/kilo-ui/text-field"
 import { useConfig } from "../../context/config"
-import { formatIndexingLabel, useIndexing } from "../../context/indexing"
+import { useTabConfig } from "../../context/tab-config"
+import { formatIndexingLabel, indexingTone, useIndexing } from "../../context/indexing"
 import { useKiloEmbeddingModels } from "../../context/kilo-embedding-models"
 import { useLanguage } from "../../context/language"
 import { useProvider } from "../../context/provider"
 import { useServer } from "../../context/server"
-import { useVSCode } from "../../context/vscode"
+import { useSession } from "../../context/session"
+import { COMPOSER } from "../../context/session-model-store"
+import { hasSessionIndexingOverride } from "../../context/session-indexing-state"
+import { compactIndexingOverride } from "../../context/tab-config-utils"
 import type {
   IndexingConfig,
   IndexingProvider as ProviderId,
+  IndexingStatus,
   IndexingWatcherMode,
+  SessionIndexingOverride,
 } from "../../types/messages"
 import { KILO_PROVIDER_ID } from "../../../../src/shared/provider-model"
 import SettingsRow from "./SettingsRow"
-import {
-  indexingConfig,
-  indexingDescription,
-  indexingEnabled,
-  indexingEnabledInherited,
-  indexingInheritance,
-  indexingSource,
-  indexingUpdate,
-  type IndexingScope,
-  type IndexingSource,
-} from "./indexing-tab-state"
 
 type Option = { value: string; label: string }
-type Project = { id: string; root: string; label: string }
 type TuningKey =
   | "searchMinScore"
   | "searchMaxResults"
   | "embeddingBatchSize"
   | "scannerMaxBatchRetries"
   | "watcherDebounceMs"
+
+const DISABLED_STATUS: IndexingStatus = {
+  state: "Disabled",
+  message: "Indexing disabled for this tab.",
+  processedFiles: 0,
+  totalFiles: 0,
+  percent: 0,
+}
 
 const allProviders: { value: ProviderId; label: string }[] = [
   { value: "kilo", label: "Kilo" },
@@ -77,15 +80,11 @@ const tuning: Array<{ key: TuningKey; label: string; placeholder: string; min?: 
   { key: "watcherDebounceMs", label: "Watcher Debounce (ms)", placeholder: "1500", min: 250, max: 60000 },
 ]
 
-function sourceLabel(source: IndexingSource) {
-  if (source === "global") return "Global"
-  if (source === "local") return "Local"
-  if (source === "mixed") return "Global + Local"
-  if (source === "default") return "Default"
-  return ""
+function isRemoteSessionID(id: string | undefined): id is string {
+  return Boolean(id && id !== COMPOSER && !id.startsWith("cloud:") && !/^(?:sidebar-)?pending:/.test(id))
 }
 
-function providerFields(provider: ProviderId | undefined): Array<{ key: string; label: string; placeholder: string }> {
+function sharedCredentialFields(provider: ProviderId | undefined): Array<{ key: string; label: string; placeholder: string }> {
   if (provider === "kilo") return []
   if (provider === "openai") return [{ key: "apiKey", label: "API Key", placeholder: "sk-..." }]
   if (provider === "ollama") return [{ key: "baseUrl", label: "Base URL", placeholder: "http://localhost:11434" }]
@@ -105,131 +104,153 @@ function providerFields(provider: ProviderId | undefined): Array<{ key: string; 
     ]
   }
   if (provider === "openrouter") {
-    return [
-      { key: "apiKey", label: "API Key", placeholder: "sk-or-..." },
-      { key: "specificProvider", label: "Specific Provider", placeholder: "optional" },
-    ]
+    return [{ key: "apiKey", label: "API Key", placeholder: "sk-or-..." }]
   }
   if (provider === "voyage") return [{ key: "apiKey", label: "API Key", placeholder: "pa-..." }]
   return []
 }
 
-/** Config scope switcher plus the scope-derived enable switch. */
-const ScopeRows: Component<{
-  scope: IndexingScope
-  enabled: boolean
-  inherited: boolean
-  t: (key: string) => string
-  tag: () => string | undefined
-  onScope: (next: IndexingScope) => void
-  onEnabled: (next: boolean) => void
-}> = (props) => {
-  const scope = () => props.scope
-  const language = { t: props.t }
-  const enabled = () => props.enabled
-  const inherited = () => props.inherited
-  const changeScope = props.onScope
-  const saveEnabled = props.onEnabled
-  const tag = props.tag
-  return (
-    <>
-      <SettingsRow
-        title="Configuration scope"
-        description={
-          scope() === "global"
-            ? language.t("settings.indexing.globalEnable.description")
-            : language.t("settings.indexing.projectEnable.description")
-        }
-      >
-        <div style={{ display: "flex", gap: "8px" }}>
-          <Button
-            variant={scope() === "global" ? "primary" : "secondary"}
-            size="small"
-            onClick={() => changeScope("global")}
-          >
-            {language.t("settings.config.scope.global")}
-          </Button>
-          <Button
-            variant={scope() === "project" ? "primary" : "secondary"}
-            size="small"
-            onClick={() => changeScope("project")}
-          >
-            {language.t("settings.config.scope.local")}
-          </Button>
-        </div>
-      </SettingsRow>
-      <SettingsRow
-        title={
-          scope() === "global"
-            ? language.t("settings.indexing.globalEnable.title")
-            : language.t("settings.indexing.projectEnable.title")
-        }
-        description={
-          inherited()
-            ? `Inherited from global config (${enabled() ? "on" : "off"}) until a project value is saved.`
-            : language.t("settings.indexing.enable.description")
-        }
-        tag={tag}
-      >
-        <Switch checked={enabled()} onChange={saveEnabled} hideLabel>
-          {scope() === "global"
-            ? language.t("settings.indexing.globalEnable.title")
-            : language.t("settings.indexing.projectEnable.title")}
-        </Switch>
-      </SettingsRow>
-    </>
-  )
-}
-
 const IndexingTab: Component = () => {
-  const { globalConfig, projectConfig, settings, updateGlobalConfig, updateProjectConfig, updateSetting } = useConfig()
+  const { settings, updateSetting } = useConfig()
+  const tabConfig = useTabConfig()
   const indexing = useIndexing()
+  const session = useSession()
   const embeds = useKiloEmbeddingModels()
   const language = useLanguage()
   const provider = useProvider()
   const server = useServer()
-  const vscode = useVSCode()
-  const [providerDrafts, setProviderDrafts] = createSignal<Record<string, string>>({})
-  const [storeDrafts, setStoreDrafts] = createSignal<Record<string, string>>({})
-  const [tuningDrafts, setTuningDrafts] = createSignal<Record<string, string>>({})
-  const [extensionDrafts, setExtensionDrafts] = createSignal<Record<string, string>>({})
-  const [extensionErrors, setExtensionErrors] = createSignal<Record<string, string>>({})
-  const [includePathDrafts, setIncludePathDrafts] = createSignal<Record<string, string>>({})
-  const [scope, setScope] = createSignal<IndexingScope>("global")
 
-  const globalCfg = createMemo<IndexingConfig>(() => globalConfig().indexing ?? {})
-  const projectCfg = createMemo<IndexingConfig>(() => projectConfig().indexing ?? {})
-  const raw = createMemo<IndexingConfig>(() => (scope() === "global" ? globalCfg() : projectCfg()))
-  const cfg = createMemo<IndexingConfig>(() => indexingConfig(scope(), globalCfg(), projectCfg()))
-  const enabled = createMemo(() => indexingEnabled(scope(), globalCfg(), projectCfg()))
-  const inherited = createMemo(() => indexingEnabledInherited(scope(), globalCfg(), projectCfg()))
-  const consent = createMemo(() => settings()["indexing.consent"] === true)
-  const projects = createMemo(() => (settings()["indexing.projects"] as Project[] | undefined) ?? [])
-  const projectId = createMemo(() => settings()["indexing.projectId"] as string | undefined)
-  const project = createMemo(() => projects().find((item) => item.id === projectId()))
-  const inheritance = (paths: readonly (readonly string[])[]) =>
-    indexingInheritance(scope(), globalCfg(), projectCfg(), paths)
-  const tag = (current: IndexingScope, paths: readonly (readonly string[])[]) =>
-    sourceLabel(indexingSource(current, globalCfg(), projectCfg(), paths)) || undefined
-  const description = (value: string, paths: readonly (readonly string[])[]) =>
-    indexingDescription(value, inheritance(paths))
-  const changeScope = (next: IndexingScope) => {
-    // Blur first so a pending field edit commits against the scope it was typed in.
-    const active = document.activeElement
-    if (active instanceof HTMLElement) active.blur()
-    setScope(next)
+  const [customPath, setCustomPath] = createSignal("")
+  const [scopeGuardError, setScopeGuardError] = createSignal<string | undefined>(undefined)
+  const [modelDraft, setModelDraft] = createSignal<string | undefined>(undefined)
+  const [dimensionDraft, setDimensionDraft] = createSignal<string | undefined>(undefined)
+  const [openrouterProviderDraft, setOpenrouterProviderDraft] = createSignal<string | undefined>(undefined)
+  const [storeDrafts, setStoreDrafts] = createSignal<Record<string, string>>({})
+  const [credentialDrafts, setCredentialDrafts] = createSignal<Record<string, string>>({})
+  const [tuningDrafts, setTuningDrafts] = createSignal<Record<string, string>>({})
+  const [extensionDraft, setExtensionDraft] = createSignal<string | undefined>(undefined)
+  const [extensionError, setExtensionError] = createSignal<string | undefined>(undefined)
+
+  const scopeId = createMemo(() => tabConfig?.tabId() ?? session.currentSessionID() ?? session.draftSessionID() ?? COMPOSER)
+  const override = createMemo(() => session.sessionIndexing(scopeId()))
+  const baseIndexing = createMemo<IndexingConfig>(() => tabConfig?.importedBaseConfig().indexing ?? {})
+  const hasOverride = createMemo(() => hasSessionIndexingOverride(override()))
+
+  const tabEnabled = createMemo(() => override()?.enabled === true)
+  const explicitWholeWorkspace = createMemo(
+    () => Array.isArray(override()?.includePaths) && override()!.includePaths!.length === 0,
+  )
+  const selectedPaths = createMemo<string[]>(() => {
+    const current = override()?.includePaths
+    if (Array.isArray(current)) return current
+    return normalizeIncludePaths(baseIndexing().includePaths) ?? []
+  })
+  const extraPaths = createMemo(() => {
+    const top = new Set(indexing.subfolders())
+    return selectedPaths().filter((p) => !top.has(p))
+  })
+  const needsFolderBeforeEnable = createMemo(
+    () => indexing.subfolders().length > 0 && selectedPaths().length === 0 && !explicitWholeWorkspace(),
+  )
+
+  const effectiveStatus = createMemo<IndexingStatus>(() => {
+    if (!tabEnabled()) return DISABLED_STATUS
+    return indexing.statusFor(scopeId())
+  })
+  const effectiveTone = createMemo(() => indexingTone(effectiveStatus()))
+  const effectiveLabel = createMemo(() => formatIndexingLabel(effectiveStatus()))
+
+  onMount(() => {
+    indexing.refreshSubfolders()
+  })
+
+  createEffect(() => {
+    const id = scopeId()
+    const current = override()
+    if (current?.enabled !== true) return
+    if (isRemoteSessionID(id)) {
+      indexing.requestStatus(id)
+    } else {
+      indexing.requestStatus(undefined, current, id)
+    }
+  })
+
+  const commitOverride = (patch: Partial<SessionIndexingOverride>) => {
+    const id = scopeId()
+    const merged: SessionIndexingOverride = { ...(override() ?? {}), ...patch }
+    const next = compactIndexingOverride(merged)
+    session.setSessionIndexing(next, id)
+    if (!isRemoteSessionID(id) && next?.enabled === true) {
+      indexing.requestStatus(undefined, next, id)
+    }
   }
 
-  const updateIndexing = (partial: IndexingConfig) => {
-    const patch = { indexing: indexingUpdate(scope(), globalCfg(), projectCfg(), partial) }
-    if (scope() === "global") {
-      updateGlobalConfig(patch)
+  const setEnabled = (nextEnabled: boolean) => {
+    if (nextEnabled && needsFolderBeforeEnable()) {
+      setScopeGuardError(
+        "Select at least one project subfolder below (or explicitly click 'Whole Workspace') before enabling indexing for this tab.",
+      )
       return
     }
-    updateProjectConfig(patch)
+    setScopeGuardError(undefined)
+    if (nextEnabled && !selectedProvider() && kiloAvailable()) {
+      commitOverride({
+        enabled: true,
+        provider: "kilo",
+        model: knownKiloModel(effectiveModel()) ?? (kiloDefault() || null),
+        dimension: null,
+      })
+      return
+    }
+    commitOverride({ enabled: nextEnabled })
   }
 
-  const vectorStore = () => cfg().vectorStore ?? DEFAULT_VECTOR_STORE
+  const updateSelectedPaths = (paths: string[]) => {
+    const normalized = normalizeIncludePaths(paths) ?? []
+    setScopeGuardError(undefined)
+    if (normalized.length === 0 && indexing.subfolders().length > 0) {
+      // Unchecking the last subfolder pauses indexing rather than silently widening to the entire workspace.
+      commitOverride({ enabled: false, includePaths: null })
+      return
+    }
+    commitOverride({ includePaths: normalized })
+  }
+
+  const selectWholeWorkspace = () => {
+    setScopeGuardError(undefined)
+    commitOverride({ includePaths: [] })
+  }
+
+  const toggleSubfolder = (folder: string) => {
+    const current = selectedPaths()
+    if (current.includes(folder)) {
+      updateSelectedPaths(current.filter((item) => item !== folder))
+      return
+    }
+    updateSelectedPaths([...current, folder])
+  }
+
+  const addCustomPath = () => {
+    const trimmed = customPath().trim()
+    if (!trimmed) return
+    const normalized = normalizeIncludePaths([trimmed])
+    if (!normalized || normalized.length === 0) return
+    updateSelectedPaths([...selectedPaths(), ...normalized])
+    setCustomPath("")
+  }
+
+  const triggerRescan = () => {
+    const id = scopeId()
+    const current = override()
+    if (!tabEnabled()) return
+    if (isRemoteSessionID(id)) {
+      indexing.rescan(id)
+    } else if (current) {
+      indexing.rescan(undefined, current, id)
+    }
+  }
+
+  // Effective per-tab values (tab override layered on top of imported global defaults)
   const kiloDefault = () =>
     getKiloEmbeddingModel(embeds.catalog().defaultModel, embeds.catalog())?.id ?? embeds.catalog().defaultModel
   const kiloModels = createMemo(() =>
@@ -240,81 +261,46 @@ const IndexingTab: Component = () => {
   )
   const knownKiloModel = (model: string | null | undefined) =>
     getKiloEmbeddingModel(model ?? undefined, embeds.catalog())?.id
-  const kiloValue = () => knownKiloModel(cfg().model) ?? kiloDefault()
   const kiloAvailable = () => !!server.profileData() || provider.authStates()[KILO_PROVIDER_ID] !== undefined
-  const selectedProvider = () => cfg().provider ?? (kiloAvailable() ? "kilo" : undefined)
-  const staleKiloModel = () => selectedProvider() === "kilo" && !!cfg().model && !knownKiloModel(cfg().model)
+
+  const selectedProvider = createMemo<ProviderId | undefined>(
+    () => override()?.provider ?? baseIndexing().provider ?? (kiloAvailable() ? "kilo" : undefined),
+  )
+  const effectiveModel = createMemo(() => override()?.model ?? baseIndexing().model ?? "")
+  const effectiveDimension = createMemo(() => override()?.dimension ?? baseIndexing().dimension ?? undefined)
+  const kiloValue = () => knownKiloModel(effectiveModel()) ?? kiloDefault()
+  const staleKiloModel = () => selectedProvider() === "kilo" && !!effectiveModel() && !knownKiloModel(effectiveModel())
   const providers = createMemo(() =>
     allProviders.filter((item) => item.value !== "kilo" || kiloAvailable() || selectedProvider() === "kilo"),
   )
-  const fields = createMemo(() => providerFields(selectedProvider()))
+  const vectorStore = createMemo(() => override()?.vectorStore ?? baseIndexing().vectorStore ?? DEFAULT_VECTOR_STORE)
+  const effectiveWatcherMode = createMemo<IndexingWatcherMode>(
+    () => override()?.watcherMode ?? baseIndexing().watcherMode ?? "live",
+  )
+  const effectiveOpenRouterSpecificProvider = createMemo(
+    () => override()?.openrouterSpecificProvider ?? baseIndexing().openrouter?.specificProvider ?? "",
+  )
+  const effectiveLanceDbDir = createMemo(
+    () => override()?.lancedbDirectory ?? baseIndexing().lancedb?.directory ?? "",
+  )
+  const effectiveQdrantUrl = createMemo(() => override()?.qdrantUrl ?? baseIndexing().qdrant?.url ?? "")
 
   const saveProvider = (next: ProviderId | undefined) => {
+    setModelDraft(undefined)
+    setDimensionDraft(undefined)
     if (next === "kilo") {
-      const model = knownKiloModel(cfg().model) ?? (kiloDefault() || null)
-      updateIndexing({
-        provider: next,
-        model,
-        dimension: null,
-      })
+      const model = knownKiloModel(effectiveModel()) ?? (kiloDefault() || null)
+      commitOverride({ provider: next, model, dimension: null })
       return
     }
-    updateIndexing({ provider: next, model: null, dimension: null })
-  }
-
-  /** Machine-local consent for the selected project; never written to config. */
-  const saveConsent = (granted: boolean) => {
-    const id = projectId()
-    if (id) vscode.postMessage({ type: "setIndexingConsent", projectId: id, enabled: granted })
-  }
-
-  const saveEnabled = (next: boolean) => {
-    if (next && !cfg().provider && kiloAvailable()) {
-      updateIndexing({
-        enabled: next,
-        provider: "kilo",
-        model: knownKiloModel(cfg().model) ?? (kiloDefault() || null),
-        dimension: null,
-      })
-      return
-    }
-    updateIndexing({ enabled: next })
+    commitOverride({ provider: next ?? null, model: null, dimension: null })
   }
 
   const saveModel = (value: string) => {
+    setModelDraft(undefined)
     if (selectedProvider() === "kilo") return
     const trimmed = value.trim()
-    updateIndexing({ model: trimmed || null })
-  }
-
-  const providerValue = (group: string, key: string) => {
-    const draftKey = `${scope()}.${group}.${key}`
-    const draft = providerDrafts()[draftKey]
-    if (draft !== undefined) return draft
-    const value = (cfg()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined)?.[key]
-    return value ?? ""
-  }
-
-  const storeValue = (group: "qdrant" | "lancedb", key: string) => {
-    const draftKey = `${scope()}.${group}.${key}`
-    const draft = storeDrafts()[draftKey]
-    if (draft !== undefined) return draft
-    const value = (cfg()[group] as Record<string, string | undefined> | undefined)?.[key]
-    return value ?? ""
-  }
-
-  const saveProviderField = (group: ProviderId, key: string, value: string) => {
-    const current = (raw()[group] as Record<string, string | undefined> | undefined) ?? {}
-    updateIndexing({ [group]: { ...current, [key]: value.trim() || undefined } })
-    const draftKey = `${scope()}.${group}.${key}`
-    setProviderDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== draftKey)))
-  }
-
-  const saveStoreField = (group: "qdrant" | "lancedb", key: string, value: string) => {
-    const current = (raw()[group] as Record<string, string | undefined> | undefined) ?? {}
-    updateIndexing({ [group]: { ...current, [key]: value.trim() || undefined } })
-    const draftKey = `${scope()}.${group}.${key}`
-    setStoreDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== draftKey)))
+    commitOverride({ model: trimmed || null })
   }
 
   const saveNumber = (
@@ -324,37 +310,33 @@ const IndexingTab: Component = () => {
   ) => {
     const trimmed = value.trim()
     if (!trimmed) {
-      updateIndexing({ [key]: key === "dimension" ? null : undefined })
-      if (key !== "dimension") {
-        const draftKey = `${scope()}.${key}`
-        setTuningDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== draftKey)))
-      }
+      commitOverride({ [key]: null })
+      if (key === "dimension") setDimensionDraft(undefined)
+      else setTuningDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== key)))
       return
     }
-
     const num = Number(trimmed)
     if (Number.isNaN(num)) return
     if (options?.integer && !Number.isInteger(num)) return
     if (options?.min !== undefined && num < options.min) return
     if (options?.max !== undefined && num > options.max) return
-    updateIndexing({ [key]: num })
-    if (key !== "dimension") {
-      const draftKey = `${scope()}.${key}`
-      setTuningDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== draftKey)))
-    }
+    commitOverride({ [key]: num })
+    if (key === "dimension") setDimensionDraft(undefined)
+    else setTuningDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== key)))
   }
 
   const tuningValue = (key: TuningKey) => {
-    const draft = tuningDrafts()[`${scope()}.${key}`]
+    const draft = tuningDrafts()[key]
     if (draft !== undefined) return draft
-    const value = cfg()[key]
+    const value = override()?.[key] ?? baseIndexing()[key]
     return value === undefined || value === null ? "" : String(value)
   }
 
   const extensionValue = () => {
-    const draft = extensionDrafts()[scope()]
+    const draft = extensionDraft()
     if (draft !== undefined) return draft
-    return cfg().fileExtensions?.join(", ") ?? ""
+    const list = override()?.fileExtensions ?? baseIndexing().fileExtensions
+    return list?.join(", ") ?? ""
   }
 
   const saveExtensions = (value: string) => {
@@ -364,75 +346,84 @@ const IndexingTab: Component = () => {
       .filter(Boolean)
     const invalid = values.find((item) => !isFileExtension(item))
     if (invalid) {
-      setExtensionErrors((prev) => ({
-        ...prev,
-        [scope()]: language.t("settings.indexing.fileExtensions.invalid", { extension: invalid }),
-      }))
+      setExtensionError(language.t("settings.indexing.fileExtensions.invalid", { extension: invalid }))
       return
     }
-    updateIndexing({ fileExtensions: parseFileExtensions(value) })
-    setExtensionDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== scope())))
-    setExtensionErrors((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== scope())))
+    commitOverride({ fileExtensions: values.length > 0 ? parseFileExtensions(value) ?? null : null })
+    setExtensionDraft(undefined)
+    setExtensionError(undefined)
   }
 
-  const includePathsValue = () => {
-    const draft = includePathDrafts()[scope()]
+  const credFields = createMemo(() => sharedCredentialFields(selectedProvider()))
+
+  const sharedCredentialValue = (group: string, key: string) => {
+    const draftKey = `${group}.${key}`
+    const draft = credentialDrafts()[draftKey]
     if (draft !== undefined) return draft
-    return cfg().includePaths?.join(", ") ?? ""
+    const value = (baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined)?.[key]
+    return value ?? ""
   }
 
-  const saveIncludePaths = (value: string) => {
-    const rawItems = value
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean)
-    const normalized = rawItems.length > 0 ? normalizeIncludePaths(rawItems) : undefined
-    updateIndexing({ includePaths: normalized && normalized.length > 0 ? normalized : undefined })
-    setIncludePathDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== scope())))
+  const saveSharedCredential = (group: ProviderId | "qdrant", key: string, value: string) => {
+    const current = (baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined) ?? {}
+    tabConfig?.saveSharedGlobalConfig({
+      indexing: {
+        [group]: { ...current, [key]: value.trim() || undefined },
+      },
+    })
+    const draftKey = `${group}.${key}`
+    setCredentialDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== draftKey)))
   }
 
-  const content = (_scope: IndexingScope) => (
+  const sharedCredentialSaved = createMemo(() => {
+    const group = selectedProvider()
+    if (!group || group === "kilo") return false
+    const entry = baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined
+    return Boolean(entry?.apiKey || entry?.baseUrl || entry?.region)
+  })
+
+  return (
     <div style={{ display: "flex", "flex-direction": "column", gap: "16px" }}>
       <Card>
-        <SettingsRow title="Project" description={project()?.root ?? "Select a project for indexing consent."}>
-          <Select
-            options={projects()}
-            current={project()}
-            value={(item) => item.id}
-            label={(item) => `${item.label} - ${item.root}`}
-            onSelect={(item) => item && vscode.postMessage({ type: "requestIndexingSettings", projectId: item.id })}
-            variant="secondary"
-            size="small"
-            triggerVariant="settings"
-            placeholder="Select a project"
-          />
-        </SettingsRow>
-        <SettingsRow title={language.t("settings.indexing.status.title")} description={indexing.status().message}>
-          <span class={`indexing-status-badge indexing-status-badge--${indexing.tone()}`}>
-            {formatIndexingLabel(indexing.status())}
-          </span>
+        <SettingsRow
+          title={language.t("settings.indexing.status.title")}
+          description={effectiveStatus().message}
+        >
+          <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
+            <span class={`indexing-status-badge indexing-status-badge--${effectiveTone()}`}>{effectiveLabel()}</span>
+            <Show when={tabEnabled()}>
+              <Button size="small" variant="secondary" onClick={triggerRescan}>
+                Re-scan now
+              </Button>
+            </Show>
+          </div>
         </SettingsRow>
         <SettingsRow
           title={language.t("settings.indexing.enable.title")}
-          description={language.t("settings.indexing.enable.description")}
+          description="Indexes only the folder(s) selected for this tab. Tabs using the same folder and embedding model automatically share a single index worker."
         >
-          <Switch checked={consent()} onChange={saveConsent} hideLabel>
+          <Switch checked={tabEnabled()} onChange={setEnabled} hideLabel>
             {language.t("settings.indexing.enable.title")}
           </Switch>
         </SettingsRow>
-        <ScopeRows
-          scope={scope()}
-          enabled={enabled()}
-          inherited={inherited()}
-          t={language.t}
-          tag={() => tag(scope(), [["enabled"]])}
-          onScope={changeScope}
-          onEnabled={saveEnabled}
-        />
+        <Show when={scopeGuardError()}>
+          {(err) => (
+            <div
+              style={{
+                padding: "8px 12px",
+                color: "var(--vscode-editorWarning-foreground, #cca700)",
+                "font-size": "var(--kilo-font-size-12)",
+                "border-bottom": "1px solid var(--border-weak-base)",
+              }}
+            >
+              {err()}
+            </div>
+          )}
+        </Show>
         <SettingsRow
           title={language.t("settings.indexing.showButton.title")}
           description={language.t("settings.indexing.showButton.description")}
-          last
+          last={!hasOverride()}
         >
           <Switch
             checked={Boolean(settings()["indexing.showButtonWhenDisabled"] ?? true)}
@@ -442,13 +433,151 @@ const IndexingTab: Component = () => {
             {language.t("settings.indexing.showButton.title")}
           </Switch>
         </SettingsRow>
+        <Show when={hasOverride()}>
+          <SettingsRow
+            title="Reset tab indexing"
+            description="Disable indexing for this tab and clear all per-tab folder and model overrides."
+            last
+          >
+            <Button
+              size="small"
+              variant="ghost"
+              onClick={() => {
+                setScopeGuardError(undefined)
+                session.setSessionIndexing(null, scopeId())
+              }}
+            >
+              Reset
+            </Button>
+          </SettingsRow>
+        </Show>
       </Card>
 
+      {/* Project / Subfolder Scope Card */}
+      <Card>
+        <div style={{ padding: "12px 0", display: "flex", "flex-direction": "column", gap: "10px" }}>
+          <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
+            <div style={{ display: "flex", "flex-direction": "column", gap: "2px" }}>
+              <span style={{ "font-size": "var(--kilo-font-size-13)", "font-weight": "500" }}>
+                Indexed Project Subfolders (this tab)
+              </span>
+              <span
+                style={{
+                  "font-size": "var(--kilo-font-size-12)",
+                  color: "var(--text-weak-base, var(--vscode-descriptionForeground))",
+                }}
+              >
+                Pick only the subfolder(s) you want indexed in this tab instead of crawling the entire workspace.
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+              <Button size="small" variant="ghost" onClick={() => indexing.refreshSubfolders()}>
+                Refresh
+              </Button>
+              <Button
+                size="small"
+                variant={explicitWholeWorkspace() ? "primary" : "secondary"}
+                onClick={selectWholeWorkspace}
+              >
+                Whole Workspace
+              </Button>
+            </div>
+          </div>
+
+          <Show
+            when={indexing.subfolders().length > 0}
+            fallback={
+              <div
+                style={{
+                  "font-size": "var(--kilo-font-size-12)",
+                  color: "var(--text-weak-base, var(--vscode-descriptionForeground))",
+                }}
+              >
+                No top-level subfolders found in this workspace.
+              </div>
+            }
+          >
+            <div
+              style={{
+                display: "grid",
+                "grid-template-columns": "repeat(auto-fill, minmax(200px, 1fr))",
+                gap: "6px",
+                "max-height": "220px",
+                "overflow-y": "auto",
+                padding: "8px",
+                border: "1px solid var(--border-weak-base)",
+                "border-radius": "6px",
+              }}
+            >
+              <For each={indexing.subfolders()}>
+                {(folder) => {
+                  const checked = () => selectedPaths().includes(folder)
+                  return (
+                    <label
+                      style={{
+                        display: "flex",
+                        "align-items": "center",
+                        gap: "8px",
+                        cursor: "pointer",
+                        "font-size": "var(--kilo-font-size-12)",
+                        padding: "2px 4px",
+                      }}
+                    >
+                      <input type="checkbox" checked={checked()} onChange={() => toggleSubfolder(folder)} />
+                      <span style={{ overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
+                        {folder}
+                      </span>
+                    </label>
+                  )
+                }}
+              </For>
+            </div>
+          </Show>
+
+          <Show when={extraPaths().length > 0}>
+            <div class="indexing-popover-chips">
+              <For each={extraPaths()}>
+                {(pathItem) => (
+                  <button
+                    type="button"
+                    class="indexing-popover-chip"
+                    title="Remove path"
+                    onClick={() => updateSelectedPaths(selectedPaths().filter((item) => item !== pathItem))}
+                  >
+                    <span>{pathItem}</span>
+                    <span>×</span>
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
+
+          <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+            <div style={{ flex: 1 }}>
+              <TextField
+                value={customPath()}
+                placeholder="Add nested subfolder (e.g. uniStemCourseSimulators/app)"
+                onChange={setCustomPath}
+                onKeyDown={(e: KeyboardEvent) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault()
+                    addCustomPath()
+                  }
+                }}
+              />
+            </div>
+            <Button size="small" variant="secondary" onClick={addCustomPath} disabled={!customPath().trim()}>
+              Add Folder
+            </Button>
+          </div>
+        </div>
+      </Card>
+
+      {/* Per-tab Embedding Model */}
       <Card>
         <SettingsRow
           title={language.t("settings.indexing.provider.title")}
-          description={description(language.t("settings.indexing.provider.description"), [["provider"]])}
-          tag={() => tag(scope(), [["provider"]])}
+          description="Embedding provider for this tab (defaults imported from your stored config)."
         >
           <Select
             options={providers()}
@@ -466,15 +595,14 @@ const IndexingTab: Component = () => {
           <Show when={kiloModels().length > 0}>
             <SettingsRow
               title={language.t("settings.indexing.kiloModel.title")}
-              description={description(language.t("settings.indexing.kiloModel.description"), [["model"]])}
-              tag={() => tag(scope(), [["model"]])}
+              description={language.t("settings.indexing.kiloModel.description")}
             >
               <Select
                 options={kiloModels()}
                 current={kiloModels().find((item) => item.value === kiloValue())}
                 value={(item) => item.value}
                 label={(item) => item.label}
-                onSelect={(item) => updateIndexing({ model: item?.value ?? kiloDefault(), dimension: null })}
+                onSelect={(item) => commitOverride({ model: item?.value ?? kiloDefault(), dimension: null })}
                 variant="secondary"
                 size="small"
                 triggerVariant="settings"
@@ -486,35 +614,55 @@ const IndexingTab: Component = () => {
         <Show when={selectedProvider() !== "kilo"}>
           <SettingsRow
             title={language.t("settings.indexing.model.title")}
-            description={description(language.t("settings.indexing.model.description"), [["model"]])}
-            tag={() => tag(scope(), [["model"]])}
+            description={language.t("settings.indexing.model.description")}
           >
-            <TextField value={cfg().model ?? ""} placeholder="Enter model ID" onChange={saveModel} />
+            <TextField
+              value={modelDraft() ?? effectiveModel()}
+              placeholder="Enter model ID"
+              onInput={(e: InputEvent) => setModelDraft((e.currentTarget as HTMLInputElement).value)}
+              onBlur={(e: FocusEvent) => saveModel((e.currentTarget as HTMLInputElement).value)}
+              onChange={saveModel}
+            />
           </SettingsRow>
         </Show>
         <SettingsRow
           title={language.t("settings.indexing.dimension.title")}
-          description={
-            selectedProvider() === "kilo"
-              ? language.t("settings.indexing.dimension.description")
-              : description(language.t("settings.indexing.dimension.description"), [["dimension"]])
-          }
-          tag={() => (selectedProvider() === "kilo" ? undefined : tag(scope(), [["dimension"]]))}
-          last={!selectedProvider() || (fields().length === 0 && !(selectedProvider() === "kilo" && !kiloAvailable()))}
+          description={language.t("settings.indexing.dimension.description")}
+          last={selectedProvider() !== "openrouter" && !(selectedProvider() === "kilo" && !kiloAvailable())}
         >
           <TextField
             value={
-              staleKiloModel() || cfg().dimension === undefined || cfg().dimension === null
-                ? ""
-                : String(cfg().dimension)
+              dimensionDraft() ??
+              (staleKiloModel() || effectiveDimension() === undefined ? "" : String(effectiveDimension()))
             }
             placeholder={
               selectedProvider() === "kilo" ? "Provided by Kilo" : language.t("settings.indexing.dimension.placeholder")
             }
             disabled={selectedProvider() === "kilo"}
-            onChange={(value) => saveNumber("dimension", value, { integer: true, min: 1 })}
+            onInput={(e: InputEvent) => setDimensionDraft((e.currentTarget as HTMLInputElement).value)}
+            onBlur={(e: FocusEvent) =>
+              saveNumber("dimension", (e.currentTarget as HTMLInputElement).value, { integer: true, min: 1 })
+            }
           />
         </SettingsRow>
+        <Show when={selectedProvider() === "openrouter"}>
+          <SettingsRow
+            title="OpenRouter Specific Provider"
+            description="Optional provider slug override for OpenRouter embeddings on this tab. Leave blank to inherit this tab's OpenRouter provider sorting."
+            last
+          >
+            <TextField
+              value={openrouterProviderDraft() ?? effectiveOpenRouterSpecificProvider()}
+              placeholder="optional"
+              onInput={(e: InputEvent) => setOpenrouterProviderDraft((e.currentTarget as HTMLInputElement).value)}
+              onBlur={(e: FocusEvent) => {
+                const value = (e.currentTarget as HTMLInputElement).value.trim()
+                setOpenrouterProviderDraft(undefined)
+                commitOverride({ openrouterSpecificProvider: value || null })
+              }}
+            />
+          </SettingsRow>
+        </Show>
         <Show when={selectedProvider() === "kilo" && !kiloAvailable()}>
           <SettingsRow
             title={language.t("settings.indexing.kiloSignIn.title")}
@@ -524,54 +672,20 @@ const IndexingTab: Component = () => {
             <span />
           </SettingsRow>
         </Show>
-        <Show when={fields().length > 0 ? selectedProvider() : undefined} keyed>
-          {(group) => {
-            const fields = providerFields(group)
-            const name = allProviders.find((item) => item.value === group)?.label ?? group
-            return (
-              <For each={fields}>
-                {(field, index) => (
-                  <SettingsRow
-                    title={`${name} ${field.label}`}
-                    description={description(language.t("settings.indexing.providerField.description"), [
-                      [group, field.key],
-                    ])}
-                    tag={() => tag(scope(), [[group, field.key]])}
-                    last={index() === fields.length - 1}
-                  >
-                    <TextField
-                      type={field.key === "apiKey" ? "password" : undefined}
-                      value={providerValue(group, field.key)}
-                      placeholder={field.placeholder}
-                      onInput={(e: InputEvent) => {
-                        const target = e.currentTarget as HTMLInputElement
-                        setProviderDrafts((prev) => ({ ...prev, [`${scope()}.${group}.${field.key}`]: target.value }))
-                      }}
-                      onBlur={(e: FocusEvent) => {
-                        const target = e.currentTarget as HTMLInputElement
-                        saveProviderField(group, field.key, target.value)
-                      }}
-                    />
-                  </SettingsRow>
-                )}
-              </For>
-            )
-          }}
-        </Show>
       </Card>
 
+      {/* Per-tab Vector Store & Tuning */}
       <Card>
         <SettingsRow
           title={language.t("settings.indexing.vectorStore.title")}
-          description={description(language.t("settings.indexing.vectorStore.description"), [["vectorStore"]])}
-          tag={() => tag(scope(), [["vectorStore"]])}
+          description={language.t("settings.indexing.vectorStore.description")}
         >
           <Select
             options={stores}
             current={stores.find((item) => item.value === vectorStore())}
             value={(item) => item.value}
             label={(item) => item.label}
-            onSelect={(item) => updateIndexing({ vectorStore: item?.value as "lancedb" | "qdrant" | undefined })}
+            onSelect={(item) => commitOverride({ vectorStore: item?.value as "lancedb" | "qdrant" | undefined })}
             variant="secondary"
             size="small"
             triggerVariant="settings"
@@ -582,108 +696,59 @@ const IndexingTab: Component = () => {
           fallback={
             <SettingsRow
               title={language.t("settings.indexing.lancedbDirectory.title")}
-              description={description(language.t("settings.indexing.lancedbDirectory.description"), [
-                ["lancedb", "directory"],
-              ])}
-              tag={() => tag(scope(), [["lancedb", "directory"]])}
-              last
+              description={language.t("settings.indexing.lancedbDirectory.description")}
             >
               <TextField
-                value={storeValue("lancedb", "directory")}
+                value={storeDrafts()["lancedb.directory"] ?? effectiveLanceDbDir()}
                 placeholder={language.t("settings.indexing.lancedbDirectory.placeholder")}
-                onInput={(e: InputEvent) => {
-                  const target = e.currentTarget as HTMLInputElement
-                  setStoreDrafts((prev) => ({ ...prev, [`${scope()}.lancedb.directory`]: target.value }))
-                }}
+                onInput={(e: InputEvent) =>
+                  setStoreDrafts((prev) => ({
+                    ...prev,
+                    "lancedb.directory": (e.currentTarget as HTMLInputElement).value,
+                  }))
+                }
                 onBlur={(e: FocusEvent) => {
-                  const target = e.currentTarget as HTMLInputElement
-                  saveStoreField("lancedb", "directory", target.value)
+                  const val = (e.currentTarget as HTMLInputElement).value.trim()
+                  setStoreDrafts((prev) =>
+                    Object.fromEntries(Object.entries(prev).filter(([k]) => k !== "lancedb.directory")),
+                  )
+                  commitOverride({ lancedbDirectory: val || null })
                 }}
               />
             </SettingsRow>
           }
         >
-          <>
-            <SettingsRow
-              title={language.t("settings.indexing.qdrantUrl.title")}
-              description={description(language.t("settings.indexing.qdrantUrl.description"), [["qdrant", "url"]])}
-              tag={() => tag(scope(), [["qdrant", "url"]])}
-            >
-              <TextField
-                value={storeValue("qdrant", "url")}
-                placeholder="http://localhost:6333"
-                onInput={(e: InputEvent) => {
-                  const target = e.currentTarget as HTMLInputElement
-                  setStoreDrafts((prev) => ({ ...prev, [`${scope()}.qdrant.url`]: target.value }))
-                }}
-                onBlur={(e: FocusEvent) => {
-                  const target = e.currentTarget as HTMLInputElement
-                  saveStoreField("qdrant", "url", target.value)
-                }}
-              />
-            </SettingsRow>
-            <SettingsRow
-              title={language.t("settings.indexing.qdrantApiKey.title")}
-              description={description(language.t("settings.indexing.qdrantApiKey.description"), [
-                ["qdrant", "apiKey"],
-              ])}
-              tag={() => tag(scope(), [["qdrant", "apiKey"]])}
-              last
-            >
-              <TextField
-                type="password"
-                value={storeValue("qdrant", "apiKey")}
-                placeholder={language.t("settings.indexing.qdrantApiKey.placeholder")}
-                onInput={(e: InputEvent) => {
-                  const target = e.currentTarget as HTMLInputElement
-                  setStoreDrafts((prev) => ({ ...prev, [`${scope()}.qdrant.apiKey`]: target.value }))
-                }}
-                onBlur={(e: FocusEvent) => {
-                  const target = e.currentTarget as HTMLInputElement
-                  saveStoreField("qdrant", "apiKey", target.value)
-                }}
-              />
-            </SettingsRow>
-          </>
+          <SettingsRow
+            title={language.t("settings.indexing.qdrantUrl.title")}
+            description={language.t("settings.indexing.qdrantUrl.description")}
+          >
+            <TextField
+              value={storeDrafts()["qdrant.url"] ?? effectiveQdrantUrl()}
+              placeholder="http://localhost:6333"
+              onInput={(e: InputEvent) =>
+                setStoreDrafts((prev) => ({
+                  ...prev,
+                  "qdrant.url": (e.currentTarget as HTMLInputElement).value,
+                }))
+              }
+              onBlur={(e: FocusEvent) => {
+                const val = (e.currentTarget as HTMLInputElement).value.trim()
+                setStoreDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => k !== "qdrant.url")))
+                commitOverride({ qdrantUrl: val || null })
+              }}
+            />
+          </SettingsRow>
         </Show>
-      </Card>
-
-      <Card>
-        <SettingsRow
-          title="Included Subfolders"
-          description={description(
-            "Optional comma-separated relative subfolders to index instead of the whole workspace (e.g. apps/web, packages/core). Leave empty to index the entire workspace.",
-            [["includePaths"]],
-          )}
-          tag={() => tag(scope(), [["includePaths"]])}
-        >
-          <TextField
-            value={includePathsValue()}
-            placeholder="All folders (e.g. project-a, packages/core)"
-            onInput={(e: InputEvent) => {
-              const target = e.currentTarget as HTMLInputElement
-              setIncludePathDrafts((prev) => ({ ...prev, [scope()]: target.value }))
-            }}
-            onBlur={(e: FocusEvent) => {
-              const target = e.currentTarget as HTMLInputElement
-              saveIncludePaths(target.value)
-            }}
-          />
-        </SettingsRow>
         <SettingsRow
           title="Watcher Mode"
-          description={description(
-            "Live watches file edits automatically with debounce; Manual pauses live re-embedding during heavy multi-agent edits until you trigger Re-scan.",
-            [["watcherMode"]],
-          )}
-          tag={() => tag(scope(), [["watcherMode"]])}
+          description="Live watches file edits automatically with debounce; Manual pauses live re-embedding during heavy multi-agent edits until you click Re-scan."
         >
           <Select
             options={watcherModes}
-            current={watcherModes.find((item) => item.value === (cfg().watcherMode ?? "live"))}
+            current={watcherModes.find((item) => item.value === effectiveWatcherMode())}
             value={(item) => item.value}
             label={(item) => item.label}
-            onSelect={(item) => updateIndexing({ watcherMode: item?.value })}
+            onSelect={(item) => commitOverride({ watcherMode: item?.value })}
             variant="secondary"
             size="small"
             triggerVariant="settings"
@@ -691,56 +756,117 @@ const IndexingTab: Component = () => {
         </SettingsRow>
         <SettingsRow
           title={language.t("settings.indexing.fileExtensions.title")}
-          description={description(language.t("settings.indexing.fileExtensions.description"), [["fileExtensions"]])}
-          tag={() => tag(scope(), [["fileExtensions"]])}
+          description={language.t("settings.indexing.fileExtensions.description")}
         >
           <TextField
             value={extensionValue()}
-            error={extensionErrors()[scope()]}
-            validationState={extensionErrors()[scope()] ? "invalid" : "valid"}
+            error={extensionError()}
+            validationState={extensionError() ? "invalid" : "valid"}
             placeholder=".php, .js, .css"
-            onInput={(e: InputEvent) => {
-              const target = e.currentTarget as HTMLInputElement
-              setExtensionDrafts((prev) => ({ ...prev, [scope()]: target.value }))
-            }}
-            onBlur={(e: FocusEvent) => {
-              const target = e.currentTarget as HTMLInputElement
-              saveExtensions(target.value)
-            }}
+            onInput={(e: InputEvent) => setExtensionDraft((e.currentTarget as HTMLInputElement).value)}
+            onBlur={(e: FocusEvent) => saveExtensions((e.currentTarget as HTMLInputElement).value)}
           />
         </SettingsRow>
         <For each={tuning}>
           {(item, index) => (
             <SettingsRow
               title={item.label}
-              description={description(language.t("settings.indexing.tuning.description"), [[item.key]])}
-              tag={() => tag(scope(), [[item.key]])}
+              description={language.t("settings.indexing.tuning.description")}
               last={index() === tuning.length - 1}
             >
               <TextField
                 value={tuningValue(item.key)}
                 placeholder={item.placeholder}
-                onInput={(e: InputEvent) => {
-                  const target = e.currentTarget as HTMLInputElement
-                  setTuningDrafts((prev) => ({ ...prev, [`${scope()}.${item.key}`]: target.value }))
-                }}
+                onInput={(e: InputEvent) =>
+                  setTuningDrafts((prev) => ({ ...prev, [item.key]: (e.currentTarget as HTMLInputElement).value }))
+                }
                 onBlur={(e: FocusEvent) => {
-                  const target = e.currentTarget as HTMLInputElement
                   const integer = item.key !== "searchMinScore"
-                  saveNumber(item.key, target.value, { integer, min: item.min ?? 0, max: item.max })
+                  saveNumber(item.key, (e.currentTarget as HTMLInputElement).value, {
+                    integer,
+                    min: item.min ?? 0,
+                    max: item.max,
+                  })
                 }}
               />
             </SettingsRow>
           )}
         </For>
       </Card>
-    </div>
-  )
 
-  return (
-    <Show when={scope()} keyed>
-      {content}
-    </Show>
+      {/* Shared Stored Embedding Credentials (kept global so user never re-enters per tab) */}
+      <Show when={credFields().length > 0 || vectorStore() === "qdrant"}>
+        <Collapsible variant="ghost">
+          <Collapsible.Trigger>
+            <span
+              style={{
+                "font-size": "var(--kilo-font-size-12)",
+                "font-weight": "500",
+                color: "var(--text-weak-base, var(--vscode-descriptionForeground))",
+              }}
+            >
+              Stored Embedding Credentials (shared across all tabs
+              {sharedCredentialSaved() ? " · saved" : ""})
+            </span>
+            <Collapsible.Arrow />
+          </Collapsible.Trigger>
+          <Collapsible.Content>
+            <Card style={{ "margin-top": "8px" }}>
+              <Show when={selectedProvider() && credFields().length > 0}>
+                <For each={credFields()}>
+                  {(field, index) => {
+                    const group = selectedProvider()!
+                    const name = allProviders.find((item) => item.value === group)?.label ?? group
+                    return (
+                      <SettingsRow
+                        title={`${name} ${field.label}`}
+                        description="Stored globally so you don't need to re-enter it for each tab."
+                        last={index() === credFields().length - 1 && vectorStore() !== "qdrant"}
+                      >
+                        <TextField
+                          type={field.key === "apiKey" ? "password" : undefined}
+                          value={sharedCredentialValue(group, field.key)}
+                          placeholder={field.placeholder}
+                          onInput={(e: InputEvent) => {
+                            const target = e.currentTarget as HTMLInputElement
+                            setCredentialDrafts((prev) => ({ ...prev, [`${group}.${field.key}`]: target.value }))
+                          }}
+                          onBlur={(e: FocusEvent) => {
+                            const target = e.currentTarget as HTMLInputElement
+                            saveSharedCredential(group, field.key, target.value)
+                          }}
+                        />
+                      </SettingsRow>
+                    )
+                  }}
+                </For>
+              </Show>
+              <Show when={vectorStore() === "qdrant"}>
+                <SettingsRow
+                  title={language.t("settings.indexing.qdrantApiKey.title")}
+                  description="Stored globally for Qdrant authentication across all tabs."
+                  last
+                >
+                  <TextField
+                    type="password"
+                    value={sharedCredentialValue("qdrant", "apiKey")}
+                    placeholder={language.t("settings.indexing.qdrantApiKey.placeholder")}
+                    onInput={(e: InputEvent) => {
+                      const target = e.currentTarget as HTMLInputElement
+                      setCredentialDrafts((prev) => ({ ...prev, "qdrant.apiKey": target.value }))
+                    }}
+                    onBlur={(e: FocusEvent) => {
+                      const target = e.currentTarget as HTMLInputElement
+                      saveSharedCredential("qdrant", "apiKey", target.value)
+                    }}
+                  />
+                </SettingsRow>
+              </Show>
+            </Card>
+          </Collapsible.Content>
+        </Collapsible>
+      </Show>
+    </div>
   )
 }
 

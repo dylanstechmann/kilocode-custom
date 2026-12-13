@@ -86,15 +86,23 @@ export namespace KiloSessionOverflow {
     return count(input.finished.tokens)
   }
 
+  export function effectiveContext(input: { cfg: Config.Info; model: Provider.Model }) {
+    const override = input.cfg.compaction?.context_window
+    if (typeof override === "number" && Number.isFinite(override) && override > 0) {
+      return Math.floor(override)
+    }
+    return input.model.limit.context
+  }
+
   export function limit(input: { cfg: Config.Info; model: Provider.Model; usable: number }) {
     const percent = input.cfg.compaction?.threshold_percent
     if (typeof percent !== "number") return input.usable
 
-    const context = input.model.limit.context
+    const context = effectiveContext(input)
     if (context === 0) return input.usable
 
     const cap = Math.floor(context * (percent / 100))
-    return Math.min(input.usable, cap)
+    return input.usable > 0 ? Math.min(input.usable, cap) : cap
   }
 
   export function measure(input: Payload) {
@@ -127,7 +135,7 @@ export namespace KiloSessionOverflow {
     return (
       input.cfg.compaction?.auto !== false &&
       typeof input.cfg.compaction?.threshold_percent === "number" &&
-      input.model.limit.context !== 0
+      effectiveContext(input) !== 0
     )
   }
 
@@ -137,11 +145,12 @@ export namespace KiloSessionOverflow {
       model: Provider.Model
       usable: number
       reported?: number
+      justCompacted?: boolean
     } & (Payload | { tokens: number; tail: number; overhead?: number; continuation: boolean }),
   ) {
     if (!enabled(input)) return false
+    if (input.justCompacted) return false
     const stats = "tokens" in input ? input : measure(input)
-    if (stats.continuation) return false
     // Baseline = report plus inflated messages added since it. The report already
     // counts the system prompt and tool schemas, so adding them again moves the
     // trigger earlier by their full size. They replace the report only when they

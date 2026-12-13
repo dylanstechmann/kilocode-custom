@@ -3,7 +3,7 @@ import type { FileAttachment } from "./parts"
 import type { MessageLoadMode, SessionDollarTarget } from "./sessions"
 import type { PermissionFileDiff } from "./permissions"
 import type { ModelSelection, ProviderConfig } from "./providers"
-import type { Config, SessionIndexingOverride } from "./config"
+import type { Config, SessionIndexingOverride, SessionTabSettings } from "./config"
 import type { ModelAllocation, ReviewCommentEntry, TerminalDestination, TerminalPlacement } from "./agent-manager"
 import type { PRReviewCommentData, ReviewMessageData } from "../../../../src/shared/review-comments"
 import type { BrowserFeedbackData, BrowserReference } from "../../../../src/shared/browser-feedback"
@@ -42,6 +42,7 @@ export interface SendMessageRequest {
   /** Label for a prompt Kilo composed, such as an editor code action. */
   injectedTitle?: string
   indexingOverride?: SessionIndexingOverride | null
+  tabSettings?: SessionTabSettings | null
 }
 
 export interface ResumeSessionRequest {
@@ -117,6 +118,12 @@ export interface SetSessionSubagentModelMessage {
   model: ModelSelection | null
 }
 
+export interface SetSessionTabSettingsMessage {
+  type: "setSessionTabSettings"
+  sessionID: string
+  tabSettings: SessionTabSettings | null
+}
+
 export interface ClearSessionRequest {
   type: "clearSession"
 }
@@ -181,6 +188,7 @@ export interface ImportAndSendMessage {
   /** Label for a prompt Kilo composed, such as an editor code action. */
   injectedTitle?: string
   indexingOverride?: SessionIndexingOverride | null
+  tabSettings?: SessionTabSettings | null
 }
 
 export interface LoginRequest {
@@ -395,6 +403,7 @@ export interface SendCommandRequest {
   agentManagerContext?: string
   contextDirectory?: string
   indexingOverride?: SessionIndexingOverride | null
+  tabSettings?: SessionTabSettings | null
 }
 
 export interface RemoveSkillMessage {
@@ -632,6 +641,8 @@ export interface RequestGlobalConfigMessage {
 export interface RequestIndexingStatusMessage {
   type: "requestIndexingStatus"
   sessionID?: string
+  indexingOverride?: SessionIndexingOverride | null
+  draftKey?: string
 }
 
 export interface SetSessionIndexingMessage {
@@ -647,6 +658,8 @@ export interface ListWorkspaceSubfoldersMessage {
 export interface RescanSessionIndexingMessage {
   type: "rescanSessionIndexing"
   sessionID?: string
+  indexingOverride?: SessionIndexingOverride | null
+  draftKey?: string
 }
 
 export interface RequestIndexingSettingsMessage {
@@ -1912,6 +1925,7 @@ export type WebviewMessage =
   | RequestGlobalConfigMessage
   | RequestIndexingStatusMessage
   | SetSessionIndexingMessage
+  | SetSessionTabSettingsMessage
   | ListWorkspaceSubfoldersMessage
   | RescanSessionIndexingMessage
   | RequestIndexingSettingsMessage

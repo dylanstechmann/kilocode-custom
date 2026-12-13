@@ -77,6 +77,8 @@ const WithSessions: ParentComponent<{ sessions?: typeof mockSessions }> = (props
     selectModel: noop,
     sessionIndexing: () => null,
     setSessionIndexing: noop,
+    tabSettings: () => null,
+    setTabSettings: noop,
     subagentModel: () => null,
     selectSubagentModel: noop,
     costBreakdown: () => [],

@@ -6,7 +6,7 @@ import type { Provider } from "@/provider/provider"
 import { KiloLLM } from "@/kilocode/session/llm"
 import { KiloSessionOverflow } from "@/kilocode/session/overflow"
 import type { MessageV2 } from "@/session/message-v2"
-import { isOverflow, usable } from "@/session/overflow"
+import { isHardOverflow, isOverflow, usable } from "@/session/overflow"
 
 function cfg(compaction?: Config.Info["compaction"]): Config.Info {
   const config = Schema.decodeUnknownSync(Config.Info)({ compaction })
@@ -48,13 +48,34 @@ function tokens(count: number): MessageV2.Assistant["tokens"] {
 }
 
 describe("Kilo post-step compaction safety", () => {
-  test("ignores the configured threshold after a provider step", () => {
+  test("enforces the configured threshold_percent after a provider step while keeping hard overflow distinct", () => {
     const conf = cfg({ threshold_percent: 75 })
     const mdl = model({ context: 200_000, output: 32_000 })
 
     expect(isOverflow({ cfg: conf, model: mdl, tokens: tokens(149_999) })).toBe(false)
-    expect(isOverflow({ cfg: conf, model: mdl, tokens: tokens(167_999) })).toBe(false)
-    expect(isOverflow({ cfg: conf, model: mdl, tokens: tokens(168_000) })).toBe(true)
+    expect(isOverflow({ cfg: conf, model: mdl, tokens: tokens(150_000) })).toBe(true)
+    expect(isHardOverflow({ cfg: conf, model: mdl, tokens: tokens(150_000) })).toBe(false)
+    expect(isHardOverflow({ cfg: conf, model: mdl, tokens: tokens(168_000) })).toBe(true)
+  })
+
+  test("uses compaction.context_window when a custom model has limit.context = 0", () => {
+    const conf = cfg({ threshold_percent: 30, context_window: 200_000 })
+    const mdl = model({ context: 0, output: 0 })
+
+    expect(usable({ cfg: conf, model: mdl })).toBe(168_000)
+    expect(isOverflow({ cfg: conf, model: mdl, tokens: tokens(59_999) })).toBe(false)
+    expect(isOverflow({ cfg: conf, model: mdl, tokens: tokens(60_000) })).toBe(true)
+    expect(
+      KiloSessionOverflow.shouldCompact({
+        cfg: conf,
+        model: mdl,
+        usable: usable({ cfg: conf, model: mdl }),
+        tokens: 1_000,
+        tail: 0,
+        continuation: false,
+        reported: 60_000,
+      }),
+    ).toBe(true)
   })
 
   test("uses the usable context limit when the threshold is high", () => {
@@ -653,7 +674,7 @@ describe("Kilo preflight compaction", () => {
     ).toBe(true)
   })
 
-  test("does not preflight compact a current turn after tool execution", () => {
+  test("preflight compacts a multi-step tool loop when context exceeds threshold_percent", () => {
     const conf = cfg({ threshold_percent: 75 })
     const mdl = model({ context: 200_000, output: 32_000 })
     const messages = [
@@ -682,6 +703,18 @@ describe("Kilo preflight compaction", () => {
         usable: usable({ cfg: conf, model: mdl }),
         messages,
         tools: {},
+      }),
+    ).toBe(true)
+
+    // Immediately after a compaction summary completes, skip economic threshold re-compaction to avoid loops.
+    expect(
+      KiloSessionOverflow.shouldCompact({
+        cfg: conf,
+        model: mdl,
+        usable: usable({ cfg: conf, model: mdl }),
+        messages,
+        tools: {},
+        justCompacted: true,
       }),
     ).toBe(false)
   })

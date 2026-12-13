@@ -9,6 +9,7 @@ import { Tag } from "@kilocode/kilo-ui/tag"
 import { showToast } from "@kilocode/kilo-ui/toast"
 import { Component, For, Show, createMemo, createSignal, onCleanup } from "solid-js"
 import { useConfig } from "../../context/config"
+import { useTabConfig } from "../../context/tab-config"
 import { useLanguage } from "../../context/language"
 import { useProvider } from "../../context/provider"
 import { useServer } from "../../context/server"
@@ -42,6 +43,7 @@ type ProviderOption = { value: string; label: string }
 const ProvidersTab: Component = () => {
   const dialog = useDialog()
   const { config, updateConfig } = useConfig()
+  const tabConfig = useTabConfig()
   const provider = useProvider()
   const language = useLanguage()
   const server = useServer()
@@ -179,6 +181,21 @@ const ProvidersTab: Component = () => {
 
   return (
     <div>
+      <Show when={tabConfig?.isPerTab}>
+        <div
+          style={{
+            padding: "8px 12px",
+            "margin-bottom": "12px",
+            "border-radius": "6px",
+            border: "1px solid var(--border-weak-base)",
+            "font-size": "var(--kilo-font-size-12)",
+            color: "var(--text-weak-base, var(--vscode-descriptionForeground))",
+          }}
+        >
+          Connected providers and API keys are stored globally and shared across all tabs. OpenRouter provider
+          routing and disabled providers apply only to this tab.
+        </div>
+      </Show>
       <Show when={restricted()}>
         <Card>{language.t("settings.providers.byokRestricted")}</Card>
       </Show>

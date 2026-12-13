@@ -42,10 +42,21 @@ export function getSessionIndexingRequest(
 export function hasSessionIndexingOverride(override: SessionIndexingOverride | null | undefined): boolean {
   if (!override) return false
   return Boolean(
-    override.provider ||
+    override.enabled !== undefined && override.enabled !== null ||
+      override.provider ||
       override.model ||
       override.dimension ||
+      override.vectorStore ||
+      override.lancedbDirectory ||
+      override.qdrantUrl ||
+      override.openrouterSpecificProvider ||
       override.watcherMode ||
-      override.includePaths !== undefined,
+      override.includePaths !== undefined ||
+      override.fileExtensions !== undefined ||
+      override.searchMinScore !== undefined ||
+      override.searchMaxResults !== undefined ||
+      override.embeddingBatchSize !== undefined ||
+      override.scannerMaxBatchRetries !== undefined ||
+      override.watcherDebounceMs !== undefined,
   )
 }

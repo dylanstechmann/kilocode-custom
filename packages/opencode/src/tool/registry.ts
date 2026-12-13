@@ -32,6 +32,8 @@ import { Provider } from "@/provider/provider"
 
 import { WebSearchTool } from "./websearch"
 import { KiloToolRegistry } from "../kilocode/tool/registry" // kilocode_change
+import { mergeSessionTabConfig } from "../kilocode/session-config" // kilocode_change
+import type { SessionIndexingOverride } from "../kilocode/session-indexing" // kilocode_change
 import { KiloCodeMode } from "../kilocode/tool/code-mode" // kilocode_change
 import { Notebook } from "@/kilocode/notebook/service" // kilocode_change
 import { AgentManager } from "@/kilocode/agent-manager/service" // kilocode_change
@@ -118,6 +120,8 @@ export interface Interface {
     agent: Agent.Info
     permission?: PermissionV1.Ruleset
     networkRestricted?: boolean // kilocode_change - hide network-backed code-mode catalogs in restricted sessions
+    tabConfig?: Partial<Config.Info> | null // kilocode_change - per-tab settings overlay
+    tabIndexing?: SessionIndexingOverride | null // kilocode_change - per-tab indexing enablement
   }) => Effect.Effect<Tool.Def[]>
   // kilocode_change end
 }
@@ -418,11 +422,13 @@ const layer = Layer.effect(
     })
 
     const tools: Interface["tools"] = Effect.fn("ToolRegistry.tools")(function* (input) {
-      const cfg = yield* config.get() // kilocode_change
+      const cfg = mergeSessionTabConfig(yield* config.get(), input.tabConfig ?? null) // kilocode_change
       const filtered = (yield* all()).filter((tool) => {
         if (!KiloToolRegistry.available(tool)) return false // kilocode_change
+        if (input.tabConfig?.tools && input.tabConfig.tools[tool.id] === false) return false // kilocode_change
         if (tool.id === WebSearchTool.id) {
           if (cfg.web_search === true) return true // kilocode_change
+          if (cfg.web_search === false) return false // kilocode_change
           return webSearchEnabled(input.providerID, { exa: flags.enableExa, parallel: flags.enableParallel })
         }
 
@@ -432,7 +438,9 @@ const layer = Layer.effect(
 
         return true
       })
-      const kiloFiltered = yield* KiloToolRegistry.applyVisibility(filtered) // kilocode_change
+      const kiloFiltered = yield* KiloToolRegistry.applyVisibility(filtered, {
+        tabIndexing: input.tabIndexing,
+      }) // kilocode_change
 
       const codeModeDescription = filtered.some((tool) => tool.id === "execute")
         ? yield* describeCodeMode(input, cfg) // kilocode_change - pass the config fetched above

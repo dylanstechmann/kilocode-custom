@@ -9,6 +9,7 @@ import { useProvider } from "./context/provider"
 import { WorkStyleProvider } from "./context/work-style"
 import { useSession, useSessionVisibility } from "./context/session"
 import { useConfig } from "./context/config"
+import { TabConfigProvider } from "./context/tab-config"
 import { LocalTabsProvider, useLocalTabs } from "./context/local-tabs"
 import { ProviderShell } from "./context/provider-shell"
 import { ChatView } from "./components/chat"
@@ -328,7 +329,7 @@ const AppContent: Component = () => {
         setCurrentView("profile")
         break
       case "settingsButtonClicked":
-        setCurrentView("settings")
+        setCurrentView((prev) => (prev === "settings" ? "newTask" : "settings"))
         break
       case "cycleAgentMode":
         if (document.hasFocus()) cycleAgent(1)
@@ -511,6 +512,7 @@ const AppContent: Component = () => {
                 agentManagerProjectId={agentManagerProjectId()}
                 agentManagerSettings={host.KILO_AGENT_MANAGER_SETTINGS === true}
                 onTabChange={setSettingsTab}
+                onClose={() => setCurrentView("newTask")}
                 onAgentBehaviourNavigationConsumed={() => {
                   setSettingsSubtab(undefined)
                   setSettingsFocus(undefined)
@@ -537,11 +539,13 @@ const App: Component = () => {
       <WorkStyleProvider>
         <ProviderShell.Session>
           <LocalTabsProvider>
-            <ProviderShell.Chat>
-              <DataBridge>
-                <AppContent />
-              </DataBridge>
-            </ProviderShell.Chat>
+            <TabConfigProvider>
+              <ProviderShell.Chat>
+                <DataBridge>
+                  <AppContent />
+                </DataBridge>
+              </ProviderShell.Chat>
+            </TabConfigProvider>
           </LocalTabsProvider>
         </ProviderShell.Session>
       </WorkStyleProvider>

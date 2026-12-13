@@ -20,6 +20,7 @@ import type {
   SessionModelUsage,
   SessionStatus,
   SessionStatusInfo,
+  SessionTabSettings,
   SkillInfo,
   SendMessageRequest,
   SuggestionRequest,
@@ -119,6 +120,8 @@ export interface SessionContextValue {
   selectModel: (providerID: string, modelID: string, sessionID?: string) => void
   sessionIndexing: (sessionID?: string) => SessionIndexingOverride | null
   setSessionIndexing: (override: SessionIndexingOverride | null, sessionID?: string) => void
+  tabSettings: (sessionID?: string) => SessionTabSettings | null
+  setTabSettings: (settings: SessionTabSettings | null, sessionID?: string) => void
   subagentModel: (sessionID?: string) => ModelSelection | null
   selectSubagentModel: (providerID: string, modelID: string, sessionID?: string) => void
   trackScopes: (ids: Accessor<readonly string[]>) => () => void

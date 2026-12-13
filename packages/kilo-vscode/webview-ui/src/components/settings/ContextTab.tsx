@@ -1,18 +1,24 @@
-import { Component, Show } from "solid-js"
+import { Component, Show, createMemo } from "solid-js"
 import { Switch } from "@kilocode/kilo-ui/switch"
 import { TextField } from "@kilocode/kilo-ui/text-field"
 import { Card } from "@kilocode/kilo-ui/card"
 import { Button } from "@kilocode/kilo-ui/button"
 
 import { useConfig } from "../../context/config"
+import { useTabConfig } from "../../context/tab-config"
 import { useLanguage } from "../../context/language"
 import { useMemory } from "../../context/memory"
+import { useProvider } from "../../context/provider"
+import { useSession } from "../../context/session"
 import SettingsRow from "./SettingsRow"
 import PatternList from "./PatternList"
 
 const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
   const { config, updateConfig } = useConfig()
+  const tabConfig = useTabConfig()
   const memory = useMemory()
+  const provider = useProvider()
+  const session = useSession()
   const language = useLanguage()
 
   const patterns = () => config().watcher?.ignore ?? []
@@ -20,6 +26,41 @@ const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
     const value = config().compaction?.threshold_percent
     return value === null || value === undefined ? "" : String(value)
   }
+  const contextWindow = () => {
+    const value = config().compaction?.context_window
+    return value === null || value === undefined ? "" : String(value)
+  }
+
+  const activeSelection = createMemo(() => session.selected(tabConfig?.tabId()))
+  const activeModel = createMemo(() => {
+    const sel = activeSelection()
+    return sel ? provider.findModel(sel) : undefined
+  })
+  const detectedModelContext = createMemo(() => {
+    const m = activeModel()
+    const ctx = m?.limit?.context ?? m?.contextLength ?? 0
+    return typeof ctx === "number" && Number.isFinite(ctx) && ctx > 0 ? ctx : 0
+  })
+  const effectiveContextWindow = createMemo(() => {
+    const override = config().compaction?.context_window
+    if (typeof override === "number" && Number.isFinite(override) && override > 0) return override
+    return detectedModelContext()
+  })
+  const thresholdTokens = createMemo(() => {
+    const pct = config().compaction?.threshold_percent
+    const ctx = effectiveContextWindow()
+    if (typeof pct !== "number" || !Number.isFinite(pct) || pct <= 0 || ctx <= 0) return undefined
+    return Math.floor((ctx * pct) / 100)
+  })
+  const missingContextWindow = createMemo(() => {
+    const pct = config().compaction?.threshold_percent
+    return (
+      config().compaction?.auto !== false &&
+      typeof pct === "number" &&
+      pct > 0 &&
+      effectiveContextWindow() === 0
+    )
+  })
 
   const saveLimit = (value: string) => {
     const raw = value.trim()
@@ -32,6 +73,18 @@ const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
     if (!Number.isFinite(percent)) return
     const next = Math.min(100, Math.max(1, percent))
     updateConfig({ compaction: { ...config().compaction, threshold_percent: next } })
+  }
+
+  const saveContextWindow = (value: string) => {
+    const raw = value.trim()
+    if (!raw) {
+      updateConfig({ compaction: { ...config().compaction, context_window: null } })
+      return
+    }
+
+    const tokens = Number(raw)
+    if (!Number.isFinite(tokens) || !Number.isInteger(tokens) || tokens <= 0) return
+    updateConfig({ compaction: { ...config().compaction, context_window: tokens } })
   }
 
   const memoryStats = () => {
@@ -123,7 +176,11 @@ const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
         </SettingsRow>
         <SettingsRow
           title={language.t("settings.context.compactionLimit.title")}
-          description={language.t("settings.context.compactionLimit.description")}
+          description={
+            thresholdTokens() !== undefined
+              ? `${language.t("settings.context.compactionLimit.description")} Triggers around ${thresholdTokens()!.toLocaleString(language.locale())} tokens (${config().compaction?.threshold_percent}% of ${effectiveContextWindow().toLocaleString(language.locale())}).`
+              : language.t("settings.context.compactionLimit.description")
+          }
         >
           <div style={{ display: "flex", "align-items": "center", gap: "6px", width: "96px" }}>
             <TextField
@@ -140,6 +197,42 @@ const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
             <span style={{ color: "var(--text-weak-base, var(--vscode-descriptionForeground))" }}>%</span>
           </div>
         </SettingsRow>
+        <SettingsRow
+          title="Context Window (tokens)"
+          description={
+            detectedModelContext() > 0
+              ? `Optional override for this tab. Active model reports ${detectedModelContext().toLocaleString(language.locale())} tokens.`
+              : "Optional context window size in tokens for this tab. Required for percentage auto-compaction on custom models that do not report a context limit."
+          }
+        >
+          <div style={{ width: "140px" }}>
+            <TextField
+              type="number"
+              min="1024"
+              step="1024"
+              value={contextWindow()}
+              placeholder={detectedModelContext() > 0 ? String(detectedModelContext()) : "e.g. 131072"}
+              onChange={saveContextWindow}
+              hideLabel
+              label="Context Window (tokens)"
+            />
+          </div>
+        </SettingsRow>
+        <Show when={missingContextWindow()}>
+          <div
+            style={{
+              padding: "8px 12px",
+              color: "var(--vscode-editorWarning-foreground, #cca700)",
+              "font-size": "var(--kilo-font-size-12)",
+              "border-bottom": "1px solid var(--border-weak-base)",
+            }}
+          >
+            Active model{" "}
+            {activeSelection() ? `(${activeSelection()!.providerID}/${activeSelection()!.modelID})` : ""} does not
+            report a context window size. Enter a Context Window above (or edit the custom model under Providers) so
+            auto-compaction at {config().compaction?.threshold_percent}% can trigger.
+          </div>
+        </Show>
         <SettingsRow
           title={language.t("settings.context.prune.title")}
           description={language.t("settings.context.prune.description")}

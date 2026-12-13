@@ -35,6 +35,9 @@ import * as ToolNetwork from "@/kilocode/sandbox/network"
 import { McpApps } from "@/kilocode/mcp/apps"
 import { BoardEnabled } from "@/kilocode/board/enabled"
 import { KiloCodeMode } from "@/kilocode/tool/code-mode" // kilocode_change
+import { mergeSessionTabConfig, resolveSessionTabConfig } from "@/kilocode/session-config" // kilocode_change
+import { resolveSessionIndexing } from "@/kilocode/session-indexing" // kilocode_change
+import { sanitize as sanitizeMcpName } from "@/kilocode/mcp/tool-id" // kilocode_change
 // kilocode_change end
 import { isRecord } from "@/util/record"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -81,7 +84,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // kilocode_change start - permission provenance
   const config = yield* Config.Service
   const flags = yield* RuntimeFlags.Service
-  const cfg = yield* config.get()
+  const baseCfg = yield* config.get()
+  const tabCfg = yield* resolveSessionTabConfig(input.session.id).pipe(
+    Effect.provideService(Session.Service, sessions),
+  )
+  const tabIndexing = yield* resolveSessionIndexing(input.session.id).pipe(
+    Effect.provideService(Session.Service, sessions),
+  )
+  const cfg = mergeSessionTabConfig(baseCfg, tabCfg)
   const scope = yield* permission.authorizationScope()
   const permissionOrigins = cfg.permission_origins
   const notify = BoardEnabled.on(cfg, flags) ? input.notify : undefined
@@ -203,6 +213,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     agent: input.agent,
     permission: input.session.permission,
     networkRestricted: restricted, // kilocode_change - let the registry suppress code-mode in restricted sessions
+    tabConfig: tabCfg, // kilocode_change - per-tab settings overlay
+    tabIndexing, // kilocode_change - per-tab indexing enablement for semantic_search visibility
   })) {
     const base = ToolJsonSchema.fromTool(item)
     const schema = ProviderTransform.schema(input.model, base)
@@ -528,8 +540,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
 
   if (KiloCodeMode.wanted(flags, cfg)) return tools // kilocode_change
 
+  const disabledMcpPrefixes = Object.entries(tabCfg?.mcp ?? {})
+    .filter(([, entry]) => entry && typeof entry === "object" && "enabled" in entry && entry.enabled === false)
+    .map(([name]) => sanitizeMcpName(name) + "_")
   const mcpTools = restricted ? {} : yield* mcp.tools() // kilocode_change
   for (const [key, entry] of Object.entries(mcpTools)) {
+    if (disabledMcpPrefixes.some((prefix) => key.startsWith(prefix))) continue
     const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
     const execute = item.execute
     if (!execute) continue

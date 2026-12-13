@@ -2820,6 +2820,7 @@ export type Config = {
      * Percentage of the model input/context window that triggers automatic compaction. The reserved safety buffer still applies if it would compact sooner.
      */
     threshold_percent?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    context_window?: number
     prune?: boolean
     tail_turns?: number
     preserve_recent_tokens?: number
@@ -17484,6 +17485,7 @@ export type IndexingStatusData = {
     directory?: string
     workspace?: string
     sessionID?: string
+    override?: string
   }
   url: "/indexing/status"
 }
@@ -17513,6 +17515,7 @@ export type IndexingWarningsData = {
     directory?: string
     workspace?: string
     sessionID?: string
+    override?: string
   }
   url: "/indexing/warnings"
 }
@@ -17542,6 +17545,7 @@ export type IndexingRescanData = {
     directory?: string
     workspace?: string
     sessionID?: string
+    override?: string
   }
   url: "/indexing/rescan"
 }

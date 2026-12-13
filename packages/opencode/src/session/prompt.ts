@@ -19,6 +19,7 @@ import { KiloCostPropagation } from "@/kilocode/session/cost-propagation" // kil
 import { KiloSessionProcessor } from "@/kilocode/session/processor" // kilocode_change
 import * as KiloWorkflowVariant from "@/kilocode/session/workflow-variant" // kilocode_change
 import { KiloSessionOverflow } from "@/kilocode/session/overflow" // kilocode_change
+import { resolveSessionTabConfig } from "@/kilocode/session-config" // kilocode_change
 import { KiloReference } from "@/kilocode/reference/contains" // kilocode_change
 import { KiloReadObject } from "@/kilocode/tool/read-object" // kilocode_change
 import { isInterrupted } from "@/kilocode/effect/cause" // kilocode_change
@@ -1745,7 +1746,7 @@ export const layer = Layer.effect(
         if (
           lastFinished &&
           lastFinished.summary !== true &&
-          (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model }))
+          (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model, sessionID }))
         ) {
           // kilocode_change start
           const guard = KiloSessionPrompt.guardCompactionAttempt({
@@ -1840,9 +1841,15 @@ export const layer = Layer.effect(
               )
             : undefined
           // kilocode_change end
+          const currentSession = yield* sessions
+            .get(sessionID)
+            .pipe(Effect.catchCause(() => Effect.succeed(session)))
+          const tabConfig = yield* resolveSessionTabConfig(sessionID).pipe(
+            Effect.provideService(Session.Service, sessions),
+          )
           const tools = yield* SessionTools.resolve({
             agent,
-            session,
+            session: currentSession,
             model,
             processor: handle,
             namedAgentTypes, // kilocode_change
@@ -1929,10 +1936,10 @@ export const layer = Layer.effect(
             // kilocode_change start - keep Ask/Plan tool filtering hardened against session allows
             user: lastUser,
             agent,
-            permission: KiloSessionPrompt.guardPermissions({ agent, session }),
+            permission: KiloSessionPrompt.guardPermissions({ agent, session: currentSession }),
             // kilocode_change end
             sessionID,
-            parentSessionID: session.parentID,
+            parentSessionID: currentSession.parentID,
             system,
             messages: [
               ...modelMsgs,
@@ -1948,6 +1955,8 @@ export const layer = Layer.effect(
               assistant: lastAssistant,
               finished: lastFinished,
             }),
+            justCompacted: lastFinished?.summary === true,
+            tabConfig,
             // kilocode_change end
           })
 

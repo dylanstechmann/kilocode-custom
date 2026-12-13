@@ -56,12 +56,13 @@ function fuzzy(query: string, target: string) {
   return qi === q.length
 }
 
-type FetchedModel = { id: string; name: string }
+type FetchedModel = { id: string; name: string; limit?: { context?: number; output?: number } }
 type RawModel = {
   name?: string
   reasoning?: boolean
   modalities?: { input?: unknown; output?: unknown }
   variants?: Record<string, Record<string, unknown>>
+  limit?: { context?: unknown; output?: unknown }
 }
 
 // Keep this aligned with the CLI provider schema; the UI only exposes image.
@@ -108,7 +109,16 @@ function parseVariant([name, cfg]: [string, Record<string, unknown>]): VariantEn
 }
 
 function initModels(cfg: ProviderConfig | undefined): ModelEntry[] {
-  const empty = { id: "", name: "", reasoning: false, supportsImages: false, modalities: {}, variants: [] }
+  const empty = {
+    id: "",
+    name: "",
+    reasoning: false,
+    supportsImages: false,
+    modalities: {},
+    variants: [],
+    contextLimit: "",
+    outputLimit: "",
+  }
   if (!cfg?.models || typeof cfg.models !== "object") return [{ ...empty }]
   const entries = Object.entries(cfg.models)
   if (entries.length === 0) return [{ ...empty }]
@@ -116,6 +126,8 @@ function initModels(cfg: ProviderConfig | undefined): ModelEntry[] {
     const raw = model as RawModel
     const modalities = modes(raw.modalities)
     const input = modalities.input ?? []
+    const ctx = typeof raw.limit?.context === "number" && raw.limit.context > 0 ? String(raw.limit.context) : ""
+    const out = typeof raw.limit?.output === "number" && raw.limit.output > 0 ? String(raw.limit.output) : ""
     return {
       id,
       name: raw.name ?? id,
@@ -123,6 +135,8 @@ function initModels(cfg: ProviderConfig | undefined): ModelEntry[] {
       supportsImages: input.includes("image"),
       modalities,
       variants: Object.entries(raw.variants ?? {}).map(parseVariant),
+      contextLimit: ctx,
+      outputLimit: out,
     }
   })
 }
@@ -388,11 +402,14 @@ const CustomProviderDialog = (props: CustomProviderDialogProps) => {
     })
 
     const defaults = (m: FetchedModel): ModelEntry => ({
-      ...m,
+      id: m.id,
+      name: m.name,
       reasoning: false,
       supportsImages: false,
       modalities: {},
       variants: [],
+      contextLimit: m.limit?.context ? String(m.limit.context) : "",
+      outputLimit: m.limit?.output ? String(m.limit.output) : "",
     })
     const merged = empty ? toAdd.map(defaults) : [...form.models, ...toAdd.map(defaults)]
 
@@ -450,7 +467,16 @@ const CustomProviderDialog = (props: CustomProviderDialogProps) => {
   function addModel() {
     setForm("models", (v) => [
       ...v,
-      { id: "", name: "", reasoning: false, supportsImages: false, modalities: {}, variants: [] },
+      {
+        id: "",
+        name: "",
+        reasoning: false,
+        supportsImages: false,
+        modalities: {},
+        variants: [],
+        contextLimit: "",
+        outputLimit: "",
+      },
     ])
     setErrors("models", (v) => [...v, { variants: [] }])
   }
@@ -741,6 +767,8 @@ const CustomProviderDialog = (props: CustomProviderDialogProps) => {
                   onChangeName={(v) => setForm("models", i(), "name", v)}
                   onChangeReasoning={(v) => setForm("models", i(), "reasoning", v)}
                   onChangeSupportsImages={(v) => setForm("models", i(), "supportsImages", v)}
+                  onChangeContextLimit={(v) => setForm("models", i(), "contextLimit", v)}
+                  onChangeOutputLimit={(v) => setForm("models", i(), "outputLimit", v)}
                   onRemove={() => removeModel(i())}
                 />
               )}

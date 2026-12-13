@@ -25,19 +25,45 @@ import { configUnsetPaths, pruneConfigSet } from "../../webview-ui/src/utils/con
 describe("session-indexing shared helpers", () => {
   it("parses valid overrides, normalizes includePaths, and drops invalid fields", () => {
     const parsed = parseSessionIndexing({
+      enabled: true,
       provider: "openrouter",
       model: "  openai/text-embedding-3-small  ",
       dimension: 1536,
+      vectorStore: "lancedb",
+      lancedbDirectory: "  /tmp/lancedb  ",
+      openrouterSpecificProvider: "  deepinfra ",
       includePaths: ["./app-b/", "app-a", "../escape", "app-a/sub"],
+      fileExtensions: [".ts", "tsx", "bad ext"],
+      searchMinScore: 0.35,
+      searchMaxResults: 25,
+      embeddingBatchSize: 32,
+      scannerMaxBatchRetries: 2,
+      watcherDebounceMs: 2000,
       watcherMode: "manual",
     })
     expect(parsed).toEqual({
+      enabled: true,
       provider: "openrouter",
       model: "openai/text-embedding-3-small",
       dimension: 1536,
+      vectorStore: "lancedb",
+      lancedbDirectory: "/tmp/lancedb",
+      openrouterSpecificProvider: "deepinfra",
       includePaths: ["app-a", "app-b"],
+      fileExtensions: [".ts", ".tsx"],
+      searchMinScore: 0.35,
+      searchMaxResults: 25,
+      embeddingBatchSize: 32,
+      scannerMaxBatchRetries: 2,
+      watcherDebounceMs: 2000,
       watcherMode: "manual",
     })
+  })
+
+  it("preserves explicit enabled false as an active per-tab override", () => {
+    const parsed = parseSessionIndexing({ enabled: false })
+    expect(parsed).toEqual({ enabled: false })
+    expect(hasSessionIndexingOverride(parsed)).toBe(true)
   })
 
   it("preserves explicit empty includePaths array to override workspace default back to whole workspace", () => {

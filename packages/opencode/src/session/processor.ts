@@ -13,7 +13,8 @@ import { Snapshot } from "@/snapshot"
 import { Session } from "./session"
 import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
-import { isOverflow } from "./overflow"
+import { isHardOverflow, isOverflow } from "./overflow" // kilocode_change
+import { mergeSessionTabConfig, resolveSessionTabConfig } from "@/kilocode/session-config" // kilocode_change
 import { RuntimeFlags } from "@/effect/runtime-flags" // kilocode_change - configured output token ceiling
 import { PartID } from "./schema"
 import type { SessionID } from "./schema"
@@ -778,22 +779,24 @@ const layer = Layer.effect(
                 messageID: ctx.assistantMessage.parentID,
               })
               .pipe(Effect.ignore, Effect.forkIn(scope))
-            if (
-              !ctx.assistantMessage.summary &&
-              // kilocode_change start
-              isOverflow({
-                cfg: yield* config.get(),
-                tokens: usage.tokens,
-                model: ctx.model,
-                outputTokenMax: flags.outputTokenMax,
-              })
-              // kilocode_change end
-            ) {
+            const effectiveCfg = mergeSessionTabConfig(
+              yield* config.get(),
+              yield* resolveSessionTabConfig(ctx.sessionID).pipe(Effect.provideService(Session.Service, session)),
+            )
+            const overflowInput = {
+              cfg: effectiveCfg,
+              tokens: usage.tokens,
+              model: ctx.model,
+              outputTokenMax: flags.outputTokenMax,
+            }
+            if (!ctx.assistantMessage.summary && isOverflow(overflowInput)) {
               ctx.needsCompaction = true
-              // kilocode_change start
-              ctx.compactionError = new MessageV2.ContextOverflowError({
-                message: "Input exceeds context window of this model",
-              }).toObject()
+              // kilocode_change start - only attach ContextOverflowError when hitting the hard context limit
+              if (isHardOverflow(overflowInput)) {
+                ctx.compactionError = new MessageV2.ContextOverflowError({
+                  message: "Input exceeds context window of this model",
+                }).toObject()
+              }
               // kilocode_change end
             }
             return
@@ -947,7 +950,11 @@ const layer = Layer.effect(
         // kilocode_change end
         if (MessageV2.ContextOverflowError.isInstance(error)) {
           // respect compaction.auto === false by surfacing overflow as a hard error instead of auto-compacting
-          if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
+          const haltCfg = mergeSessionTabConfig(
+            yield* config.get(),
+            yield* resolveSessionTabConfig(ctx.sessionID).pipe(Effect.provideService(Session.Service, session)),
+          )
+          if (haltCfg.compaction?.auto === false && !ctx.assistantMessage.summary) {
             ctx.assistantMessage.error = error
             ctx.assistantMessage.finish = "error"
             yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
@@ -989,7 +996,11 @@ const layer = Layer.effect(
         // kilocode_change end
         ctx.needsCompaction = false
         ctx.compactionError = undefined // kilocode_change
-        ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
+        const procTab = yield* resolveSessionTabConfig(ctx.sessionID).pipe(
+          Effect.provideService(Session.Service, session),
+        )
+        const procCfg = mergeSessionTabConfig(yield* config.get(), procTab)
+        ctx.shouldBreak = procCfg.experimental?.continue_loop_on_deny !== true
 
         return yield* Effect.gen(function* () {
           // kilocode_change start - publish retry state consistently for provider and empty-response retries
@@ -1025,6 +1036,7 @@ const layer = Layer.effect(
               // kilocode_change end
               const stream = llm.stream({
                 ...streamInput,
+                tabConfig: streamInput.tabConfig ?? procTab,
                 preflight: !ctx.assistantMessage.summary,
               })
 

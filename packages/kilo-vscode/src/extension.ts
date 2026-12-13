@@ -33,6 +33,7 @@ import { registerCodeActions, registerTerminalActions, KiloCodeActionProvider } 
 import { closeTaskTarget, SurfaceFocus } from "./commands/close-task-target"
 import { registerToggleAutoApprove } from "./commands/toggle-auto-approve"
 import { registerHeapSnapshot } from "./commands/heap-snapshot"
+import { migrateLegacyWorkspaceIndexingConsent } from "./indexing-consent"
 import { RemoteStatusService } from "./services/RemoteStatusService"
 import { markWorkspace } from "./util/spotlight"
 import { createNotebookBridge } from "./services/notebook"
@@ -73,6 +74,10 @@ export async function activate(context: vscode.ExtensionContext) {
 
   await migrateIntegratedBrowserUseSystemChrome().catch((error: unknown) =>
     console.warn("[Kilo New] Integrated Browser Chrome preference migration failed:", error),
+  )
+
+  void migrateLegacyWorkspaceIndexingConsent(context).catch((error) =>
+    console.warn("[Kilo New] Legacy workspace indexing consent migration failed:", error),
   )
 
   const browserBroker = new BrowserBroker({
@@ -554,18 +559,22 @@ export async function activate(context: vscode.ExtensionContext) {
   const subAgentViewerProvider = new SubAgentViewerProvider(context.extensionUri, connectionService, context)
   context.subscriptions.push(subAgentViewerProvider)
 
-  // Register serializers so standalone panels restore on restart
-  const settingsViews = ["settingsPanel", "profilePanel"] as const
-  for (const suffix of settingsViews) {
-    context.subscriptions.push(
-      vscode.window.registerWebviewPanelSerializer(`kilo-code.new.${suffix}`, {
-        deserializeWebviewPanel(panel: vscode.WebviewPanel) {
-          settingsEditorProvider.deserializePanel(panel)
-          return Promise.resolve()
-        },
-      }),
-    )
-  }
+  // Register serializers so standalone panels restore on restart.
+  // Legacy global settingsPanel tabs are disposed cleanly because Settings are now isolated per tab.
+  context.subscriptions.push(
+    vscode.window.registerWebviewPanelSerializer("kilo-code.new.settingsPanel", {
+      deserializeWebviewPanel(panel: vscode.WebviewPanel) {
+        panel.dispose()
+        return Promise.resolve()
+      },
+    }),
+    vscode.window.registerWebviewPanelSerializer("kilo-code.new.profilePanel", {
+      deserializeWebviewPanel(panel: vscode.WebviewPanel) {
+        settingsEditorProvider.deserializePanel(panel)
+        return Promise.resolve()
+      },
+    }),
+  )
 
   context.subscriptions.push(
     vscode.window.registerWebviewPanelSerializer(MarketplacePanelProvider.viewType, {
@@ -626,6 +635,32 @@ export async function activate(context: vscode.ExtensionContext) {
     void vscode.commands.executeCommand(command)
   }
 
+  const openInlineSettings = async (
+    target: KiloProvider,
+    opts?: { tab?: string; projectId?: string; subtab?: string; focus?: string; search?: boolean },
+  ) => {
+    if (target === provider) {
+      await vscode.commands.executeCommand("kilo-code.SidebarProvider.focus")
+    }
+    await target.waitForReady()
+    if (opts?.search) {
+      target.postMessage({ type: "action", action: "focusSettingsSearch" })
+      return
+    }
+    if (opts?.tab || opts?.subtab || opts?.focus || opts?.projectId) {
+      target.postMessage({
+        type: "navigate",
+        view: "settings",
+        ...(opts.tab ? { tab: opts.tab } : {}),
+        ...(opts.subtab ? { subtab: opts.subtab } : {}),
+        ...(opts.focus ? { focus: opts.focus } : {}),
+        ...(opts.projectId ? { projectId: opts.projectId } : {}),
+      })
+      return
+    }
+    target.postMessage({ type: "action", action: "settingsButtonClicked" })
+  }
+
   // Register toolbar button command handlers
   context.subscriptions.push(
     vscode.commands.registerCommand("kilo-code.new.sidebarTitle.plusButtonClicked", () => {
@@ -644,7 +679,11 @@ export async function activate(context: vscode.ExtensionContext) {
       track("profile", "kilo-code.new.profileButtonClicked")
     }),
     vscode.commands.registerCommand("kilo-code.new.sidebarTitle.settingsButtonClicked", () => {
-      track("settings", "kilo-code.new.settingsButtonClicked")
+      TelemetryProxy.capture(TelemetryEventName.TITLE_BUTTON_CLICKED, {
+        button: "settings",
+        surface: "sidebar_title",
+      })
+      void openInlineSettings(provider)
     }),
     vscode.commands.registerCommand("kilo-code.new.plusButtonClicked", () => {
       const tab = activeTabProvider()
@@ -690,16 +729,20 @@ export async function activate(context: vscode.ExtensionContext) {
       )
     }),
     vscode.commands.registerCommand("kilo-code.new.settingsButtonClicked", (tab?: string, projectId?: string) => {
-      settingsEditorProvider.openPanel("settings", tab, projectId)
+      void openInlineSettings(activeTabProvider() ?? provider, { tab, projectId })
     }),
     vscode.commands.registerCommand("kilo-code.new.settingsSearch", () => {
-      settingsEditorProvider.focusSearch()
+      void openInlineSettings(activeTabProvider() ?? provider, { search: true })
     }),
     vscode.commands.registerCommand("kilo-code.new.openIndexingSettings", () => {
-      settingsEditorProvider.openPanel("settings", "indexing")
+      void openInlineSettings(activeTabProvider() ?? provider, { tab: "indexing" })
     }),
     vscode.commands.registerCommand("kilo-code.new.openMcpSettings", (focus?: string) => {
-      settingsEditorProvider.openPanel("settings", "agentBehaviour", undefined, "mcpServers", focus)
+      void openInlineSettings(activeTabProvider() ?? provider, {
+        tab: "agentBehaviour",
+        subtab: "mcpServers",
+        focus,
+      })
     }),
     vscode.commands.registerCommand("kilo-code.new.showMemory", async () => {
       if (agentManagerProvider.isActive()) {

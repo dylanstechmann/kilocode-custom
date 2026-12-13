@@ -7021,6 +7021,7 @@ export class Indexing extends HeyApiClient {
       directory?: string
       workspace?: string
       sessionID?: string
+      override?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -7032,6 +7033,7 @@ export class Indexing extends HeyApiClient {
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
             { in: "query", key: "sessionID" },
+            { in: "query", key: "override" },
           ],
         },
       ],
@@ -7053,6 +7055,7 @@ export class Indexing extends HeyApiClient {
       directory?: string
       workspace?: string
       sessionID?: string
+      override?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -7064,6 +7067,7 @@ export class Indexing extends HeyApiClient {
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
             { in: "query", key: "sessionID" },
+            { in: "query", key: "override" },
           ],
         },
       ],
@@ -7085,6 +7089,7 @@ export class Indexing extends HeyApiClient {
       directory?: string
       workspace?: string
       sessionID?: string
+      override?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -7096,6 +7101,7 @@ export class Indexing extends HeyApiClient {
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
             { in: "query", key: "sessionID" },
+            { in: "query", key: "override" },
           ],
         },
       ],

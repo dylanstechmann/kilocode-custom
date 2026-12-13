@@ -1,5 +1,12 @@
 import { produce, type SetStoreFunction } from "solid-js/store"
-import type { ModelSelection, SessionIndexingOverride, SessionInfo, SessionUpdate, WebviewMessage } from "../types/messages"
+import type {
+  ModelSelection,
+  SessionIndexingOverride,
+  SessionInfo,
+  SessionTabSettings,
+  SessionUpdate,
+  WebviewMessage,
+} from "../types/messages"
 import { COMPOSER } from "./session-model-store"
 import {
   getSessionIndexing,
@@ -15,11 +22,19 @@ import {
   setSubagentModel as writeSubagentModel,
   type SubagentSelections,
 } from "./session-subagent-model"
+import {
+  getTabSettings,
+  getTabSettingsRequest,
+  moveTabSettings,
+  setTabSettings as writeTabSettings,
+  type TabSettingsSelections,
+} from "./session-tab-settings-state"
 
 interface ScopedStore {
   sessions: Record<string, SessionInfo>
   indexingSelections: SessionIndexingSelections
   subagentSelections: SubagentSelections
+  tabSettingsSelections: TabSettingsSelections
 }
 
 export function createSessionScopedOverrides<T extends ScopedStore>(input: {
@@ -64,6 +79,22 @@ export function createSessionScopedOverrides<T extends ScopedStore>(input: {
     input.postMessage({ type: "setSessionSubagentModel", sessionID: id, model })
   }
 
+  const tabSettings = (sessionID?: string): SessionTabSettings | null =>
+    getTabSettings(input.store.tabSettingsSelections, input.store.sessions, scopeOf(sessionID))
+
+  const tabSettingsRequest = (sessionID?: string) =>
+    getTabSettingsRequest(input.store.tabSettingsSelections, scopeOf(sessionID))
+
+  const setTabSettings = (settings: SessionTabSettings | null, sessionID?: string) => {
+    const id = scopeOf(sessionID)
+    input.setStore(
+      "tabSettingsSelections" as never,
+      writeTabSettings(input.store.tabSettingsSelections, id, settings) as never,
+    )
+    if (input.isDraftScope(id) || id.startsWith("cloud:")) return
+    input.postMessage({ type: "setSessionTabSettings", sessionID: id, tabSettings: settings })
+  }
+
   const move = (from: string, to: string) => {
     input.setStore(
       "indexingSelections" as never,
@@ -73,6 +104,10 @@ export function createSessionScopedOverrides<T extends ScopedStore>(input: {
       "subagentSelections" as never,
       moveSubagentModel(input.store.subagentSelections, from, to) as never,
     )
+    input.setStore(
+      "tabSettingsSelections" as never,
+      moveTabSettings(input.store.tabSettingsSelections, from, to) as never,
+    )
   }
 
   const drop = (id: string) => {
@@ -80,6 +115,7 @@ export function createSessionScopedOverrides<T extends ScopedStore>(input: {
       produce((s) => {
         delete s.indexingSelections[id]
         delete s.subagentSelections[id]
+        delete s.tabSettingsSelections[id]
       }),
     )
   }
@@ -99,6 +135,13 @@ export function createSessionScopedOverrides<T extends ScopedStore>(input: {
         }),
       )
     }
+    if (session.tabSettings !== undefined) {
+      input.setStore(
+        produce((s) => {
+          delete s.tabSettingsSelections[session.id]
+        }),
+      )
+    }
   }
 
   return {
@@ -108,6 +151,9 @@ export function createSessionScopedOverrides<T extends ScopedStore>(input: {
     subagentModel,
     subagentRequest,
     selectSubagentModel,
+    tabSettings,
+    tabSettingsRequest,
+    setTabSettings,
     move,
     drop,
     onSessionUpdated,

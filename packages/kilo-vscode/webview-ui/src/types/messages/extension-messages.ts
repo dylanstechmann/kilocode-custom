@@ -1697,7 +1697,7 @@ export interface ProviderActionErrorMessage {
 export interface CustomProviderModelsFetchedMessage {
   type: "customProviderModelsFetched"
   requestId: string
-  models?: Array<{ id: string; name: string }>
+  models?: Array<{ id: string; name: string; limit?: { context?: number; output?: number } }>
   error?: string
   /** True when error was HTTP 401/403 — hints the user to check their API key */
   auth?: boolean

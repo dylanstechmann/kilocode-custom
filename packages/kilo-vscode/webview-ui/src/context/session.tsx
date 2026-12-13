@@ -80,6 +80,14 @@ import { Identifier } from "../utils/id"
 import { resolveModelSelection, unavailableModelToast } from "./model-selection"
 import { COMPOSER, getAgentModel, getSelected } from "./session-model-store"
 import type { SessionIndexingSelections } from "./session-indexing-state"
+import {
+  getTabSettings,
+  resolveEffectiveContextLimit,
+  resolveTabAgentConfig,
+  resolveTabGlobalModel,
+  resolveTabModeModel,
+  type TabSettingsSelections,
+} from "./session-tab-settings-state"
 import { createSessionScopedOverrides } from "./session-scoped-overrides"
 import { isModelValid } from "./provider-utils"
 import { createSessionRecovery } from "./session-recovery"
@@ -124,6 +132,7 @@ interface SessionStore {
   sessionOverrides: Record<string, Record<string, ModelSelection>> // scope -> agent -> explicit model pick
   indexingSelections: SessionIndexingSelections
   subagentSelections: SubagentSelections
+  tabSettingsSelections: TabSettingsSelections
   agentSelections: Record<string, string> // sessionID -> agent name
   variantSelections: Record<string, string> // session/agent scoped variant key -> variant name
   recentModels: ModelSelection[]
@@ -383,6 +392,7 @@ export const SessionProvider: ParentComponent = (props) => {
     sessionOverrides: {},
     indexingSelections: {},
     subagentSelections: {},
+    tabSettingsSelections: {},
     agentSelections: {},
     variantSelections: {},
     recentModels: [],
@@ -453,28 +463,17 @@ export const SessionProvider: ParentComponent = (props) => {
 
   const { pendingCloudPrune, prune: pruneCloudOrphans } = createCloudPrune((m) => setStore("parts", produce(m)), stash)
 
-  /** Per-mode model from config (e.g. config.agent.code.model). */
-  function getModeModel(agentName: string): ModelSelection | null {
-    return parseModelString(config().agent?.[agentName]?.model)
-  }
-
-  /** Global default model from config (config.model). */
-  function getGlobalModel(): ModelSelection | null {
-    return parseModelString(config().model)
-  }
-
-  function environment() {
-    return {
-      providers: provider.providers(),
-      connected: provider.connected(),
-      ready: provider.ready(),
-      organizationId: provider.organizationId(),
-      defaults: provider.defaults(),
-      getModeModel,
-      getGlobalModel,
-      fallback: KILO_AUTO,
-    }
-  }
+  const tabCfg = (scope?: string) => getTabSettings(store.tabSettingsSelections, store.sessions, scope ?? currentSessionID() ?? COMPOSER)?.config
+  const environment = (scope?: string) => ({
+    providers: provider.providers(),
+    connected: provider.connected(),
+    ready: provider.ready(),
+    organizationId: provider.organizationId(),
+    defaults: provider.defaults(),
+    getModeModel: (agentName: string) => resolveTabModeModel(config(), tabCfg(scope), agentName),
+    getGlobalModel: () => resolveTabGlobalModel(config(), tabCfg(scope)),
+    fallback: KILO_AUTO,
+  })
 
   function preferences() {
     return {
@@ -505,7 +504,7 @@ export const SessionProvider: ParentComponent = (props) => {
   // The no-session composer keeps its own picks under the reserved COMPOSER scope.
   function selected(sessionID?: string): ModelSelection | null {
     const id = sessionID ?? currentSessionID() ?? COMPOSER
-    return getSelected(preferences(), environment(), id, agentForScope(id))
+    return getSelected(preferences(), environment(id), id, agentForScope(id))
   }
 
   function pushRecent(selection: ModelSelection) {
@@ -572,7 +571,7 @@ export const SessionProvider: ParentComponent = (props) => {
     selected,
     session: () => currentSessionID() ?? COMPOSER,
     agent: agentForScope,
-    config: (agent) => config().agent?.[agent],
+    config: (agent) => resolveTabAgentConfig(config(), tabCfg(), agent),
     find: provider.findModel,
     post: vscode.postMessage,
     listen: vscode.onMessage,
@@ -612,8 +611,7 @@ export const SessionProvider: ParentComponent = (props) => {
     isDraftScope,
     postMessage: vscode.postMessage,
   })
-  const { sessionIndexing, indexingRequest, setSessionIndexing, subagentModel, subagentRequest, selectSubagentModel } =
-    scoped
+  const { sessionIndexing, indexingRequest, setSessionIndexing, subagentModel, subagentRequest, selectSubagentModel, tabSettings, tabSettingsRequest, setTabSettings } = scoped
 
   function selectKiloModel(modelID?: string, agent?: string) {
     if (!modelID && !agent) return
@@ -1949,6 +1947,7 @@ export const SessionProvider: ParentComponent = (props) => {
           delete s.sessionOverrides[sessionID]
           delete s.indexingSelections[sessionID]
           delete s.subagentSelections[sessionID]
+          delete s.tabSettingsSelections[sessionID]
           for (const key of sessionVariantKeys(s.variantSelections, sessionID)) delete s.variantSelections[key]
         }),
       )
@@ -2267,6 +2266,7 @@ export const SessionProvider: ParentComponent = (props) => {
         variant: settings.variant,
         indexingOverride: indexingRequest(scope),
         subagentModel: subagentRequest(scope),
+        tabSettings: tabSettingsRequest(scope),
         files,
         review,
         browserFeedback,
@@ -2299,6 +2299,7 @@ export const SessionProvider: ParentComponent = (props) => {
       variant: settings.variant,
       indexingOverride: indexingRequest(scope),
       subagentModel: subagentRequest(scope),
+      tabSettings: tabSettingsRequest(scope),
       files,
       review,
       browserFeedback,
@@ -2334,7 +2335,7 @@ export const SessionProvider: ParentComponent = (props) => {
     const effectiveSelection = (() => {
       if (control) return null
       if (overrides?.model) return parseModelString(overrides.model)
-      const model = getSelected(preferences(), environment(), view, target)
+      const model = getSelected(preferences(), environment(view), view, target)
       return model ?? (providerID && modelID ? { providerID, modelID } : null)
     })()
     if (!control && !available(effectiveSelection)) return false
@@ -2366,6 +2367,7 @@ export const SessionProvider: ParentComponent = (props) => {
         ...settings,
         indexingOverride: indexingRequest(scope),
         subagentModel: subagentRequest(scope),
+        tabSettings: tabSettingsRequest(scope),
         files,
         command,
         commandArgs: args,
@@ -2397,6 +2399,7 @@ export const SessionProvider: ParentComponent = (props) => {
       ...settings,
       indexingOverride: indexingRequest(scope),
       subagentModel: subagentRequest(scope),
+      tabSettings: tabSettingsRequest(scope),
       files,
       agentManagerContext: context,
     })
@@ -2938,9 +2941,10 @@ export const SessionProvider: ParentComponent = (props) => {
       if (m.role !== "assistant" || !m.tokens) continue
       const usage = calcContextUsage(m.tokens, undefined)
       if (usage.tokens === 0) continue
-      const sel = selected()
+      const id = currentSessionID()
+      const sel = selected(id)
       const model = sel ? provider.findModel(sel) : undefined
-      const limit = model?.limit?.context ?? model?.contextLength
+      const limit = resolveEffectiveContextLimit(config(), tabSettings(id)?.config, model?.limit?.context ?? model?.contextLength)
       return calcContextUsage(m.tokens, limit)
     }
     return undefined
@@ -2991,6 +2995,8 @@ export const SessionProvider: ParentComponent = (props) => {
     selectModel,
     sessionIndexing,
     setSessionIndexing,
+    tabSettings,
+    setTabSettings,
     subagentModel,
     selectSubagentModel,
     trackScopes: memory.track,

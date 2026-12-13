@@ -2,18 +2,35 @@ import { For, Show, createEffect, createMemo, createSignal, type Component } fro
 import { Button } from "@kilocode/kilo-ui/button"
 import { IconButton } from "@kilocode/kilo-ui/icon-button"
 import { Popover } from "@kilocode/kilo-ui/popover"
+import { Switch } from "@kilocode/kilo-ui/switch"
 import { Tooltip } from "@kilocode/kilo-ui/tooltip"
 import { normalizeIncludePaths } from "@kilocode/kilo-indexing/config"
 import { useConfig } from "../../context/config"
+import { useTabConfig } from "../../context/tab-config"
 import { formatIndexingLabel, indexingTone, useIndexing } from "../../context/indexing"
 import { useLanguage } from "../../context/language"
 import { useSession } from "../../context/session"
+import { COMPOSER } from "../../context/session-model-store"
 import { hasSessionIndexingOverride } from "../../context/session-indexing-state"
-import type { IndexingProvider, IndexingWatcherMode, SessionIndexingOverride } from "../../types/messages"
+import { compactIndexingOverride } from "../../context/tab-config-utils"
+import type {
+  IndexingProvider,
+  IndexingStatus,
+  IndexingWatcherMode,
+  SessionIndexingOverride,
+} from "../../types/messages"
 
 interface IndexingPopoverProps {
   sessionID?: () => string | undefined
   onOpenSettings: () => void
+}
+
+const DISABLED_STATUS: IndexingStatus = {
+  state: "Disabled",
+  message: "Indexing disabled for this tab.",
+  processedFiles: 0,
+  totalFiles: 0,
+  percent: 0,
 }
 
 const PROVIDERS: Array<{ value: IndexingProvider; label: string }> = [
@@ -30,49 +47,35 @@ const PROVIDERS: Array<{ value: IndexingProvider; label: string }> = [
 ]
 
 function isRemoteSessionID(id: string | undefined): id is string {
-  return Boolean(id && !id.startsWith("cloud:") && !/^(?:sidebar-)?pending:/.test(id))
-}
-
-function compact(next: SessionIndexingOverride): SessionIndexingOverride | null {
-  const result: SessionIndexingOverride = {}
-  if (next.provider) result.provider = next.provider
-  if (next.model && next.model.trim()) result.model = next.model.trim()
-  if (typeof next.dimension === "number" && Number.isInteger(next.dimension) && next.dimension > 0) {
-    result.dimension = next.dimension
-  }
-  if (next.includePaths !== undefined && next.includePaths !== null) {
-    result.includePaths = next.includePaths
-  }
-  if (next.watcherMode === "live" || next.watcherMode === "manual") {
-    result.watcherMode = next.watcherMode
-  }
-  return Object.keys(result).length > 0 ? result : null
-}
-
-function samePaths(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false
-  return a.every((item, idx) => item === b[idx])
+  return Boolean(id && id !== COMPOSER && !id.startsWith("cloud:") && !/^(?:sidebar-)?pending:/.test(id))
 }
 
 export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
   const indexing = useIndexing()
   const session = useSession()
   const { config, features } = useConfig()
+  const tabConfig = useTabConfig()
   const language = useLanguage()
 
   const [open, setOpen] = createSignal(false)
   const [customPath, setCustomPath] = createSignal("")
+  const [scopeGuardError, setScopeGuardError] = createSignal<string | undefined>(undefined)
   const [modelDraft, setModelDraft] = createSignal<string | undefined>(undefined)
   const [dimensionDraft, setDimensionDraft] = createSignal<string | undefined>(undefined)
 
-  const sid = () => props.sessionID?.()
+  const sid = () => props.sessionID?.() ?? tabConfig?.tabId() ?? COMPOSER
   const override = () => session.sessionIndexing(sid())
   const hasOverride = () => hasSessionIndexingOverride(override())
-  const status = () => indexing.statusFor(sid())
+  const tabEnabled = () => override()?.enabled === true
+  const status = (): IndexingStatus => (tabEnabled() ? indexing.statusFor(sid()) : DISABLED_STATUS)
   const tone = () => indexingTone(status())
   const label = () => formatIndexingLabel(status())
 
-  const workspaceDefaultPaths = createMemo(() => normalizeIncludePaths(config().indexing?.includePaths) ?? [])
+  const baseIndexing = () => tabConfig?.importedBaseConfig().indexing ?? config().indexing
+  const workspaceDefaultPaths = createMemo(() => normalizeIncludePaths(baseIndexing()?.includePaths) ?? [])
+  const explicitWholeWorkspace = createMemo(
+    () => Array.isArray(override()?.includePaths) && override()!.includePaths!.length === 0,
+  )
   const effectivePaths = createMemo(() => {
     const current = override()
     if (current?.includePaths !== undefined && current.includePaths !== null) {
@@ -80,49 +83,82 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
     }
     return workspaceDefaultPaths()
   })
-  const isWholeWorkspace = () => effectivePaths().length === 0
   const extraPaths = createMemo(() => {
     const top = new Set(indexing.subfolders())
     return effectivePaths().filter((p) => !top.has(p))
   })
+  const needsFolderBeforeEnable = createMemo(
+    () => indexing.subfolders().length > 0 && effectivePaths().length === 0 && !explicitWholeWorkspace(),
+  )
 
   const effectiveProvider = () => override()?.provider ?? undefined
   const effectiveModel = () => modelDraft() ?? override()?.model ?? ""
   const effectiveDimension = () =>
-    dimensionDraft() ?? (override()?.dimension !== undefined && override()?.dimension !== null ? String(override()!.dimension) : "")
+    dimensionDraft() ??
+    (override()?.dimension !== undefined && override()?.dimension !== null ? String(override()!.dimension) : "")
   const effectiveWatcherMode = () => override()?.watcherMode ?? undefined
-  const workspaceWatcherMode = () => config().indexing?.watcherMode ?? "live"
+  const workspaceWatcherMode = () => baseIndexing()?.watcherMode ?? "live"
 
   createEffect(() => {
     const id = sid()
-    if (!features().indexing || !isRemoteSessionID(id)) return
-    indexing.requestStatus(id)
+    const current = override()
+    if (!features().indexing || current?.enabled !== true) return
+    if (isRemoteSessionID(id)) {
+      indexing.requestStatus(id)
+    } else {
+      indexing.requestStatus(undefined, current, id)
+    }
   })
 
   const handleOpenChange = (next: boolean) => {
     setOpen(next)
     setModelDraft(undefined)
     setDimensionDraft(undefined)
+    setScopeGuardError(undefined)
     if (next) {
       indexing.refreshSubfolders()
       const id = sid()
-      if (isRemoteSessionID(id)) indexing.requestStatus(id)
+      const current = override()
+      if (current?.enabled === true) {
+        if (isRemoteSessionID(id)) indexing.requestStatus(id)
+        else indexing.requestStatus(undefined, current, id)
+      }
     }
   }
 
   const updateOverride = (patch: Partial<SessionIndexingOverride>) => {
+    const id = sid()
     const merged: SessionIndexingOverride = { ...(override() ?? {}), ...patch }
-    session.setSessionIndexing(compact(merged), sid())
+    const next = compactIndexingOverride(merged)
+    session.setSessionIndexing(next, id)
+    if (!isRemoteSessionID(id) && next?.enabled === true) {
+      indexing.requestStatus(undefined, next, id)
+    }
+  }
+
+  const toggleEnabled = (nextEnabled: boolean) => {
+    if (nextEnabled && needsFolderBeforeEnable()) {
+      setScopeGuardError("Select at least one subfolder below (or click Whole Workspace) first.")
+      return
+    }
+    setScopeGuardError(undefined)
+    updateOverride({ enabled: nextEnabled })
   }
 
   const setScopePaths = (paths: string[]) => {
     const normalized = normalizeIncludePaths(paths) ?? []
-    const defaultPaths = workspaceDefaultPaths()
-    if (samePaths(normalized, defaultPaths)) {
-      updateOverride({ includePaths: null })
+    setScopeGuardError(undefined)
+    if (normalized.length === 0 && indexing.subfolders().length > 0) {
+      // Unchecking the last folder disables indexing instead of accidentally indexing all of /workspace.
+      updateOverride({ enabled: false, includePaths: null })
       return
     }
     updateOverride({ includePaths: normalized })
+  }
+
+  const selectWholeWorkspace = () => {
+    setScopeGuardError(undefined)
+    updateOverride({ includePaths: [] })
   }
 
   const toggleSubfolder = (folder: string) => {
@@ -165,6 +201,14 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
     updateOverride({ watcherMode: mode })
   }
 
+  const triggerRescan = () => {
+    const id = sid()
+    const current = override()
+    if (!tabEnabled()) return
+    if (isRemoteSessionID(id)) indexing.rescan(id)
+    else if (current) indexing.rescan(undefined, current, id)
+  }
+
   const tooltipText = () => {
     const parts = [status().message || label()]
     if (effectivePaths().length > 0) {
@@ -197,7 +241,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
       >
         <div class="indexing-popover-body">
           <div class="indexing-popover-header">
-            <span class="indexing-popover-title">Codebase Indexing</span>
+            <span class="indexing-popover-title">Tab Indexing</span>
             <span class={`indexing-status-badge indexing-status-badge--${tone()}`}>{label()}</span>
           </div>
 
@@ -207,11 +251,30 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
 
           <div class="indexing-popover-section">
             <div class="indexing-popover-label-row">
+              <span class="indexing-popover-label">Enable for this tab</span>
+              <Switch checked={tabEnabled()} onChange={toggleEnabled} hideLabel>
+                Enable indexing for this tab
+              </Switch>
+            </div>
+            <Show when={scopeGuardError()}>
+              {(err) => (
+                <div
+                  class="indexing-popover-hint"
+                  style={{ color: "var(--vscode-editorWarning-foreground, #cca700)" }}
+                >
+                  {err()}
+                </div>
+              )}
+            </Show>
+          </div>
+
+          <div class="indexing-popover-section">
+            <div class="indexing-popover-label-row">
               <span class="indexing-popover-label">Tab Scope</span>
               <button
                 type="button"
-                class={`indexing-popover-pill${isWholeWorkspace() ? " indexing-popover-pill--active" : ""}`}
-                onClick={() => setScopePaths([])}
+                class={`indexing-popover-pill${explicitWholeWorkspace() ? " indexing-popover-pill--active" : ""}`}
+                onClick={selectWholeWorkspace}
               >
                 Whole Workspace
               </button>
@@ -288,8 +351,8 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
               }}
             >
               <option value="">
-                Workspace Default ({config().indexing?.provider ?? "kilo"}
-                {config().indexing?.model ? ` / ${config().indexing?.model}` : ""})
+                Imported Default ({baseIndexing()?.provider ?? "kilo"}
+                {baseIndexing()?.model ? ` / ${baseIndexing()?.model}` : ""})
               </option>
               <For each={PROVIDERS}>{(item) => <option value={item.value}>{item.label}</option>}</For>
             </select>
@@ -366,11 +429,18 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
 
           <div class="indexing-popover-footer">
             <div class="indexing-popover-footer-left">
-              <Button size="small" variant="secondary" onClick={() => indexing.rescan(sid())}>
+              <Button size="small" variant="secondary" onClick={triggerRescan} disabled={!tabEnabled()}>
                 Re-scan now
               </Button>
               <Show when={hasOverride()}>
-                <Button size="small" variant="ghost" onClick={() => session.setSessionIndexing(null, sid())}>
+                <Button
+                  size="small"
+                  variant="ghost"
+                  onClick={() => {
+                    setScopeGuardError(undefined)
+                    session.setSessionIndexing(null, sid())
+                  }}
+                >
                   Reset
                 </Button>
               </Show>

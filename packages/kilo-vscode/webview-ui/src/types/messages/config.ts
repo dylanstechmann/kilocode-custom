@@ -52,6 +52,7 @@ export interface SkillsConfig {
 export interface CompactionConfig {
   auto?: boolean
   threshold_percent?: number | null
+  context_window?: number | null
   prune?: boolean
 }
 
@@ -102,11 +103,27 @@ export type IndexingProvider =
 export type IndexingWatcherMode = "live" | "manual"
 
 export interface SessionIndexingOverride {
+  enabled?: boolean | null
   provider?: IndexingProvider | null
   model?: string | null
   dimension?: number | null
+  vectorStore?: "lancedb" | "qdrant" | null
+  lancedbDirectory?: string | null
+  qdrantUrl?: string | null
+  openrouterSpecificProvider?: string | null
   includePaths?: string[] | null
+  fileExtensions?: string[] | null
+  searchMinScore?: number | null
+  searchMaxResults?: number | null
+  embeddingBatchSize?: number | null
+  scannerMaxBatchRetries?: number | null
+  watcherDebounceMs?: number | null
   watcherMode?: IndexingWatcherMode | null
+}
+
+export interface SessionTabSettings {
+  config?: Partial<Config>
+  settings?: Record<string, unknown>
 }
 
 export interface IndexingConfig {

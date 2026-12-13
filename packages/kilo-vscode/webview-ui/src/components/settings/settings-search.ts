@@ -103,6 +103,8 @@ const EXCLUDED_KEYS = new Set([
   "settings.permissions.toast.updateFailed.title",
   "settings.autoCleanup.defaultRetention.title",
   "settings.webTools.webSearch.title",
+  "settings.indexing.globalEnable.title",
+  "settings.indexing.projectEnable.title",
   "agentManager.browser.title",
 ])
 

@@ -1,0 +1,191 @@
+import type { Config, IndexingConfig, SessionIndexingOverride, SessionTabSettings } from "../types/messages"
+import { deepMerge, isRecord, stripNulls } from "../utils/config-utils"
+
+const OVERRIDE_INDEXING_KEYS = new Set([
+  "enabled",
+  "provider",
+  "model",
+  "dimension",
+  "vectorStore",
+  "lancedbDirectory",
+  "qdrantUrl",
+  "openrouterSpecificProvider",
+  "includePaths",
+  "fileExtensions",
+  "searchMinScore",
+  "searchMaxResults",
+  "embeddingBatchSize",
+  "scannerMaxBatchRetries",
+  "watcherDebounceMs",
+  "watcherMode",
+])
+
+/**
+ * Import global/workspace config as initial defaults for a tab while ensuring
+ * indexing never auto-enables globally across tabs.
+ */
+export function sanitizeImportedBaseConfig(base: Config): Config {
+  if (!base.indexing) return base
+  return {
+    ...base,
+    indexing: {
+      ...base.indexing,
+      enabled: false,
+    },
+  }
+}
+
+const DIRECT_INDEXING_KEYS = [
+  "model",
+  "dimension",
+  "includePaths",
+  "watcherDebounceMs",
+  "watcherMode",
+] as const
+
+const DELETABLE_INDEXING_KEYS = [
+  "provider",
+  "vectorStore",
+  "fileExtensions",
+  "searchMinScore",
+  "searchMaxResults",
+  "embeddingBatchSize",
+  "scannerMaxBatchRetries",
+] as const
+
+const NESTED_INDEXING_KEYS: Array<{
+  source: "lancedbDirectory" | "qdrantUrl" | "openrouterSpecificProvider"
+  group: "lancedb" | "qdrant" | "openrouter"
+  prop: string
+}> = [
+  { source: "lancedbDirectory", group: "lancedb", prop: "directory" },
+  { source: "qdrantUrl", group: "qdrant", prop: "url" },
+  { source: "openrouterSpecificProvider", group: "openrouter", prop: "specificProvider" },
+]
+
+/** Overlay a tab's SessionIndexingOverride onto an imported IndexingConfig. */
+export function applyIndexingOverrideToConfig(
+  baseIndexing: IndexingConfig | undefined,
+  override: SessionIndexingOverride | null | undefined,
+): IndexingConfig {
+  const next: Record<string, unknown> = {
+    ...(baseIndexing ?? {}),
+    enabled: override?.enabled === true,
+  }
+  if (!override) return next as IndexingConfig
+
+  for (const key of DIRECT_INDEXING_KEYS) {
+    if (override[key] !== undefined) next[key] = override[key]
+  }
+  for (const key of DELETABLE_INDEXING_KEYS) {
+    const value = override[key]
+    if (value === undefined) continue
+    if (value === null) delete next[key]
+    else next[key] = value
+  }
+  for (const { source, group, prop } of NESTED_INDEXING_KEYS) {
+    const value = override[source]
+    if (value === undefined) continue
+    const prev = isRecord(next[group]) ? (next[group] as Record<string, unknown>) : {}
+    next[group] = { ...prev, [prop]: value ?? undefined }
+  }
+
+  return next as IndexingConfig
+}
+
+/**
+ * Compute the effective visible Config for a single tab by layering:
+ *   sanitized global/workspace base -> saved per-tab overrides -> unsaved per-tab draft -> per-tab indexing override
+ */
+export function resolveTabConfig(input: {
+  base: Config
+  saved?: Partial<Config>
+  draft?: Partial<Config>
+  indexingOverride?: SessionIndexingOverride | null
+}): Config {
+  let merged = sanitizeImportedBaseConfig(input.base)
+  if (input.saved && Object.keys(input.saved).length > 0) {
+    merged = stripNulls(deepMerge(merged, input.saved))
+  }
+  if (input.draft && Object.keys(input.draft).length > 0) {
+    merged = stripNulls(deepMerge(merged, input.draft))
+  }
+  if (input.base.indexing || input.indexingOverride) {
+    merged = {
+      ...merged,
+      indexing: applyIndexingOverrideToConfig(merged.indexing, input.indexingOverride),
+    }
+  }
+  return merged
+}
+
+/**
+ * Merge a staged draft into persisted per-tab settings, preserving explicit `null` clears
+ * so the backend can distinguish "cleared in this tab" from "inherit global default".
+ */
+export function mergeTabSettingsPatch(
+  saved: SessionTabSettings | null | undefined,
+  configDraft: Partial<Config> | undefined,
+  settingsDraft: Record<string, unknown> | undefined,
+): SessionTabSettings | null {
+  const prevConfig = saved?.config ?? {}
+  const prevSettings = saved?.settings ?? {}
+
+  const nextConfig =
+    configDraft && Object.keys(configDraft).length > 0
+      ? (deepMerge(prevConfig as Config, configDraft) as Partial<Config>)
+      : prevConfig
+
+  const nextSettings =
+    settingsDraft && Object.keys(settingsDraft).length > 0
+      ? { ...prevSettings, ...settingsDraft }
+      : prevSettings
+
+  const cleanedSettings: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(nextSettings)) {
+    if (value !== undefined) cleanedSettings[key] = value
+  }
+
+  // Strip indexing from tab config (indexing lives in dedicated SessionIndexingOverride metadata)
+  const cleanedConfig: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(nextConfig)) {
+    if (key === "indexing" || value === undefined) continue
+    cleanedConfig[key] = value
+  }
+
+  const result: SessionTabSettings = {}
+  if (Object.keys(cleanedConfig).length > 0) result.config = cleanedConfig as Partial<Config>
+  if (Object.keys(cleanedSettings).length > 0) result.settings = cleanedSettings
+  return result.config || result.settings ? result : null
+}
+
+const TRIMMED_OVERRIDE_KEYS = new Set(["model", "lancedbDirectory", "qdrantUrl", "openrouterSpecificProvider"])
+const INT_OVERRIDE_KEYS = new Set([
+  "dimension",
+  "searchMaxResults",
+  "embeddingBatchSize",
+  "scannerMaxBatchRetries",
+  "watcherDebounceMs",
+])
+const ARRAY_OVERRIDE_KEYS = new Set(["includePaths", "fileExtensions"])
+
+function compactOverrideEntry(key: string, value: unknown): unknown {
+  if (key === "enabled") return typeof value === "boolean" ? value : undefined
+  if (value === null || value === undefined || isRecord(value)) return undefined
+  if (TRIMMED_OVERRIDE_KEYS.has(key)) return typeof value === "string" && value.trim() ? value.trim() : undefined
+  if (INT_OVERRIDE_KEYS.has(key)) return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined
+  if (key === "searchMinScore") return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined
+  if (ARRAY_OVERRIDE_KEYS.has(key)) return Array.isArray(value) ? value : undefined
+  return value
+}
+
+/** Compact a SessionIndexingOverride by removing undefined keys while keeping explicit nulls and booleans. */
+export function compactIndexingOverride(next: SessionIndexingOverride): SessionIndexingOverride | null {
+  const result: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(next)) {
+    if (!OVERRIDE_INDEXING_KEYS.has(key)) continue
+    const compacted = compactOverrideEntry(key, value)
+    if (compacted !== undefined) result[key] = compacted
+  }
+  return Object.keys(result).length > 0 ? (result as SessionIndexingOverride) : null
+}

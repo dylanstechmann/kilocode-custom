@@ -14,6 +14,7 @@ import { Provider } from "@/provider/provider" // kilocode_change
 import { SessionDrain } from "@/kilocode/session/drain" // kilocode_change
 import { EventV2Bridge } from "@/event-v2-bridge" // kilocode_change
 import { KiloTask } from "../kilocode/tool/task" // kilocode_change
+import { mergeSessionTabConfig, resolveSessionTabConfig } from "../kilocode/session-config" // kilocode_change
 import { KiloTaskBackgroundProcess } from "../kilocode/tool/task-background-process" // kilocode_change
 import { KiloCostPropagation } from "../kilocode/session/cost-propagation" // kilocode_change
 import { KiloSessionProcessor } from "../kilocode/session/processor" // kilocode_change
@@ -112,7 +113,11 @@ export const TaskTool = Tool.define(
       params: Schema.Schema.Type<typeof Parameters>,
       ctx: Tool.Context,
     ) {
-      const cfg = yield* config.get()
+      const baseCfg = yield* config.get()
+      const tabCfg = yield* resolveSessionTabConfig(ctx.sessionID).pipe(
+        Effect.provideService(Session.Service, sessions),
+      )
+      const cfg = mergeSessionTabConfig(baseCfg, tabCfg)
       const runInBackground = params.background === true
       if (runInBackground && !flags.experimentalBackgroundSubagents) {
         return yield* Effect.fail(new Error("Background subagents require KILO_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true"))

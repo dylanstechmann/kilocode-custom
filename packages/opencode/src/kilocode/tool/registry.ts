@@ -421,7 +421,10 @@ export namespace KiloToolRegistry {
     })
   }
   /** Hide Kilo memory tools from the model when project memory is disabled. */
-  export const applyVisibility = Effect.fn("KiloToolRegistry.applyVisibility")(function* (tools: Tool.Def[]) {
+  export const applyVisibility = Effect.fn("KiloToolRegistry.applyVisibility")(function* (
+    tools: Tool.Def[],
+    opts?: { tabIndexing?: { enabled?: boolean | null } | null },
+  ) {
     const ctx = yield* InstanceState.context
     const memoryEnabled = yield* memoryToolsEnabled({ ctx })
     const browser = tools.some((tool) => tool.id === "browser_open")
@@ -432,10 +435,16 @@ export namespace KiloToolRegistry {
           return yield* Network.available(new URL(base), token)
         })
       : false
-    const semantic =
-      process.env["KILO_PLATFORM"] === "vscode" && tools.some((tool) => tool.id === "semantic_search")
-        ? yield* consented(ctx.directory)
-        : true
+    const hasSemantic = tools.some((tool) => tool.id === "semantic_search")
+    const semantic = !hasSemantic
+      ? true
+      : opts?.tabIndexing?.enabled === true
+        ? true
+        : opts?.tabIndexing?.enabled === false
+          ? false
+          : process.env["KILO_PLATFORM"] === "vscode"
+            ? yield* consented(ctx.directory)
+            : true
     return tools.flatMap((tool) => {
       if (tool.id.startsWith("kilo_memory_")) return memoryEnabled ? [tool] : []
       if (tool.id === "browser_open") return browser ? [tool] : []

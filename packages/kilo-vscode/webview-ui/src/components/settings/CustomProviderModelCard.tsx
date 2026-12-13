@@ -37,17 +37,27 @@ export type ModelEntry = {
   supportsImages: boolean
   modalities: Modalities
   variants: VariantEntry[]
+  contextLimit?: string
+  outputLimit?: string
 }
 
 type ModelCardProps = {
   m: ModelEntry
-  errors: { id?: string; name?: string; variants?: Array<{ name?: string }> }
+  errors: {
+    id?: string
+    name?: string
+    contextLimit?: string
+    outputLimit?: string
+    variants?: Array<{ name?: string }>
+  }
   t: Translator
   canRemove: boolean
   onChangeId: (val: string) => void
   onChangeName: (val: string) => void
   onChangeReasoning: (val: boolean) => void
   onChangeSupportsImages: (val: boolean) => void
+  onChangeContextLimit?: (val: string) => void
+  onChangeOutputLimit?: (val: string) => void
   onRemove: () => void
 }
 
@@ -97,6 +107,38 @@ export function ModelCard(props: ModelCardProps) {
           style={{ "margin-bottom": "4px" }}
         />
       </div>
+
+      {/* Optional context window & max output token limits */}
+      <Show when={props.onChangeContextLimit || props.onChangeOutputLimit}>
+        <div style={{ display: "flex", gap: "8px", "align-items": "flex-start" }}>
+          <div style={{ flex: 1 }}>
+            <TextField
+              type="number"
+              min="1"
+              step="1"
+              label="Context Window (tokens)"
+              placeholder="e.g. 131072 (optional)"
+              value={props.m.contextLimit ?? ""}
+              onChange={(val) => props.onChangeContextLimit?.(val)}
+              validationState={props.errors.contextLimit ? "invalid" : undefined}
+              error={props.errors.contextLimit}
+            />
+          </div>
+          <div style={{ flex: 1 }}>
+            <TextField
+              type="number"
+              min="1"
+              step="1"
+              label="Max Output (tokens)"
+              placeholder="e.g. 16384 (optional)"
+              value={props.m.outputLimit ?? ""}
+              onChange={(val) => props.onChangeOutputLimit?.(val)}
+              validationState={props.errors.outputLimit ? "invalid" : undefined}
+              error={props.errors.outputLimit}
+            />
+          </div>
+        </div>
+      </Show>
 
       {/* Reasoning and Image toggles */}
       <div style={{ display: "flex", gap: "16px", "align-items": "center", "flex-wrap": "wrap" }}>

@@ -5,6 +5,7 @@ import { canonicalizePath, projectIdFor, resolveProjectRoot, samePath } from "./
 import { ProjectRegistry } from "./agent-manager/project/registry"
 
 const KEY = "kilo.indexingConsent.v1"
+const MIGRATION_KEY = "kilo.indexingConsent.perTabMigrated.v1"
 
 interface File {
   version: 1
@@ -93,6 +94,12 @@ export function indexingConsentStore(context: vscode.ExtensionContext): Indexing
   )
   stores.set(context, store)
   return store
+}
+
+export async function migrateLegacyWorkspaceIndexingConsent(context: vscode.ExtensionContext): Promise<void> {
+  if (context.globalState.get<boolean>(MIGRATION_KEY) === true) return
+  await context.globalState.update(KEY, { version: 1, projects: {} })
+  await context.globalState.update(MIGRATION_KEY, true)
 }
 
 export function registeredProjects(context: vscode.ExtensionContext) {

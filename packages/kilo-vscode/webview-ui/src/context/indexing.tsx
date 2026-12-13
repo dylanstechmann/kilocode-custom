@@ -2,7 +2,7 @@ import { createContext, useContext, createMemo, createSignal, onCleanup, createE
 import type { ParentComponent, Accessor } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useVSCode } from "./vscode"
-import type { ExtensionMessage, IndexingStatus } from "../types/messages"
+import type { ExtensionMessage, IndexingStatus, SessionIndexingOverride } from "../types/messages"
 import { applyIndexingStatusMessage, formatIndexingLabel, indexingTone } from "./indexing-utils"
 import { useConfig } from "./config"
 
@@ -15,13 +15,21 @@ interface IndexingContextValue {
   subfolders: Accessor<string[]>
   workspaceRoot: Accessor<string>
   refreshSubfolders: () => void
-  requestStatus: (sessionID?: string) => void
-  rescan: (sessionID?: string) => void
+  requestStatus: (
+    sessionID?: string,
+    indexingOverride?: SessionIndexingOverride | null,
+    draftKey?: string,
+  ) => void
+  rescan: (
+    sessionID?: string,
+    indexingOverride?: SessionIndexingOverride | null,
+    draftKey?: string,
+  ) => void
 }
 
 const initial: IndexingStatus = {
   state: "Disabled",
-  message: "Indexing disabled.",
+  message: "Indexing disabled for this tab.",
   processedFiles: 0,
   totalFiles: 0,
   percent: 0,
@@ -36,7 +44,7 @@ export const IndexingProvider: ParentComponent = (props) => {
   const { features, settings } = useConfig()
   const [status, setStatus] = createSignal<IndexingStatus>(initial)
   const [sessionStatuses, setSessionStatuses] = createStore<Record<string, IndexingStatus>>({})
-  const [loading, setLoading] = createSignal(true)
+  const [loading, setLoading] = createSignal(false)
   const [subfolders, setSubfolders] = createSignal<string[]>([])
   const [workspaceRoot, setWorkspaceRoot] = createSignal("")
 
@@ -66,47 +74,48 @@ export const IndexingProvider: ParentComponent = (props) => {
 
   onCleanup(unsubscribe)
 
+  // Indexing is strictly opt-in per tab; do not trigger global workspace-wide status
+  // or consent synchronization automatically on window load.
   createEffect(() => {
     if (!features().indexing) {
       setStatus(initial)
       setLoading(false)
-      return
     }
-
-    setLoading(true)
-    let retries = 0
-    const maxRetries = 5
-    const retryMs = 500
-
-    vscode.postMessage({ type: "requestIndexingStatus" })
-
-    const retryTimer = setInterval(() => {
-      retries++
-      if (!loading() || retries >= maxRetries) {
-        clearInterval(retryTimer)
-        return
-      }
-      vscode.postMessage({ type: "requestIndexingStatus" })
-    }, retryMs)
-
-    onCleanup(() => clearInterval(retryTimer))
   })
 
   const refreshSubfolders = () => {
     vscode.postMessage({ type: "listWorkspaceSubfolders" })
   }
 
-  const requestStatus = (sessionID?: string) => {
+  const requestStatus = (
+    sessionID?: string,
+    indexingOverride?: SessionIndexingOverride | null,
+    draftKey?: string,
+  ) => {
     if (!features().indexing) return
-    vscode.postMessage({ type: "requestIndexingStatus", ...(sessionID ? { sessionID } : {}) })
+    vscode.postMessage({
+      type: "requestIndexingStatus",
+      ...(sessionID ? { sessionID } : {}),
+      ...(indexingOverride !== undefined ? { indexingOverride } : {}),
+      ...(draftKey ? { draftKey } : {}),
+    })
   }
 
-  const rescan = (sessionID?: string) => {
-    vscode.postMessage({ type: "rescanSessionIndexing", ...(sessionID ? { sessionID } : {}) })
+  const rescan = (
+    sessionID?: string,
+    indexingOverride?: SessionIndexingOverride | null,
+    draftKey?: string,
+  ) => {
+    vscode.postMessage({
+      type: "rescanSessionIndexing",
+      ...(sessionID ? { sessionID } : {}),
+      ...(indexingOverride !== undefined ? { indexingOverride } : {}),
+      ...(draftKey ? { draftKey } : {}),
+    })
   }
 
   const statusFor = (sessionID?: string): IndexingStatus => {
-    if (sessionID && sessionStatuses[sessionID]) return sessionStatuses[sessionID]
+    if (sessionID) return sessionStatuses[sessionID] ?? initial
     return status()
   }
 

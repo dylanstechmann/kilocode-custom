@@ -8,6 +8,7 @@ import { showToast } from "@kilocode/kilo-ui/toast"
 import { useVSCode } from "../../context/vscode"
 import { useLanguage } from "../../context/language"
 import { useConfig, saveErrorDetails, saveErrorText } from "../../context/config"
+import { useTabConfig } from "../../context/tab-config"
 import { useSession } from "../../context/session"
 import ModelsTab from "./ModelsTab"
 import * as Sandboxing from "./sandboxing"
@@ -54,6 +55,7 @@ export interface SettingsProps {
   agentManagerProjectId?: string
   agentManagerSettings?: boolean
   onTabChange?: (tab: string) => void
+  onClose?: () => void
   onAgentBehaviourNavigationConsumed?: () => void
   onMigrationClick?: (source: MigrationSource) => void
   /** Increments when the host asks to open the settings search. */
@@ -275,6 +277,7 @@ const Settings: Component<SettingsProps> = (props) => {
   const language = useLanguage()
   const vscode = useVSCode()
   const { loading, isDirty, saving, saveError, saveConfig, discardConfig, clearSaveError, features } = useConfig()
+  const tabConfig = useTabConfig()
   const session = useSession()
   const [active, setActive] = createSignal(props.tab ?? "models")
   const [errorExpanded, setErrorExpanded] = createSignal(false)
@@ -289,6 +292,10 @@ const Settings: Component<SettingsProps> = (props) => {
   const busyCount = () => Object.values(session.allStatusMap()).filter((s) => s.type === "busy").length
 
   const handleSave = () => {
+    if (tabConfig?.isPerTab) {
+      saveConfig()
+      return
+    }
     const busy = busyCount()
     if (busy === 0) {
       saveConfig()
@@ -368,9 +375,41 @@ const Settings: Component<SettingsProps> = (props) => {
           gap: "8px",
         }}
       >
-        <h2 style={{ "font-size": "var(--kilo-font-size-16)", "font-weight": "600", margin: 0, flex: 1 }}>
-          {language.t("sidebar.settings")}
-        </h2>
+        <Show when={props.onClose}>
+          <Button variant="ghost" size="small" icon="arrow-left" onClick={() => props.onClose?.()}>
+            Back
+          </Button>
+        </Show>
+        <div style={{ display: "flex", "align-items": "center", gap: "8px", flex: 1, "min-width": 0 }}>
+          <h2 style={{ "font-size": "var(--kilo-font-size-16)", "font-weight": "600", margin: 0 }}>
+            {tabConfig?.isPerTab ? "Tab Settings" : language.t("sidebar.settings")}
+          </h2>
+          <Show when={tabConfig?.isPerTab}>
+            <span
+              style={{
+                "font-size": "var(--kilo-font-size-11)",
+                padding: "2px 8px",
+                "border-radius": "999px",
+                border: "1px solid var(--border-weak-base)",
+                color: "var(--text-weak-base, var(--vscode-descriptionForeground))",
+                overflow: "hidden",
+                "text-overflow": "ellipsis",
+                "white-space": "nowrap",
+                "max-width": "220px",
+              }}
+              title={`Isolated settings for tab: ${tabConfig!.tabTitle()}`}
+            >
+              {tabConfig!.tabTitle()}
+            </span>
+          </Show>
+        </div>
+        <Show when={tabConfig?.isPerTab && tabConfig.hasOverrides()}>
+          <Tooltip value="Reset this tab's overrides back to imported defaults" placement="bottom">
+            <Button variant="ghost" size="small" onClick={() => tabConfig!.resetTabSettings()}>
+              Reset Tab
+            </Button>
+          </Tooltip>
+        </Show>
         <Button variant="secondary" size="small" icon="edit" onClick={() => open("local")}>
           {language.t("settings.openLocalConfig")}
         </Button>
@@ -616,7 +655,11 @@ const Settings: Component<SettingsProps> = (props) => {
           </Show>
           <Show when={isDirty()}>
             <div class="settings-save-bar">
-              <span class="settings-save-bar-label">{language.t("settings.saveBar.unsavedChanges")}</span>
+              <span class="settings-save-bar-label">
+                {tabConfig?.isPerTab
+                  ? `Unsaved changes for this tab (${tabConfig.tabTitle()})`
+                  : language.t("settings.saveBar.unsavedChanges")}
+              </span>
               <Button variant="ghost" size="small" onClick={discardConfig} disabled={saving()}>
                 {language.t("settings.saveBar.discard")}
               </Button>

@@ -1,5 +1,5 @@
 import type { KilocodeSessionModelUsageResponse } from "@kilocode/sdk/v2"
-import type { SessionIndexingOverride } from "./config"
+import type { SessionIndexingOverride, SessionTabSettings } from "./config"
 import type { Part, TokenUsage } from "./parts"
 import type { ModelSelection } from "./providers"
 
@@ -57,6 +57,8 @@ export interface SessionInfo {
   model?: { providerID: string; modelID: string; variant?: string }
   /** Per-conversation indexing override (scope/model/watcher mode); null inherits workspace default. */
   indexing?: SessionIndexingOverride | null
+  /** Isolated per-tab settings override stored in session metadata; null clears overrides. */
+  tabSettings?: SessionTabSettings | null
   /** Sticky Task-subagent default for this conversation; null inherits normal defaults. */
   subagentModel?: ModelSelection | null
   goal?: {
