@@ -1,6 +1,7 @@
 import type { KilocodeSessionModelUsageResponse } from "@kilocode/sdk/v2"
 import type { SessionIndexingOverride } from "./config"
 import type { Part, TokenUsage } from "./parts"
+import type { ModelSelection } from "./providers"
 
 export type SessionModelUsage = KilocodeSessionModelUsageResponse
 export type SessionDollarTarget = { source: "local" | "cloud"; sessionID: string }
@@ -56,6 +57,8 @@ export interface SessionInfo {
   model?: { providerID: string; modelID: string; variant?: string }
   /** Per-conversation indexing override (scope/model/watcher mode); null inherits workspace default. */
   indexing?: SessionIndexingOverride | null
+  /** Sticky Task-subagent default for this conversation; null inherits normal defaults. */
+  subagentModel?: ModelSelection | null
   goal?: {
     text: string
     active: boolean

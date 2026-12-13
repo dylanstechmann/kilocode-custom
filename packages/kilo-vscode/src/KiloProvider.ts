@@ -92,6 +92,7 @@ import { parseMessageFiles, type MessageFile } from "./kilo-provider/message-fil
 import { renameSession } from "./kilo-provider/rename-session"
 import { sessionIndexing, updateSessionIndexing, type SessionIndexingOverride } from "./shared/session-indexing"
 import { listWorkspaceSubfolders } from "./kilo-provider/workspace-subfolders"
+import { updateSubagentModel, type SubagentModelSelection } from "./shared/subagent-model"
 import { handleFileSearch, type SearchRoot } from "./kilo-provider/file-search"
 import { handleSessionSearch } from "./kilo-provider/session-search"
 import { handleFilePicker } from "./kilo-provider/file-picker"
@@ -304,6 +305,7 @@ type SendWebviewMessage = {
   contextDirectory?: unknown
   injectedTitle?: unknown
   indexingOverride?: SessionIndexingOverride | null
+  subagentModel?: SubagentModelSelection | null
 }
 type SandboxSupportClient = {
   support: (
@@ -1607,6 +1609,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
             typeof message.agentManagerContext === "string" ? message.agentManagerContext : undefined,
             typeof msg.contextDirectory === "string" ? msg.contextDirectory : undefined,
             message.indexingOverride,
+            message.subagentModel,
           )
           break
         }
@@ -1866,6 +1869,9 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         case "renameSession":
           await this.handleRenameSession(message.sessionID, message.title)
           break
+        case "setSessionSubagentModel":
+          await this.handleSetSessionSubagentModel(message.sessionID, message.model)
+          break
         case "updateSetting":
           // The handler answers every write itself, so this only logs a failure it could not
           // report; posting here too would answer a write twice.
@@ -1910,6 +1916,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
             typeof message.commandArgs === "string" ? message.commandArgs : undefined,
             feedback?.browserFeedback,
             typeof message.injectedTitle === "string" ? message.injectedTitle : undefined,
+            message.subagentModel,
             message.indexingOverride,
           )
           break
@@ -2006,6 +2013,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       feedback?.browserFeedback,
       typeof message.injectedTitle === "string" ? message.injectedTitle : undefined,
       message.indexingOverride,
+      message.subagentModel,
     )
   }
 
@@ -3132,6 +3140,14 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     this.postMessage({ type: "sessionUpdated", session: this.sessionToWebview(updated) })
   }
 
+  private async applySubagentModel(sessionID: string, directory: string, model: SubagentModelSelection | null) {
+    const client = this.client
+    if (!client) throw new Error("Not connected to CLI backend")
+    const updated = await updateSubagentModel({ client, sessionID, directory, model })
+    if (this.currentSession?.id === sessionID) this.setCurrentSession(updated)
+    this.postMessage({ type: "sessionUpdated", session: this.sessionToWebview(updated) })
+  }
+
   private async handleSetSessionIndexing(sessionID: string, indexing: SessionIndexingOverride | null): Promise<void> {
     if (!this.client) {
       this.postMessage({ type: "error", message: "Not connected to CLI backend" })
@@ -3147,6 +3163,23 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     } catch (error) {
       console.error("[Kilo New] KiloProvider: Failed to set session indexing:", error)
       this.postMessage({ type: "error", message: getErrorMessage(error) || "Failed to update indexing settings" })
+    }
+  }
+
+  private async handleSetSessionSubagentModel(sessionID: string, model: SubagentModelSelection | null): Promise<void> {
+    if (!this.client) {
+      this.postMessage({ type: "error", message: "Not connected to CLI backend" })
+      return
+    }
+    if (this.isAmbiguousSession(sessionID)) {
+      this.postAmbiguousSession(sessionID)
+      return
+    }
+    try {
+      await this.applySubagentModel(sessionID, this.getWorkspaceDirectory(sessionID), model)
+    } catch (error) {
+      console.error("[Kilo New] KiloProvider: Failed to set subagent model:", error)
+      this.postMessage({ type: "error", message: getErrorMessage(error) || "Failed to set subagent model" })
     }
   }
 
@@ -3209,7 +3242,6 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
     }, 250)
   }
-
   /**
    * Handle renaming a session.
    */
@@ -5337,6 +5369,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     browserFeedback?: BrowserFeedbackData,
     injectedTitle?: string,
     indexingOverride?: SessionIndexingOverride | null,
+    subagentModel?: SubagentModelSelection | null,
   ): Promise<void> {
     if (!this.client) {
       this.postMessage({
@@ -5367,6 +5400,8 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         await this.applySessionIndexing(sid, dir, indexingOverride)
         void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
       }
+
+      if (subagentModel !== undefined) await this.applySubagentModel(sid, dir, subagentModel)
 
       const parts: Array<TextPartInput | FilePartInput> = []
       if (files) {
@@ -5443,6 +5478,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     context?: string,
     contextDirectory?: string,
     indexingOverride?: SessionIndexingOverride | null,
+    subagentModel?: SubagentModelSelection | null,
   ): Promise<void> {
     if (!this.client) {
       this.postMessage({
@@ -5473,6 +5509,8 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         await this.applySessionIndexing(sid, dir, indexingOverride)
         void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
       }
+
+      if (subagentModel !== undefined) await this.applySubagentModel(sid, dir, subagentModel)
 
       if (messageID) {
         this.connectionService.recordMessageSessionId(messageID, sid)

@@ -14,6 +14,7 @@ import { feedbackMetadata, type BrowserFeedbackData } from "../../shared/browser
 import { mergeInjected } from "../../shared/injected-prompt"
 import { completesWithoutStatus } from "../command-completion"
 import { updateSessionIndexing, type SessionIndexingOverride } from "../../shared/session-indexing"
+import { updateSubagentModel, type SubagentModelSelection } from "../../shared/subagent-model"
 
 const TIMEOUT = 30_000
 
@@ -134,6 +135,7 @@ export async function handleImportAndSend(
   commandArgs?: string,
   browserFeedback?: BrowserFeedbackData,
   injectedTitle?: string,
+  subagentModel?: SubagentModelSelection | null,
   indexingOverride?: SessionIndexingOverride | null,
 ): Promise<void> {
   if (!ctx.client) {
@@ -167,6 +169,9 @@ export async function handleImportAndSend(
         indexing: indexingOverride,
       })
     }
+    if (session && subagentModel !== undefined) {
+      session = await updateSubagentModel({ client, sessionID: session.id, directory: dir, model: subagentModel })
+    }
   } catch (error) {
     console.error("[Kilo New] KiloProvider: ❌ Cloud session import failed:", error)
     ctx.postMessage({
@@ -184,7 +189,6 @@ export async function handleImportAndSend(
     })
     return
   }
-
   // Track the new local session
   ctx.currentSession = session
   ctx.trackedSessionIds.add(session.id)

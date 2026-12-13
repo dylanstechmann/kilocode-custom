@@ -44,7 +44,7 @@ import { useConfig } from "../../context/config"
 import { recommend, type ManagerContext } from "../../utils/shortcut-hint"
 import { PromptHint } from "./PromptHint"
 import { useProvider } from "../../context/provider"
-import { ModelSelector, ModelSelectorBase } from "../shared/ModelSelector"
+import { ModelSelector, ModelSelectorBase, SubagentModelSelector } from "../shared/ModelSelector"
 import { ModeSwitcher } from "../shared/ModeSwitcher"
 import { ThinkingSelector } from "../shared/ThinkingSelector"
 import { SandboxButtonBase, SandboxTooltipContent } from "../shared/SandboxButton"
@@ -2359,6 +2359,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         <PromptSelectors
           agent={<ModeSwitcher sessionID={sid} blocked={props.blocked?.() ?? false} hint={modeHint()} />}
           model={<ModelSelector sessionID={sid} blocked={props.blocked?.() ?? false} />}
+          subagent={<SubagentModelSelector sessionID={sid} blocked={props.blocked?.() ?? false} />}
           variant={<ThinkingSelector sessionID={sid} blocked={props.blocked?.() ?? false} />}
         />
         <div class="prompt-input-hint-actions">

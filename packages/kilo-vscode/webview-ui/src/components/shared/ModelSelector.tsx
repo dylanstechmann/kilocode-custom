@@ -1228,3 +1228,29 @@ export const ModelSelector: Component<ModelSelectorProps> = (props) => {
     />
   )
 }
+
+export const SubagentModelSelector: Component<ModelSelectorProps> = (props) => {
+  const session = useSession()
+  const language = useLanguage()
+  const id = () => props.sessionID?.()
+
+  return (
+    <ModelSelectorBase
+      value={session.subagentModel(id())}
+      blocked={props.blocked}
+      allowClear
+      clearLabel={language.t("settings.providers.notSet")}
+      label={language.t("settings.providers.subagentModel.title")}
+      description={language.t("settings.providers.subagentModel.description")}
+      onSelect={(providerID, modelID) => {
+        session.selectSubagentModel(providerID, modelID, id())
+      }}
+      onPick={() => {
+        requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("focusPrompt", { detail: { restore: true } })))
+      }}
+      onCancel={() => {
+        requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("focusPrompt", { detail: { restore: true } })))
+      }}
+    />
+  )
+}

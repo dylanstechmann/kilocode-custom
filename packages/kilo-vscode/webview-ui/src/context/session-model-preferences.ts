@@ -4,6 +4,7 @@ import { DEFAULT_VARIANT, sessionVariantKeys, variantKey } from "./session-varia
 
 interface Store {
   sessionOverrides: Record<string, Record<string, ModelSelection>>
+  subagentSelections: Record<string, ModelSelection | null>
   agentSelections: Record<string, string>
   variantSelections: Record<string, string>
 }
@@ -49,6 +50,7 @@ export function createModelPreferences(options: {
     options.clear((store) => {
       delete store.agentSelections[id]
       delete store.sessionOverrides[id]
+      delete store.subagentSelections[id]
       for (const key of sessionVariantKeys(store.variantSelections, id)) delete store.variantSelections[key]
     })
   }

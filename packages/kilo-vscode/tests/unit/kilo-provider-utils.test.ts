@@ -171,6 +171,25 @@ describe("sessionToWebview", () => {
     expect(result).not.toHaveProperty("model")
   })
 
+  it("restores only a valid structured subagent model from session metadata", () => {
+    const model = { providerID: "provider-a", modelID: "model-a" }
+    const result = sessionToWebview(makeSession({ metadata: { "kilo.subagent_model": model, unrelated: "private" } }))
+    expect(result.subagentModel).toEqual(model)
+    expect(result).not.toHaveProperty("metadata")
+    expect(
+      sessionToWebview(makeSession({ metadata: { "kilo.subagent_model": { providerID: "provider-a" } } }))
+        .subagentModel,
+    ).toBeNull()
+  })
+
+  it("keeps a cleared subagent model explicit through JSON serialization", () => {
+    const saved = sessionToWebview(
+      makeSession({ metadata: { "kilo.subagent_model": { providerID: "provider-a", modelID: "model-a" } } }),
+    )
+    const cleared = JSON.parse(JSON.stringify(sessionToWebview(makeSession({ metadata: {} }))))
+    expect({ ...saved, ...cleared }.subagentModel).toBeNull()
+  })
+
   it("produces valid ISO format", () => {
     const result = sessionToWebview(makeSession())
     expect(() => new Date(result.createdAt)).not.toThrow()

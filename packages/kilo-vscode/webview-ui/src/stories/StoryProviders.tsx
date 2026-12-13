@@ -245,6 +245,8 @@ export function mockSessionValue(overrides?: {
     selectModel: noop,
     sessionIndexing: () => null,
     setSessionIndexing: noop,
+    subagentModel: () => null,
+    selectSubagentModel: noop,
     trackScopes: () => noop,
     costBreakdown: () => [],
     showsUsageCosts: () => false,

@@ -187,6 +187,30 @@ describe("Session.fork cost accounting", () => {
   )
 })
 
+describe("Session.fork subagent defaults", () => {
+  test(
+    "copies the sticky subagent model into the forked conversation",
+    async () => {
+      await using tmp = await tmpdir({ git: true })
+      await instance({
+        directory: tmp.path,
+        fn: async () => {
+          const metadata = {
+            "kilo.subagent_model": { providerID: "sub-provider", modelID: "sub-model" },
+            retained: true,
+          }
+          const original = await sessions.create({ title: "original", metadata })
+          const forked = await Session.fork({ sessionID: original.id })
+          expect(forked.metadata).toEqual(metadata)
+          expect((await sessions.get(forked.id)).metadata).toEqual(metadata)
+          expect((await sessions.get(original.id)).metadata).toEqual(metadata)
+        },
+      })
+    },
+    { timeout: 30000 },
+  )
+})
+
 describe("Session.fork task children", () => {
   test(
     "clones completed task children under the forked parent",

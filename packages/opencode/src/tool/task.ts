@@ -185,6 +185,7 @@ export const TaskTool = Tool.define(
         parent: source,
         variant: msg.info.variant,
         workflow: KiloTask.workflow(ctx.extra),
+        sticky: KiloTask.sessionModel(current), // kilocode_change - VS Code conversation default
         provider,
         selection: { model: params.model, provider: params.provider, variant: params.variant },
         resume: session?.model,

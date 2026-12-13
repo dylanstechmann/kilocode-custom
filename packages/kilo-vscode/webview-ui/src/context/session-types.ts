@@ -119,6 +119,8 @@ export interface SessionContextValue {
   selectModel: (providerID: string, modelID: string, sessionID?: string) => void
   sessionIndexing: (sessionID?: string) => SessionIndexingOverride | null
   setSessionIndexing: (override: SessionIndexingOverride | null, sessionID?: string) => void
+  subagentModel: (sessionID?: string) => ModelSelection | null
+  selectSubagentModel: (providerID: string, modelID: string, sessionID?: string) => void
   trackScopes: (ids: Accessor<readonly string[]>) => () => void
 
   // Cost and context usage for the current session
