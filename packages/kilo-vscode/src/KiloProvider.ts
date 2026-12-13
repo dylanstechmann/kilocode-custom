@@ -90,6 +90,7 @@ import { ToolInputStream } from "./kilo-provider/tool-input-stream"
 import { handleSidebarWorktreeMessage } from "./kilo-provider/sidebar-worktree"
 import { parseMessageFiles, type MessageFile } from "./kilo-provider/message-files"
 import { renameSession } from "./kilo-provider/rename-session"
+import { updateSubagentModel, type SubagentModelSelection } from "./shared/subagent-model"
 import { handleFileSearch, type SearchRoot } from "./kilo-provider/file-search"
 import { handleSessionSearch } from "./kilo-provider/session-search"
 import { handleFilePicker } from "./kilo-provider/file-picker"
@@ -301,6 +302,7 @@ type SendWebviewMessage = {
   agentManagerContext?: unknown
   contextDirectory?: unknown
   injectedTitle?: unknown
+  subagentModel?: SubagentModelSelection | null
 }
 type SandboxSupportClient = {
   support: (
@@ -1600,6 +1602,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
             parseMessageFiles(message.files),
             typeof message.agentManagerContext === "string" ? message.agentManagerContext : undefined,
             typeof msg.contextDirectory === "string" ? msg.contextDirectory : undefined,
+            message.subagentModel,
           )
           break
         }
@@ -1850,6 +1853,9 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         case "renameSession":
           await this.handleRenameSession(message.sessionID, message.title)
           break
+        case "setSessionSubagentModel":
+          await this.handleSetSessionSubagentModel(message.sessionID, message.model)
+          break
         case "updateSetting":
           // The handler answers every write itself, so this only logs a failure it could not
           // report; posting here too would answer a write twice.
@@ -1894,6 +1900,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
             typeof message.commandArgs === "string" ? message.commandArgs : undefined,
             feedback?.browserFeedback,
             typeof message.injectedTitle === "string" ? message.injectedTitle : undefined,
+            message.subagentModel,
           )
           break
         }
@@ -1988,6 +1995,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       typeof message.contextDirectory === "string" ? message.contextDirectory : undefined,
       feedback?.browserFeedback,
       typeof message.injectedTitle === "string" ? message.injectedTitle : undefined,
+      message.subagentModel,
     )
   }
 
@@ -3099,6 +3107,31 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         sessionID,
       })
       this.postMessage({ ...result, success: false })
+    }
+  }
+
+  private async applySubagentModel(sessionID: string, directory: string, model: SubagentModelSelection | null) {
+    const client = this.client
+    if (!client) throw new Error("Not connected to CLI backend")
+    const updated = await updateSubagentModel({ client, sessionID, directory, model })
+    if (this.currentSession?.id === sessionID) this.setCurrentSession(updated)
+    this.postMessage({ type: "sessionUpdated", session: this.sessionToWebview(updated) })
+  }
+
+  private async handleSetSessionSubagentModel(sessionID: string, model: SubagentModelSelection | null): Promise<void> {
+    if (!this.client) {
+      this.postMessage({ type: "error", message: "Not connected to CLI backend" })
+      return
+    }
+    if (this.isAmbiguousSession(sessionID)) {
+      this.postAmbiguousSession(sessionID)
+      return
+    }
+    try {
+      await this.applySubagentModel(sessionID, this.getWorkspaceDirectory(sessionID), model)
+    } catch (error) {
+      console.error("[Kilo New] KiloProvider: Failed to set subagent model:", error)
+      this.postMessage({ type: "error", message: getErrorMessage(error) || "Failed to set subagent model" })
     }
   }
 
@@ -5199,6 +5232,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     contextDirectory?: string,
     browserFeedback?: BrowserFeedbackData,
     injectedTitle?: string,
+    subagentModel?: SubagentModelSelection | null,
   ): Promise<void> {
     if (!this.client) {
       this.postMessage({
@@ -5225,6 +5259,8 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       if (sandbox) await sandbox
       const sid = resolved.sid
       const dir = resolved.dir
+
+      if (subagentModel !== undefined) await this.applySubagentModel(sid, dir, subagentModel)
 
       const parts: Array<TextPartInput | FilePartInput> = []
       if (files) {
@@ -5300,6 +5336,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     files?: MessageFile[],
     context?: string,
     contextDirectory?: string,
+    subagentModel?: SubagentModelSelection | null,
   ): Promise<void> {
     if (!this.client) {
       this.postMessage({
@@ -5326,6 +5363,8 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       if (sandbox && !stopping) await sandbox
       const sid = resolved.sid
       const dir = resolved.dir
+
+      if (subagentModel !== undefined) await this.applySubagentModel(sid, dir, subagentModel)
 
       if (messageID) {
         this.connectionService.recordMessageSessionId(messageID, sid)

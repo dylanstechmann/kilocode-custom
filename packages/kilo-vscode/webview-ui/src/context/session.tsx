@@ -105,6 +105,12 @@ import { createSessionDollars, dollarBreakdown, visibleFamily } from "./session-
 import { createDraftAgentSeed, resolvePromptAgent, resolveScopeAgent } from "./session-agent"
 import { createModelSelector } from "./session-model-selector"
 import { createModelPreferences } from "./session-model-preferences"
+import {
+  getSubagentModel,
+  getSubagentRequest,
+  moveSubagentModel,
+  setSubagentModel as writeSubagentModel,
+} from "./session-subagent-model"
 import { activities, blockedSessionIds, type Activity } from "../utils/session-activity"
 import { createTiming, running, type Timing } from "./session-timing"
 import type { SessionContextValue } from "./session-types"
@@ -119,6 +125,7 @@ interface SessionStore {
   toolParts: Record<string, ToolPart[]> // sessionID -> compact per-session tool index
   todos: Record<string, TodoItem[]> // sessionID -> todos
   sessionOverrides: Record<string, Record<string, ModelSelection>> // scope -> agent -> explicit model pick
+  subagentSelections: Record<string, ModelSelection | null> // scope -> sticky Task-subagent default
   agentSelections: Record<string, string> // sessionID -> agent name
   variantSelections: Record<string, string> // session/agent scoped variant key -> variant name
   recentModels: ModelSelection[]
@@ -376,6 +383,7 @@ export const SessionProvider: ParentComponent = (props) => {
     toolParts: {},
     todos: {},
     sessionOverrides: {},
+    subagentSelections: {},
     agentSelections: {},
     variantSelections: {},
     recentModels: [],
@@ -596,6 +604,23 @@ export const SessionProvider: ParentComponent = (props) => {
         rememberEffort(agent, model, value === "" ? "" : (preserveVariant(value, list) ?? ""))
       }
     })
+  }
+
+  function subagentModel(sessionID?: string): ModelSelection | null {
+    const id = sessionID ?? currentSessionID() ?? COMPOSER
+    return getSubagentModel(store.subagentSelections, store.sessions, id)
+  }
+
+  function subagentRequest(sessionID?: string) {
+    return getSubagentRequest(store.subagentSelections, sessionID ?? currentSessionID() ?? COMPOSER)
+  }
+
+  function selectSubagentModel(providerID: string, modelID: string, sessionID?: string) {
+    const id = sessionID ?? currentSessionID() ?? COMPOSER
+    const model = providerID && modelID ? { providerID, modelID } : null
+    setStore("subagentSelections", writeSubagentModel(store.subagentSelections, id, model))
+    if (isDraftScope(id) || id.startsWith("cloud:")) return
+    vscode.postMessage({ type: "setSessionSubagentModel", sessionID: id, model })
   }
 
   function selectKiloModel(modelID?: string, agent?: string) {
@@ -1178,6 +1203,7 @@ export const SessionProvider: ParentComponent = (props) => {
         if (pendingAgent) setStore("agentSelections", session.id, pendingAgent)
         // Move the draft's whole per-agent pick map, so each agent keeps its model.
         if (pendingPicks) setStore("sessionOverrides", session.id, pendingPicks)
+        setStore("subagentSelections", moveSubagentModel(store.subagentSelections, draftID, session.id))
         memory.forget(draftID)
         agentDrafts.promote(draftID)
       } else if (pendingAgent && !store.agentSelections[session.id]) {
@@ -1850,6 +1876,12 @@ export const SessionProvider: ParentComponent = (props) => {
     const prev = store.sessions[session.id]?.revert
     const next = session.revert ?? undefined
     setStore("sessions", session.id, session)
+    if (session.subagentModel !== undefined) {
+      setStore(
+        "subagentSelections",
+        produce((selections) => void delete selections[session.id]),
+      )
+    }
     const info = store.sessions[session.id]
     if (info) recoverInfo(info)
     if (!changed || (prev?.messageID === next?.messageID && prev?.partID === next?.partID)) return
@@ -1928,6 +1960,7 @@ export const SessionProvider: ParentComponent = (props) => {
           }
           delete s.agentSelections[sessionID]
           delete s.sessionOverrides[sessionID]
+          delete s.subagentSelections[sessionID]
           for (const key of sessionVariantKeys(s.variantSelections, sessionID)) delete s.variantSelections[key]
         }),
       )
@@ -2046,6 +2079,10 @@ export const SessionProvider: ParentComponent = (props) => {
         return next
       })
       setStore("sessions", session.id, session)
+      setStore(
+        "subagentSelections",
+        produce((selections) => void delete selections[cloudKey]),
+      )
 
       const pendingAgent = pendingAgentSelection()
       if (pendingAgent && !store.agentSelections[session.id]) {
@@ -2105,6 +2142,7 @@ export const SessionProvider: ParentComponent = (props) => {
 
   // A fresh draft continues the no-session composer's picks and effort.
   function adoptComposer(draft: string) {
+    setStore("subagentSelections", moveSubagentModel(store.subagentSelections, COMPOSER, draft))
     const picks = store.sessionOverrides[COMPOSER]
     if (picks) setStore("sessionOverrides", draft, picks)
     for (const [key, value] of Object.entries(transferVariants(store.variantSelections, COMPOSER, draft))) {
@@ -2242,6 +2280,7 @@ export const SessionProvider: ParentComponent = (props) => {
         modelID: settings.model?.modelID,
         agent: settings.agent,
         variant: settings.variant,
+        subagentModel: subagentRequest(scope),
         files,
         review,
         browserFeedback,
@@ -2272,6 +2311,7 @@ export const SessionProvider: ParentComponent = (props) => {
       modelID: settings.model?.modelID,
       agent: settings.agent,
       variant: settings.variant,
+      subagentModel: subagentRequest(scope),
       files,
       review,
       browserFeedback,
@@ -2337,6 +2377,7 @@ export const SessionProvider: ParentComponent = (props) => {
         text: `/${command} ${args}`.trim(),
         messageID,
         ...settings,
+        subagentModel: subagentRequest(scope),
         files,
         command,
         commandArgs: args,
@@ -2366,6 +2407,7 @@ export const SessionProvider: ParentComponent = (props) => {
       draftID: effectiveDraftID,
       projectId,
       ...settings,
+      subagentModel: subagentRequest(scope),
       files,
       agentManagerContext: context,
     })
@@ -2958,6 +3000,8 @@ export const SessionProvider: ParentComponent = (props) => {
     selected,
     modelForAgent,
     selectModel,
+    subagentModel,
+    selectSubagentModel,
     trackScopes: memory.track,
     costBreakdown,
     showsUsageCosts,

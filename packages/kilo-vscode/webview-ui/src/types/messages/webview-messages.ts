@@ -33,6 +33,7 @@ export interface SendMessageRequest {
   modelID?: string
   agent?: string
   variant?: string
+  subagentModel?: ModelSelection | null
   files?: FileAttachment[]
   review?: ReviewMessageData
   browserFeedback?: BrowserFeedbackData
@@ -109,6 +110,12 @@ export interface CreateSessionRequest {
   type: "createSession"
 }
 
+export interface SetSessionSubagentModelMessage {
+  type: "setSessionSubagentModel"
+  sessionID: string
+  model: ModelSelection | null
+}
+
 export interface ClearSessionRequest {
   type: "clearSession"
 }
@@ -164,6 +171,7 @@ export interface ImportAndSendMessage {
   modelID?: string
   agent?: string
   variant?: string
+  subagentModel?: ModelSelection | null
   files?: FileAttachment[]
   review?: ReviewMessageData
   browserFeedback?: BrowserFeedbackData
@@ -380,6 +388,7 @@ export interface SendCommandRequest {
   modelID?: string
   agent?: string
   variant?: string
+  subagentModel?: ModelSelection | null
   files?: FileAttachment[]
   agentManagerContext?: string
   contextDirectory?: string
@@ -1797,6 +1806,7 @@ export type WebviewMessage =
   | DeleteMessageRequest
   | PermissionResponseRequest
   | CreateSessionRequest
+  | SetSessionSubagentModelMessage
   | ClearSessionRequest
   | LoadMessagesRequest
   | LoadSessionsRequest

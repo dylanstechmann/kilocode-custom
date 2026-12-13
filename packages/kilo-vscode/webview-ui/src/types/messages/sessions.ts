@@ -1,5 +1,6 @@
 import type { KilocodeSessionModelUsageResponse } from "@kilocode/sdk/v2"
 import type { Part, TokenUsage } from "./parts"
+import type { ModelSelection } from "./providers"
 
 export type SessionModelUsage = KilocodeSessionModelUsageResponse
 export type SessionDollarTarget = { source: "local" | "cloud"; sessionID: string }
@@ -53,6 +54,8 @@ export interface SessionInfo {
   agent?: string
   /** Model and effort the server last ran this session with; no variant means Default. */
   model?: { providerID: string; modelID: string; variant?: string }
+  /** Sticky Task-subagent default for this conversation; null inherits normal defaults. */
+  subagentModel?: ModelSelection | null
   goal?: {
     text: string
     active: boolean

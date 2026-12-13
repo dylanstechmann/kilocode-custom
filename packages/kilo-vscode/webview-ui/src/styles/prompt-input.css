@@ -538,7 +538,7 @@
   min-width: 0;
 }
 
-/* Agent | Model | Reasoning as one split control, styled like the Agent
+/* Agent | Model | Subagent | Reasoning as one split control, styled like the Agent
    Manager terminal split button (.am-split-button): ghost segments sit flush,
    only the outer corners are rounded, and the hovered segment fills up to its
    square inner edge. Short separators and one trailing arrow show at rest that
@@ -570,7 +570,8 @@
   display: none;
 }
 
-.prompt-selector[data-part="model"] {
+.prompt-selector[data-part="model"],
+.prompt-selector[data-part="subagent"] {
   flex: 0 1 auto;
   min-width: 6em;
 }
@@ -679,7 +680,9 @@
 }
 
 .prompt-selectors .prompt-selector[data-part="variant"] .selector-trigger-chevron,
-.prompt-selectors:not(:has([data-part="variant"] [data-slot="popover-trigger"])) .model-selector-trigger-chevron,
+.prompt-selectors:not(:has([data-part="variant"] [data-slot="popover-trigger"]))
+  [data-part="subagent"]
+  .model-selector-trigger-chevron,
 .prompt-selectors:not(:has(:is([data-part="model"], [data-part="variant"]) [data-slot="popover-trigger"]))
   [data-part="agent"]
   .selector-trigger-chevron {

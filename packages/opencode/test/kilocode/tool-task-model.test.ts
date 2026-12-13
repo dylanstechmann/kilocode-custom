@@ -148,9 +148,13 @@ const it = testEffect(
   ),
 )
 
-const seed = Effect.fn("TaskToolModelTest.seed")(function* (title = "Parent", variant?: string) {
+const seed = Effect.fn("TaskToolModelTest.seed")(function* (
+  title = "Parent",
+  variant?: string,
+  metadata?: Record<string, unknown>,
+) {
   const session = yield* Session.Service
-  const chat = yield* session.create({ title })
+  const chat = yield* session.create({ title, metadata })
   const user = yield* session.updateMessage({
     id: MessageID.ascending(),
     role: "user",
@@ -236,6 +240,7 @@ function run(input: {
   config?: Pick<Config.Info, "subagent_model" | "subagent_variant" | "subagent_variant_overrides">
   selection?: { model?: string | null; provider?: string | null; variant?: string | null }
   resume?: Session.Info["model"]
+  metadata?: Record<string, unknown>
 }) {
   return provideTmpdirInstance(
     () =>
@@ -243,7 +248,7 @@ function run(input: {
         process.env.KILO_CLIENT = input.client ?? "cli"
         if (input.state) yield* writeState(input.state)
 
-        const { chat, assistant } = yield* seed(input.agent, input.variant)
+        const { chat, assistant } = yield* seed(input.agent, input.variant, input.metadata)
         const sessions = yield* Session.Service
         const child = input.resume ? yield* sessions.create({ parentID: chat.id, model: input.resume }) : undefined
         const tool = yield* TaskTool
@@ -506,6 +511,83 @@ describe("tool.task model resolution", () => {
       ),
     )
   }
+
+  it.live("keeps independent sticky defaults ahead of agent and global config", () =>
+    run({
+      agent: "pinned",
+      metadata: { "kilo.subagent_model": saved },
+      config: { subagent_model: "sub-provider/sub-model" },
+    }).pipe(
+      Effect.flatMap((first) =>
+        run({ agent: "pinned", metadata: { "kilo.subagent_model": sub } }).pipe(
+          Effect.map((second) => ({ first, second })),
+        ),
+      ),
+      Effect.tap(({ first, second }) =>
+        Effect.sync(() => {
+          expect(first.prompt).toEqual(saved)
+          expect(second.prompt).toEqual(sub)
+        }),
+      ),
+    ),
+  )
+
+  it.live("explicit per-call and resumed models outrank the sticky default", () =>
+    run({
+      agent: "pinned",
+      metadata: { "kilo.subagent_model": saved },
+      selection: { model: "sub-provider/sub-model", variant: subVariant },
+    }).pipe(
+      Effect.flatMap((first) =>
+        run({
+          agent: "pinned",
+          metadata: { "kilo.subagent_model": saved },
+          resume: { id: sub.modelID, providerID: sub.providerID, variant: subVariant },
+        }).pipe(Effect.map((second) => ({ first, second }))),
+      ),
+      Effect.tap(({ first, second }) =>
+        Effect.sync(() => {
+          expect(first.prompt).toEqual(sub)
+          expect(first.variant).toEqual(subVariant)
+          expect(second.prompt).toEqual(sub)
+          expect(second.variant).toEqual(subVariant)
+        }),
+      ),
+    ),
+  )
+
+  it.live("allows a variant-only override on the sticky model", () =>
+    run({
+      agent: "pinned",
+      metadata: { "kilo.subagent_model": saved },
+      selection: { variant: overrideVariant },
+    }).pipe(
+      Effect.tap((result) =>
+        Effect.sync(() => {
+          expect(result.prompt).toEqual(saved)
+          expect(result.variant).toEqual(overrideVariant)
+        }),
+      ),
+    ),
+  )
+
+  it.live("ignores malformed sticky metadata and unavailable sticky models", () =>
+    run({ agent: "worker", metadata: { "kilo.subagent_model": { providerID: "sub-provider" } } }).pipe(
+      Effect.flatMap((first) =>
+        run({
+          agent: "pinned",
+          metadata: { "kilo.subagent_model": { providerID: "missing", modelID: "missing" } },
+        }).pipe(Effect.map((second) => ({ first, second }))),
+      ),
+      Effect.tap(({ first, second }) =>
+        Effect.sync(() => {
+          expect(first.prompt).toEqual(parent)
+          expect(second.prompt).toEqual(cfg)
+          expect(second.variant).toEqual(cfgVariant)
+        }),
+      ),
+    ),
+  )
 
   it.live("saved model beats agent config for pinned", () =>
     run({

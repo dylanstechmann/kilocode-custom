@@ -215,6 +215,19 @@ export namespace KiloTask {
   }
 
   type Model = { providerID: ProviderV2.ID; modelID: ModelV2.ID }
+
+  export function sessionModel(session: Pick<Session.Info, "metadata">): Model | undefined {
+    const value = session.metadata?.["kilo.subagent_model"]
+    if (!value || typeof value !== "object") return undefined
+    const item = value as { providerID?: unknown; modelID?: unknown }
+    if (typeof item.providerID !== "string" || typeof item.modelID !== "string") return undefined
+    if (!item.providerID.trim() || !item.modelID.trim()) return undefined
+    return {
+      providerID: ProviderV2.ID.make(item.providerID.trim()),
+      modelID: ModelV2.ID.make(item.modelID.trim()),
+    }
+  }
+
   type Saved = Model & { variant?: string }
   type Choice = { model: Model; variant?: string; sticky?: boolean; direct?: boolean }
   type Workflow = { model: Model; variant?: string }
@@ -307,6 +320,7 @@ export namespace KiloTask {
     parent: Model
     variant?: string
     workflow?: Workflow
+    sticky?: Model
     provider: Provider.Interface
   }) {
     const state = yield* saved(input.name)
@@ -339,6 +353,7 @@ export namespace KiloTask {
             sticky: true,
           }
         : undefined,
+      input.sticky ? { model: input.sticky } : undefined,
       agentModel ? { model: agentModel, variant: input.agent.variant, direct: true } : undefined,
       configured ? { model: configured, variant: input.config.subagent_variant ?? undefined } : undefined,
     ]

@@ -116,6 +116,8 @@ export interface SessionContextValue {
   selected: (sessionID?: string) => ModelSelection | null
   modelForAgent: (agent: string) => ModelSelection | null
   selectModel: (providerID: string, modelID: string, sessionID?: string) => void
+  subagentModel: (sessionID?: string) => ModelSelection | null
+  selectSubagentModel: (providerID: string, modelID: string, sessionID?: string) => void
   trackScopes: (ids: Accessor<readonly string[]>) => () => void
 
   // Cost and context usage for the current session

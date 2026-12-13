@@ -73,6 +73,59 @@ describe("cloud session preview handler", () => {
     expect(sent).toContainEqual({ type: "sessionCommandCompleted", messageID: "message" })
   })
 
+  it("persists a subagent model before the first prompt on an imported session", async () => {
+    const sent: unknown[] = []
+    const operations: string[] = []
+    const updates: unknown[] = []
+    const model = { providerID: "provider-a", modelID: "model-a" }
+    const session = { id: "local", time: { created: 1, updated: 1 }, metadata: { retained: true } }
+    const ctx: CloudSessionContext = {
+      ...context(sent),
+      client: {
+        kilo: { cloud: { session: { import: async () => ({ data: session }) } } },
+        session: {
+          get: async () => ({ data: session }),
+          update: async (params: unknown) => {
+            operations.push("update")
+            updates.push(params)
+            return { data: { ...session, metadata: { retained: true, "kilo.subagent_model": model } } }
+          },
+          promptAsync: async () => {
+            operations.push("prompt")
+            return { data: undefined }
+          },
+        },
+      } as unknown as CloudSessionContext["client"],
+    }
+
+    await handleImportAndSend(
+      ctx,
+      "cloud",
+      "Continue",
+      "message",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      model,
+    )
+
+    expect(updates).toEqual([
+      {
+        sessionID: "local",
+        directory: "/repo",
+        metadata: { retained: true, "kilo.subagent_model": model },
+      },
+    ])
+    expect(operations).toEqual(["update", "prompt"])
+  })
+
   it("reports a failure when the CLI preview request stalls", async () => {
     const timeout = AbortSignal.timeout
     AbortSignal.timeout = () => {

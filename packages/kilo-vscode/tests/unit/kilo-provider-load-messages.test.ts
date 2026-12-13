@@ -97,6 +97,8 @@ function createClient(options?: {
   const prompted: Array<Record<string, unknown>> = []
   const reverted: Array<Record<string, unknown>> = []
   const created: Array<Record<string, unknown>> = []
+  const updated: Array<Record<string, unknown>> = []
+  const operations: string[] = []
   const sandboxed: Array<Record<string, unknown>> = []
   const sandboxSupport: Array<Record<string, unknown>> = []
   const configReads: Array<Record<string, unknown>> = []
@@ -110,6 +112,8 @@ function createClient(options?: {
     prompted,
     reverted,
     created,
+    updated,
+    operations,
     sandboxed,
     sandboxSupport,
     configReads,
@@ -117,6 +121,7 @@ function createClient(options?: {
     session: {
       list: async () => ({ data: [] }),
       create: async (params: Record<string, unknown>) => {
+        operations.push("create")
         created.push(params)
         if (options?.createSession) return options.createSession(params, created.length - 1)
         return options?.createDeferred?.promise ?? { data: mkCreatedSession() }
@@ -124,6 +129,11 @@ function createClient(options?: {
       get: async (params: { sessionID: string; directory?: string }) => {
         if (options?.sessionGet) return options.sessionGet(params)
         return { data: options?.sessionData ?? null }
+      },
+      update: async (params: Record<string, unknown>) => {
+        operations.push("update")
+        updated.push(params)
+        return { data: mkSession() }
       },
       status: async (params: { directory?: string }) => options?.status?.(params) ?? { data: {} },
       revert: async (params: Record<string, unknown>) => {
@@ -133,6 +143,7 @@ function createClient(options?: {
       },
       unrevert: async () => options?.unrevertResult ?? { data: mkSession() },
       promptAsync: async (params: Record<string, unknown>) => {
+        operations.push("prompt")
         prompted.push(params)
         return { data: undefined }
       },
@@ -282,7 +293,23 @@ type ProviderInternals = {
   setMaxCost: (value: unknown) => void
   handleRevertSession: (sid: string, messageID: string) => Promise<void>
   handleUnrevertSession: (sid: string) => Promise<void>
-  handleSendMessage: (text: string, messageID?: string, sessionID?: string, draftID?: string) => Promise<void>
+  handleSendMessage: (
+    text: string,
+    messageID?: string,
+    sessionID?: string,
+    draftID?: string,
+    providerID?: string,
+    modelID?: string,
+    agent?: string,
+    variant?: string,
+    files?: unknown,
+    review?: unknown,
+    context?: string,
+    contextDirectory?: string,
+    browserFeedback?: unknown,
+    injectedTitle?: string,
+    subagentModel?: { providerID: string; modelID: string } | null,
+  ) => Promise<void>
   trackOpenSessions: (ids: string[]) => void
   fetchAndSendSandboxDefault: (directory?: string, requestID?: string) => Promise<void>
   handleSetSandboxDefault: (enabled: boolean, requestID: string, directory?: string) => Promise<void>
@@ -832,6 +859,41 @@ describe("KiloProvider sandbox toggle", () => {
     expect(notice).toHaveBeenCalledTimes(1)
     expect(notice).toHaveBeenCalledWith("Sandbox disabled")
     notice.mockRestore()
+  })
+
+  it("persists a fresh draft subagent model before its first prompt", async () => {
+    const client = createClient({ sessionData: { ...mkSession(), id: "created", metadata: { retained: true } } })
+    const { internal } = makeProvider(client)
+    internal.gatherEditorContext = async () => ({})
+    const model = { providerID: "provider-a", modelID: "model-a" }
+
+    await internal.handleSendMessage(
+      "hello",
+      "message-subagent",
+      undefined,
+      "draft-subagent",
+      "parent-provider",
+      "parent-model",
+      "code",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      model,
+    )
+
+    expect(client.updated).toEqual([
+      expect.objectContaining({
+        sessionID: "created",
+        directory: "/repo",
+        metadata: { retained: true, "kilo.subagent_model": model },
+      }),
+    ])
+    expect(client.operations).toEqual(["create", "update", "prompt"])
+    expect(client.prompted).toHaveLength(1)
   })
 
   it("snapshots the remembered default before sending the first prompt", async () => {

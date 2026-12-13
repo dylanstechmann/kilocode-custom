@@ -18,6 +18,7 @@ import { reserve } from "./prompt-fold"
 interface Props {
   agent?: JSX.Element
   model?: JSX.Element
+  subagent?: JSX.Element
   variant?: JSX.Element
 }
 
@@ -75,7 +76,11 @@ function tight(root: HTMLElement) {
   const folded = !!hint.querySelector(".prompt-input-hint-actions > .prompt-action:first-child:not([data-folded])")
   const room = folded ? Math.min(width + free, reserve(hint)) : width + free
   const labels =
-    cut(root.querySelector(".mode-switcher-trigger-label")) + cut(root.querySelector(".model-selector-trigger-label"))
+    cut(root.querySelector(".mode-switcher-trigger-label")) +
+    Array.from(root.querySelectorAll<HTMLElement>(".model-selector-trigger-label")).reduce(
+      (sum, item) => sum + cut(item),
+      0,
+    )
   const need = width - used + labels + level.scrollWidth + gap
   return need > room + 1
 }
@@ -171,6 +176,9 @@ export const PromptSelectors: Component<Props> = (props) => {
       </div>
       <div class="prompt-selector" data-part="model">
         {props.model}
+      </div>
+      <div class="prompt-selector" data-part="subagent">
+        {props.subagent}
       </div>
       <div class="prompt-selector" data-part="variant">
         {props.variant}
