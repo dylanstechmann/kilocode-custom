@@ -3846,7 +3846,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     const config = this.connectionService.getServerConfig()
     if (!config) return
     const sid = projectId ? undefined : (sessionID ?? this.currentSession?.id)
-    const source = this.getWorkspaceDirectory(sid)
+    const source = this.getWorkspaceDirectory(sid ?? this.currentSession?.id)
     const dir = directory ?? source
     if (!dir) return
     const isActiveTarget = !sessionID || sessionID === this.currentSession?.id
@@ -3860,7 +3860,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       target.directory = project.root
       const request = ++this.indexingStatusRequest
       let status = await this.syncIndexingConsent(project.root, store.enabled(project.id), config)
-      if (sid) {
+      const needsSessionStatus = Boolean(
+        sid && (sid !== this.currentSession?.id || sessionIndexing(this.currentSession?.metadata) !== null),
+      )
+      if (needsSessionStatus && sid) {
         status = await this.fetchSessionIndexingStatus(project.root, sid, config)
       }
       if (isActiveTarget && (request !== this.indexingStatusRequest || target !== this.indexingScope)) return
@@ -3868,9 +3871,9 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         type: "indexingStatusLoaded",
         status,
         projectId,
-        ...(sid ? { sessionID: sid } : {}),
+        ...(needsSessionStatus && sid ? { sessionID: sid } : {}),
       }
-      if (!sid) this.cachedIndexingStatusMessage = message
+      if (!needsSessionStatus) this.cachedIndexingStatusMessage = message
       this.postMessage(message)
     } catch (error) {
       console.error("[Kilo New] KiloProvider: Failed to fetch indexing status:", error)
