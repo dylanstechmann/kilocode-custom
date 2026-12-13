@@ -163,6 +163,7 @@ export class CodeIndexServiceFactory {
         undefined,
         config.openRouterOptions.specificProvider,
         config.modelDimension,
+        config.openRouterOptions.providerSort,
       )
     }
     if (provider === "voyage") {

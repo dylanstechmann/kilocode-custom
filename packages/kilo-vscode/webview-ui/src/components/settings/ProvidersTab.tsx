@@ -17,6 +17,7 @@ import type { Provider } from "../../types/messages"
 import CustomProviderDialog from "./CustomProviderDialog"
 import ProviderConnectDialog from "./ProviderConnectDialog"
 import ProviderSelectDialog from "./ProviderSelectDialog"
+import OpenRouterRoutingSection from "./OpenRouterRoutingSection"
 import {
   isPopularProvider,
   providerFailure,
@@ -350,6 +351,9 @@ const ProvidersTab: Component = () => {
                     </Button>
                   </Show>
                 </div>
+                <Show when={item.id === "openrouter"}>
+                  <OpenRouterRoutingSection />
+                </Show>
               </div>
             )}
           </For>

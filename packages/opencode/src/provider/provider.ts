@@ -1933,6 +1933,31 @@ const layer = Layer.effect(
             ...model.headers,
           }
 
+        if (
+          model.api.npm === "@openrouter/ai-sdk-provider" &&
+          typeof options["provider"] === "object" &&
+          options["provider"] !== null &&
+          !Array.isArray(options["provider"])
+        ) {
+          const routingEntries = Object.entries(options["provider"] as Record<string, unknown>).filter(
+            ([, value]) => value !== undefined && value !== null,
+          )
+          if (routingEntries.length > 0) {
+            const existingExtra =
+              typeof options["extraBody"] === "object" &&
+              options["extraBody"] !== null &&
+              !Array.isArray(options["extraBody"])
+                ? (options["extraBody"] as Record<string, unknown>)
+                : {}
+            if (existingExtra["provider"] === undefined) {
+              options["extraBody"] = {
+                ...existingExtra,
+                provider: Object.fromEntries(routingEntries),
+              }
+            }
+          }
+        }
+
         // kilocode_change start - capture what this SDK will actually use, before replacing its fetch
         const credential = ManagedInference.sdk({
           id: model.providerID,

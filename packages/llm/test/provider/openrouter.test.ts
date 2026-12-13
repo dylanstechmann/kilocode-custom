@@ -53,4 +53,56 @@ describe("OpenRouter", () => {
       })
     }),
   )
+
+  it.effect("forwards OpenRouter provider routing preferences into the request body", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare(
+        LLM.request({
+          model: OpenRouter.configure({
+            apiKey: "test-key",
+            providerOptions: {
+              openrouter: {
+                provider: {
+                  sort: "price",
+                  quantizations: ["fp8", "bf16"],
+                  zdr: true,
+                  allow_fallbacks: false,
+                },
+              },
+            },
+          }).model("deepseek/deepseek-v3"),
+          prompt: "Route by lowest price.",
+        }),
+      )
+
+      expect(prepared.body).toMatchObject({
+        provider: {
+          sort: "price",
+          quantizations: ["fp8", "bf16"],
+          zdr: true,
+          allow_fallbacks: false,
+        },
+      })
+    }),
+  )
+
+  it.effect("omits empty provider routing objects from the OpenRouter request body", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare(
+        LLM.request({
+          model: OpenRouter.configure({
+            apiKey: "test-key",
+            providerOptions: {
+              openrouter: {
+                provider: {},
+              },
+            },
+          }).model("openai/gpt-4o-mini"),
+          prompt: "No routing preferences.",
+        }),
+      )
+
+      expect((prepared.body as Record<string, unknown>).provider).toBeUndefined()
+    }),
+  )
 })

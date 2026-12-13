@@ -418,6 +418,59 @@ describe("OpenRouterEmbedder", () => {
         },
       )
     })
+
+    test("should forward inherited providerSort when specificProvider is unset", async () => {
+      const embedderWithSort = new OpenRouterEmbedder(mockApiKey, undefined, undefined, undefined, undefined, "price")
+      const mockResponse = {
+        data: [{ embedding: [0.1, 0.2] }],
+        usage: { prompt_tokens: 2, total_tokens: 2 },
+      }
+      mockEmbeddingsCreate.mockResolvedValue(mockResponse)
+
+      await embedderWithSort.createEmbeddings(["hello"])
+      expect(mockEmbeddingsCreate).toHaveBeenCalledWith({
+        input: ["hello"],
+        model: defaultModel,
+        encoding_format: "float",
+        provider: { sort: "price" },
+      })
+
+      mockEmbeddingsCreate.mockClear()
+      const validation = await embedderWithSort.validateConfiguration()
+      expect(validation.valid).toBe(true)
+      expect(mockEmbeddingsCreate).toHaveBeenCalledWith(
+        {
+          input: ["test"],
+          model: defaultModel,
+          encoding_format: "float",
+          provider: { sort: "price" },
+        },
+        {
+          timeout: REMOTE_EMBEDDER_VALIDATION_TIMEOUT_MS,
+          maxRetries: REMOTE_EMBEDDER_VALIDATION_MAX_RETRIES,
+        },
+      )
+    })
+
+    test("should prefer explicit specificProvider over inherited providerSort", async () => {
+      const embedderWithBoth = new OpenRouterEmbedder(mockApiKey, undefined, undefined, "openai", undefined, "price")
+      mockEmbeddingsCreate.mockResolvedValue({
+        data: [{ embedding: [0.1, 0.2] }],
+        usage: { prompt_tokens: 2, total_tokens: 2 },
+      })
+
+      await embedderWithBoth.createEmbeddings(["hello"])
+      expect(mockEmbeddingsCreate).toHaveBeenCalledWith({
+        input: ["hello"],
+        model: defaultModel,
+        encoding_format: "float",
+        provider: {
+          order: ["openai"],
+          only: ["openai"],
+          allow_fallbacks: false,
+        },
+      })
+    })
   })
 
   describe("integration with shared models", () => {

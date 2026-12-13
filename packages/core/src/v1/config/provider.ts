@@ -6,6 +6,80 @@ import { PositiveInt } from "../../schema"
 
 export const ModelStatus = Schema.Literals(["alpha", "beta", "deprecated", "active"])
 
+const OpenRouterSortBy = Schema.Literals(["price", "throughput", "latency"])
+
+const OpenRouterProviderSort = Schema.Union([
+  OpenRouterSortBy,
+  Schema.Struct({
+    by: Schema.optional(OpenRouterSortBy),
+    partition: Schema.optional(Schema.Literals(["model", "none"])),
+  }),
+])
+
+const OpenRouterQuantization = Schema.Literals([
+  "int4",
+  "int8",
+  "fp4",
+  "fp6",
+  "fp8",
+  "fp16",
+  "bf16",
+  "fp32",
+  "unknown",
+])
+
+export const OpenRouterProviderRouting = Schema.StructWithRest(
+  Schema.Struct({
+    sort: Schema.optional(Schema.NullOr(OpenRouterProviderSort)).annotate({
+      description: "Sort OpenRouter providers by price, throughput, or latency",
+    }),
+    order: Schema.optional(Schema.NullOr(Schema.mutable(Schema.Array(Schema.String)))).annotate({
+      description: "Preferred OpenRouter provider slugs to try in order",
+    }),
+    only: Schema.optional(Schema.NullOr(Schema.mutable(Schema.Array(Schema.String)))).annotate({
+      description: "Allow only these OpenRouter provider slugs",
+    }),
+    ignore: Schema.optional(Schema.NullOr(Schema.mutable(Schema.Array(Schema.String)))).annotate({
+      description: "Skip these OpenRouter provider slugs",
+    }),
+    allow_fallbacks: Schema.optional(Schema.NullOr(Schema.Boolean)).annotate({
+      description: "Whether to allow backup providers when preferred ones are unavailable",
+    }),
+    require_parameters: Schema.optional(Schema.NullOr(Schema.Boolean)).annotate({
+      description: "Only use providers that support all parameters in the request",
+    }),
+    data_collection: Schema.optional(Schema.NullOr(Schema.Literals(["allow", "deny"]))).annotate({
+      description: "Control whether to use providers that may store data",
+    }),
+    zdr: Schema.optional(Schema.NullOr(Schema.Boolean)).annotate({
+      description: "Restrict routing to Zero Data Retention (ZDR) endpoints only",
+    }),
+    quantizations: Schema.optional(Schema.NullOr(Schema.mutable(Schema.Array(OpenRouterQuantization)))).annotate({
+      description: "Filter providers by model quantization levels",
+    }),
+    preferred_min_throughput: Schema.optional(Schema.NullOr(Schema.Finite)).annotate({
+      description: "Preferred minimum throughput in tokens per second",
+    }),
+    preferred_max_latency: Schema.optional(Schema.NullOr(Schema.Finite)).annotate({
+      description: "Preferred maximum latency (TTFT) in seconds",
+    }),
+    max_price: Schema.optional(
+      Schema.NullOr(
+        Schema.Struct({
+          prompt: Schema.optional(Schema.Union([Schema.Finite, Schema.String])),
+          completion: Schema.optional(Schema.Union([Schema.Finite, Schema.String])),
+          image: Schema.optional(Schema.Union([Schema.Finite, Schema.String])),
+          audio: Schema.optional(Schema.Union([Schema.Finite, Schema.String])),
+          request: Schema.optional(Schema.Union([Schema.Finite, Schema.String])),
+        }),
+      ),
+    ).annotate({
+      description: "Maximum price caps for the request",
+    }),
+  }),
+  [Schema.Record(Schema.String, Schema.Any)],
+)
+
 const InterleavedField = Schema.Union([
   Schema.Literals(["reasoning", "reasoning_content", "reasoning_text"]),
   Schema.String,
@@ -124,6 +198,10 @@ export const Info = Schema.Struct({
         chunkTimeout: Schema.optional(PositiveInt).annotate({
           description:
             "Timeout in milliseconds between streamed SSE chunks for this provider. If no chunk arrives within this window, the request is aborted.",
+        }),
+        provider: Schema.optional(Schema.NullOr(OpenRouterProviderRouting)).annotate({
+          description:
+            "OpenRouter provider routing preferences (sort by price/throughput/latency, order, quantizations, ZDR)",
         }),
       }),
       [Schema.Record(Schema.String, Schema.Any)],

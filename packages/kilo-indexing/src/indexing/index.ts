@@ -18,6 +18,7 @@ export type {
 } from "./interfaces/telemetry"
 
 export type { CodeIndexConfig, PreviousConfigSnapshot, EmbeddingTransport, ManagedEmbedding } from "./interfaces/config"
+export type { OpenRouterProviderSort } from "./embedders/openrouter"
 export { KILO_INDEXING_FEATURE } from "./embedders/kilo"
 
 export type { IEmbedder, EmbeddingResponse, EmbedderInfo, AvailableEmbedders } from "./interfaces/embedder"

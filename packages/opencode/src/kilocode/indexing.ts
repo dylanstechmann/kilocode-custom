@@ -6,6 +6,7 @@ import {
   KILO_INDEXING_FEATURE,
   type IndexingConfigInput,
   type IndexingTelemetryEvent,
+  type OpenRouterProviderSort,
   type VectorStoreSearchResult,
 } from "@kilocode/kilo-indexing/engine"
 import { EmbeddingProblem } from "@kilocode/kilo-indexing/embedding-problem"
@@ -327,6 +328,20 @@ function trackTelemetry(event: IndexingTelemetryEvent, permit: TelemetryScope): 
   )
 }
 
+function extractOpenRouterProviderSort(cfg?: Config.Info, globalCfg?: Config.Info): OpenRouterProviderSort | undefined {
+  const raw =
+    (cfg?.provider?.openrouter?.options?.provider as Record<string, unknown> | null | undefined)?.sort ??
+    (globalCfg?.provider?.openrouter?.options?.provider as Record<string, unknown> | null | undefined)?.sort
+  if (raw === "price" || raw === "throughput" || raw === "latency") return raw
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>
+    const by = obj.by === "price" || obj.by === "throughput" || obj.by === "latency" ? obj.by : undefined
+    const partition = obj.partition === "model" || obj.partition === "none" ? obj.partition : undefined
+    if (by || partition) return { ...(by ? { by } : {}), ...(partition ? { partition } : {}) }
+  }
+  return undefined
+}
+
 export namespace KiloIndexing {
   export const Status = IndexingStatus
   export type Status = z.infer<typeof Status>
@@ -455,7 +470,14 @@ export namespace KiloIndexing {
       { ...merged, enabled: process.env["KILO_PLATFORM"] === "vscode" ? true : merged.enabled },
       global,
     )
-    const resolved = enrichKilo(indexingConfig, auth)
+    const inheritedSort =
+      indexingConfig.embedderProvider === "openrouter" && !indexingConfig.openRouterSpecificProvider
+        ? extractOpenRouterProviderSort(cfg, globalConfig)
+        : undefined
+    const resolved = enrichKilo(
+      inheritedSort ? { ...indexingConfig, openRouterProviderSort: inheritedSort } : indexingConfig,
+      auth,
+    )
     const managedBaseURL =
       resolved.enabled && auth.managed && resolved.embedderProvider === "kilo" ? gatewayBase() : undefined
     const authorize = async () => {
