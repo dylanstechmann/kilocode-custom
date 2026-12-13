@@ -57,6 +57,13 @@ export interface IVectorStore {
   getIndexingState?(): Promise<IndexingStoreState>
 
   /**
+   * Optional helper returning workspace-relative file paths currently present in the store.
+   * Used during resumed scans to batch-delete only genuine partial-file orphans instead of
+   * issuing a delete per uncached file.
+   */
+  getIndexedFilePaths?(): Promise<Set<string>>
+
+  /**
    * Searches for similar vectors
    * @param queryVector Vector to search for
    * @param directoryPrefix Optional directory prefix to filter results

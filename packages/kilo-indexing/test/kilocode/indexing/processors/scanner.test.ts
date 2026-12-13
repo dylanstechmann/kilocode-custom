@@ -557,4 +557,42 @@ describe("DirectoryScanner", () => {
       await rm(cacheDir, { recursive: true, force: true })
     }
   })
+
+  test("batched resume orphan sweep only deletes uncached files actually present in the vector store", async () => {
+    const root = await mkdtemp(join(tmpdir(), "scanner-resume-sweep-"))
+    const cacheDir = await mkdtemp(join(tmpdir(), "scanner-resume-sweep-cache-"))
+    try {
+      const cachedFile = join(root, "cached.ts")
+      const partialOrphan = join(root, "orphan.ts")
+      const untouched1 = join(root, "fresh1.ts")
+      const untouched2 = join(root, "fresh2.ts")
+      await Bun.write(cachedFile, "export const c = 1\n")
+      await Bun.write(partialOrphan, "export const o = 2\n")
+      await Bun.write(untouched1, "export const f1 = 3\n")
+      await Bun.write(untouched2, "export const f2 = 4\n")
+
+      const cache = new CacheManager(cacheDir, root)
+      await cache.initialize()
+      const { createHash } = await import("crypto")
+      cache.updateHash(cachedFile, createHash("sha256").update("export const c = 1\n").digest("hex"))
+
+      class IndexedPathsStore extends Store {
+        async getIndexedFilePaths(): Promise<Set<string>> {
+          return new Set(["cached.ts", "orphan.ts"])
+        }
+      }
+
+      const store = new IndexedPathsStore()
+      const scan = new DirectoryScanner(new Emb(), store, new Parser(), cache, ignore(), 10, 1)
+      const res = await scan.scanDirectory(root, undefined, undefined, undefined, "full", { resume: true })
+
+      expect(res.stats.skipped).toBe(1)
+      expect(res.stats.processed).toBe(3)
+      // Only the genuine partial orphan triggered a delete; untouched1 & untouched2 did not create extra delete commits.
+      expect(store.multi).toEqual([[partialOrphan]])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+      await rm(cacheDir, { recursive: true, force: true })
+    }
+  })
 })

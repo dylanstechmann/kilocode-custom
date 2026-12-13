@@ -122,6 +122,43 @@ describe("loadIgnore", () => {
     expect(globs.some((g) => g.startsWith("pkgA"))).toBe(false)
   })
 
+  test("preserves unrelated root prune globs when root .gitignore has concrete path negations", async () => {
+    await writeFile(
+      path.join(root, ".gitignore"),
+      [
+        ".vscode/*",
+        "!.vscode/settings.json",
+        "!.idea/gradle.xml",
+        "tmp",
+        "logs/",
+        "storybook-static",
+        "packages/app/.artifacts/",
+      ].join("\n") + "\n",
+    )
+
+    const ig = await loadIgnore(root)
+    const globs = ig.watchIgnoreGlobs?.() ?? []
+
+    expect(globs).toContain("**/tmp")
+    expect(globs).toContain("**/logs")
+    expect(globs).toContain("**/storybook-static")
+    expect(globs).toContain("packages/app/.artifacts")
+    expect(globs.some((g) => g.includes(".vscode") || g.includes(".idea"))).toBe(false)
+    expect(ig.ignores(".vscode/settings.json")).toBe(false)
+    expect(ig.ignores(".vscode/other.json")).toBe(true)
+  })
+
+  test("still drops conflicting root prune glob when a concrete path negation re-includes inside it", async () => {
+    await writeFile(path.join(root, ".gitignore"), [".vscode/", "!.vscode/settings.json", "logs/"].join("\n") + "\n")
+
+    const ig = await loadIgnore(root)
+    const globs = ig.watchIgnoreGlobs?.() ?? []
+
+    expect(globs).toContain("**/logs")
+    expect(globs).not.toContain("**/.vscode")
+    expect(globs).not.toContain(".vscode")
+  })
+
   test("lets child ignore files override parent rules with negation", async () => {
     await mkdir(path.join(root, "pkg"), { recursive: true })
     await writeFile(path.join(root, ".gitignore"), "*.ts\n")
