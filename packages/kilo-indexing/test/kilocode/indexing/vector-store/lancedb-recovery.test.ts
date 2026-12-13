@@ -251,6 +251,16 @@ describe("LanceDBVectorStore corruption recovery", () => {
         }
         await expect(fresh.upsertPoints([point], { skipDelete: true })).rejects.toThrow(/corrupt/i)
         expect(fs.existsSync(fresh["dbPath"])).toBe(false)
+
+        // Re-initialize and verify getIndexedFilePaths + deletePointsByMultipleFilePaths handle corruption cleanly
+        expect(await fresh.initialize()).toBe(true)
+        await fresh.upsertPoints([point], { skipDelete: true })
+        expect(await fresh.getIndexedFilePaths()).toEqual(new Set(["x.ts"]))
+        fresh["table"]!.delete = async () => {
+          throw new Error("Invalid range 0..0 for object of size 0 bytes")
+        }
+        await expect(fresh.deletePointsByMultipleFilePaths(["x.ts"])).rejects.toThrow(/corrupt/i)
+        expect(fs.existsSync(fresh["dbPath"])).toBe(false)
       } finally {
         await fresh.close()
       }

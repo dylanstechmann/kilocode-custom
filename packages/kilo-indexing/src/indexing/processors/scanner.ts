@@ -195,6 +195,32 @@ export class DirectoryScanner implements IDirectoryScanner {
     })
     this.emitFileCount(mode, allPaths.length, supportedPaths.length)
 
+    // On resumed scans, batch-delete any partial-file orphan chunks up front when the vector
+    // store can enumerate indexed file paths, avoiding one delete commit per uncached file.
+    let resumeOrphansCleared = false
+    if (resuming && this.vectorStore?.getIndexedFilePaths) {
+      try {
+        const indexedPaths = await this.vectorStore.getIndexedFilePaths()
+        const orphanFiles = supportedPaths.filter((fp) => {
+          if (this.cacheManager.getHash(fp)) return false
+          const normalizedAbs = generateNormalizedAbsolutePath(fp, scanWorkspace)
+          const rel = path.normalize(generateRelativeFilePath(normalizedAbs, scanWorkspace))
+          return indexedPaths.has(rel)
+        })
+        const CHUNK_SIZE = 200
+        for (let i = 0; i < orphanFiles.length; i += CHUNK_SIZE) {
+          if (this._cancelled) break
+          await this.vectorStore.deletePointsByMultipleFilePaths(orphanFiles.slice(i, i + CHUNK_SIZE))
+        }
+        resumeOrphansCleared = true
+      } catch (err) {
+        log.warn("failed to pre-sweep partial resume orphans; falling back to per-file cleanup", {
+          workspacePath: scanWorkspace,
+          err,
+        })
+      }
+    }
+
     // Initialize tracking variables
     const processedFiles = new Set<string>()
     let processedCount = 0
@@ -350,7 +376,7 @@ export class DirectoryScanner implements IDirectoryScanner {
           onFileParsed?.()
           processedCount++
 
-          if ((!isNewFile || resuming) && this.vectorStore) {
+          if ((!isNewFile || (resuming && !resumeOrphansCleared)) && this.vectorStore) {
             await this.vectorStore.deletePointsByMultipleFilePaths([filePath])
           }
 

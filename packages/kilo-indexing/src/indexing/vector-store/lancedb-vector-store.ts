@@ -612,6 +612,11 @@ export class LanceDBVectorStore implements IVectorStore {
       return
     }
 
+    if (this._corruptDetected) {
+      await this.resetCorruptStore("deletePointsByMultipleFilePaths")
+      throw new Error("LanceDB store was corrupt and has been reset; retry indexing to rebuild.")
+    }
+
     try {
       const table = await this.getTable()
       const workspaceRoot = this.workspacePath
@@ -624,10 +629,43 @@ export class LanceDBVectorStore implements IVectorStore {
       const filterCondition = `\`filePath\` IN (${escapedPaths})`
       await native(this.dbPath, () => table.delete(filterCondition))
     } catch (error) {
+      if (corrupt(error)) {
+        await this.resetCorruptStore("deletePointsByMultipleFilePaths", error)
+        throw new Error(`LanceDB store is corrupt and was reset for rebuild: ${(error as Error).message}`, {
+          cause: error,
+        })
+      }
       log.error("Failed to delete points by file paths", { error })
       throw error
     }
     this.noteWrites(1)
+  }
+
+  async getIndexedFilePaths(): Promise<Set<string>> {
+    try {
+      if (this._corruptDetected) {
+        await this.resetCorruptStore("getIndexedFilePaths")
+        await this.open(true)
+        return new Set()
+      }
+      const table = await this.getTable()
+      const rows = await native(this.dbPath, () => table.query().select(["filePath"]).toArray())
+      const paths = new Set<string>()
+      for (const row of rows as Array<{ filePath?: unknown }>) {
+        if (typeof row.filePath === "string" && row.filePath.length > 0) {
+          paths.add(path.normalize(row.filePath))
+        }
+      }
+      return paths
+    } catch (error) {
+      if (corrupt(error)) {
+        await this.resetCorruptStore("getIndexedFilePaths", error)
+        await this.open(true)
+        return new Set()
+      }
+      log.error("Failed to list indexed file paths", { error })
+      throw error
+    }
   }
 
   async deleteCollection(): Promise<void> {
@@ -673,6 +711,11 @@ export class LanceDBVectorStore implements IVectorStore {
       // Run optimization to clean up disk space after clearing
       await this.optimizeTable()
     } catch (error) {
+      if (corrupt(error)) {
+        await this.resetCorruptStore("clearCollection", error)
+        await this.open(true)
+        return
+      }
       log.error("Failed to clear collection", { error })
       throw error
     }
@@ -703,9 +746,10 @@ export class LanceDBVectorStore implements IVectorStore {
     if (this.table) {
       this.table = null
     }
-    if (this.db) {
-      await this.db.close()
+    const db = this.db
+    if (db) {
       this.db = null
+      await native(this.dbPath, () => Promise.resolve(db.close()))
     }
   }
 

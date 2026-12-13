@@ -108,6 +108,11 @@ const GLOB_META = /[*?![\]{}()]/
 // parcel matches glob entries (those containing `*`) against paths relative to the
 // subscribed root and resolves plain entries to absolute paths, so both the
 // `**/name` / `dir/**/name` globs and the anchored plain forms prune correctly.
+type ExactNegation = {
+  path: string
+  isDir: boolean
+}
+
 function intersectsSubtree(globPattern: string, negatedDir: string): boolean {
   if (!negatedDir) return true
   if (globPattern.startsWith("**/")) return true
@@ -119,18 +124,57 @@ function intersectsSubtree(globPattern: string, negatedDir: string): boolean {
   )
 }
 
+function blocksExactNegation(globPattern: string, negation: ExactNegation): boolean {
+  if (globPattern.startsWith("**/")) {
+    const name = globPattern.slice(3)
+    return negation.path.split("/").includes(name)
+  }
+  const starIdx = globPattern.indexOf("/**/")
+  if (starIdx !== -1) {
+    const base = globPattern.slice(0, starIdx)
+    const name = globPattern.slice(starIdx + 4)
+    if (!negation.path.startsWith(`${base}/`)) return false
+    return negation.path.slice(base.length + 1).split("/").includes(name)
+  }
+  if (negation.path === globPattern || negation.path.startsWith(`${globPattern}/`)) {
+    return true
+  }
+  if (negation.isDir && globPattern.startsWith(`${negation.path}/`)) {
+    return true
+  }
+  return false
+}
+
 function pruneGlobs(entries: Entry[]): string[] {
-  const negatedDirs = new Set<string>()
+  const wildcardNegatedDirs = new Set<string>()
+  const exactNegations: ExactNegation[] = []
+
   for (const entry of entries) {
+    const dirHasMeta = !!entry.dir && GLOB_META.test(entry.dir)
     for (const line of (entry.txt ?? "").split(/\r?\n/)) {
       const trimmed = line.trim()
       if (!trimmed || trimmed.startsWith("#")) continue
-      if (trimmed.startsWith("!")) {
-        // A root negation can re-include any path in the workspace; skip all prunes.
-        if (!entry.dir) return []
-        negatedDirs.add(entry.dir)
-        break
+      if (!trimmed.startsWith("!")) continue
+
+      const raw = trimmed.slice(1)
+      const anchored = raw.startsWith("/")
+      const withoutAnchor = anchored ? raw.slice(1) : raw
+      const isDir = withoutAnchor.endsWith("/")
+      const body = isDir ? withoutAnchor.slice(0, -1) : withoutAnchor
+      if (!body) continue
+
+      // Concrete anchored/path-prefixed negations (e.g. `!.vscode/settings.json`, `!/build/keep.ts`)
+      // can only re-include paths along that exact path, so unrelated ignored directories stay prunable.
+      if (!dirHasMeta && !GLOB_META.test(body) && (anchored || body.includes("/"))) {
+        const scopedPath = entry.dir ? `${entry.dir}/${body}` : body
+        exactNegations.push({ path: scopedPath, isDir })
+        continue
       }
+
+      // An unanchored or wildcard negation at root can re-include any path in the workspace.
+      if (!entry.dir) return []
+      wildcardNegatedDirs.add(entry.dir)
+      break
     }
   }
 
@@ -138,8 +182,8 @@ function pruneGlobs(entries: Entry[]): string[] {
 
   for (const entry of entries) {
     // Skip emitting prunes for an ignore file whose own directory (or ancestor)
-    // contains a negation rule.
-    if ([...negatedDirs].some((dir) => entry.dir === dir || entry.dir.startsWith(`${dir}/`))) {
+    // contains a wildcard/unanchored negation rule.
+    if ([...wildcardNegatedDirs].some((dir) => entry.dir === dir || entry.dir.startsWith(`${dir}/`))) {
       continue
     }
 
@@ -176,9 +220,12 @@ function pruneGlobs(entries: Entry[]): string[] {
             ? `${entry.dir}/**/${body}`
             : `**/${body}`
 
-      // Drop any prune glob that could reach into a subtree with a `!` negation rule,
+      // Drop any prune glob that could reach a negated path or wildcard-negated subtree,
       // while preserving prunes for all unrelated subtrees.
-      if ([...negatedDirs].some((dir) => intersectsSubtree(candidate, dir))) {
+      if ([...wildcardNegatedDirs].some((dir) => intersectsSubtree(candidate, dir))) {
+        continue
+      }
+      if (exactNegations.some((neg) => blocksExactNegation(candidate, neg))) {
         continue
       }
 
