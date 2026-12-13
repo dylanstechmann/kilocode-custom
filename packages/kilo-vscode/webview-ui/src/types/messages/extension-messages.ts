@@ -568,6 +568,7 @@ export interface IndexingStatusLoadedMessage {
   status: IndexingStatus
   projectId?: string
   sessionID?: string
+  clearSessionID?: string
 }
 
 export interface WorkspaceSubfoldersLoadedMessage {

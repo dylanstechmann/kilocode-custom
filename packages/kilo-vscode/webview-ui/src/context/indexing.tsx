@@ -39,7 +39,6 @@ export const IndexingProvider: ParentComponent = (props) => {
   const [loading, setLoading] = createSignal(true)
   const [subfolders, setSubfolders] = createSignal<string[]>([])
   const [workspaceRoot, setWorkspaceRoot] = createSignal("")
-  let activeRequestedSessionID: string | undefined
 
   const unsubscribe = vscode.onMessage((message: ExtensionMessage) => {
     if (message.type === "workspaceSubfoldersLoaded") {
@@ -54,12 +53,12 @@ export const IndexingProvider: ParentComponent = (props) => {
     ) {
       return
     }
+    if (message.type === "indexingStatusLoaded" && message.clearSessionID) {
+      setSessionStatuses(message.clearSessionID, undefined as unknown as IndexingStatus)
+    }
     if (message.type === "indexingStatusLoaded" && message.sessionID) {
       setSessionStatuses(message.sessionID, message.status)
-      if (!activeRequestedSessionID || activeRequestedSessionID === message.sessionID) {
-        setStatus(message.status)
-        setLoading(false)
-      }
+      setLoading(false)
       return
     }
     applyIndexingStatusMessage(message, setStatus, setLoading)
@@ -99,7 +98,6 @@ export const IndexingProvider: ParentComponent = (props) => {
 
   const requestStatus = (sessionID?: string) => {
     if (!features().indexing) return
-    activeRequestedSessionID = sessionID
     vscode.postMessage({ type: "requestIndexingStatus", ...(sessionID ? { sessionID } : {}) })
   }
 

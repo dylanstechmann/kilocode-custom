@@ -130,6 +130,9 @@ export namespace KilocodeConfigOverlay {
     ["indexing", "embeddingBatchSize"],
     ["indexing", "scannerMaxBatchRetries"],
     ["indexing", "fileExtensions"],
+    ["indexing", "includePaths"],
+    ["indexing", "watcherDebounceMs"],
+    ["indexing", "watcherMode"],
   ] as const
 
   const collectionPaths = ["provider", "mcp", "permission", "agent", "formatter", "lsp"] as const

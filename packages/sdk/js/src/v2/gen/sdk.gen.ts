@@ -150,6 +150,8 @@ import type {
   IndexingConsentResponses,
   IndexingModelsErrors,
   IndexingModelsResponses,
+  IndexingRescanErrors,
+  IndexingRescanResponses,
   IndexingStatusErrors,
   IndexingStatusResponses,
   IndexingWarningsErrors,
@@ -7012,12 +7014,13 @@ export class Indexing extends HeyApiClient {
   /**
    * Get indexing status
    *
-   * Retrieve the current code indexing status for the active project.
+   * Retrieve the current code indexing status for the active project or session.
    */
   public status<ThrowOnError extends boolean = false>(
     parameters?: {
       directory?: string
       workspace?: string
+      sessionID?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -7028,6 +7031,7 @@ export class Indexing extends HeyApiClient {
           args: [
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "query", key: "sessionID" },
           ],
         },
       ],
@@ -7042,12 +7046,13 @@ export class Indexing extends HeyApiClient {
   /**
    * Get indexing warnings
    *
-   * Retrieve code indexing warnings for the active project.
+   * Retrieve code indexing warnings for the active project or session.
    */
   public warnings<ThrowOnError extends boolean = false>(
     parameters?: {
       directory?: string
       workspace?: string
+      sessionID?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -7058,12 +7063,45 @@ export class Indexing extends HeyApiClient {
           args: [
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "query", key: "sessionID" },
           ],
         },
       ],
     )
     return (options?.client ?? this.client).get<IndexingWarningsResponses, IndexingWarningsErrors, ThrowOnError>({
       url: "/indexing/warnings",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Trigger indexing rescan
+   *
+   * Trigger an incremental rescan for the active project or session.
+   */
+  public rescan<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      sessionID?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "query", key: "sessionID" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<IndexingRescanResponses, IndexingRescanErrors, ThrowOnError>({
+      url: "/indexing/rescan",
       ...options,
       ...params,
     })

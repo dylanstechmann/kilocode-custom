@@ -197,4 +197,110 @@ describe("Design 2 pooled subfolder & per-tab scoped indexing", () => {
       },
     })
   })
+
+  test("shares one serialized unit worker across whole-workspace default, explicit empty includePaths override, and differing watcherMode demands", async () => {
+    const events: Array<{ op: "init" | "dispose"; dir: string; key?: string; watcherMode?: string }> = []
+    let activeWorkersOnProjA = 0
+    let maxConcurrentProjA = 0
+
+    IndexingWorker.override((directory, _root, _hooks, key) => {
+      let disposed = false
+      const isProjA = path.basename(directory) === "projA"
+      return {
+        async init(input) {
+          if (isProjA) {
+            activeWorkersOnProjA += 1
+            maxConcurrentProjA = Math.max(maxConcurrentProjA, activeWorkersOnProjA)
+          }
+          events.push({ op: "init", dir: path.basename(directory), key, watcherMode: input.watcherMode ?? "live" })
+          return {
+            state: "Complete",
+            message: "Indexed",
+            processedFiles: 2,
+            totalFiles: 2,
+            percent: 100,
+          }
+        },
+        async search() {
+          return []
+        },
+        async dispose() {
+          if (disposed) return
+          disposed = true
+          if (isProjA) activeWorkersOnProjA -= 1
+          events.push({ op: "dispose", dir: path.basename(directory), key })
+        },
+      }
+    })
+
+    await using tmp = await tmpdir({
+      git: true,
+      config: baseCfg,
+      init: async (dir) => {
+        await fs.mkdir(path.join(dir, "projA"), { recursive: true })
+        await Bun.write(path.join(dir, "projA", "a.ts"), "export const a = 1\n")
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmp.path
+
+    await provideTestInstance({
+      directory: tmp.path,
+      fn: async () => {
+        const instance = Instance.current
+        const createSession = (override?: Record<string, unknown>) =>
+          AppRuntime.runPromise(
+            Session.Service.use((svc) =>
+              svc.create({
+                ...(override ? { metadata: { [SESSION_INDEXING_METADATA_KEY]: override } } : {}),
+              }),
+            ).pipe(Effect.provideService(InstanceRef, instance)),
+          )
+        const updateSession = (sessionID: string, override: Record<string, unknown> | null) =>
+          AppRuntime.runPromise(
+            Session.Service.use((svc) =>
+              svc.setMetadata({
+                sessionID: sessionID as any,
+                metadata: override ? { [SESSION_INDEXING_METADATA_KEY]: override } : {},
+              }),
+            ).pipe(Effect.provideService(InstanceRef, instance)),
+          )
+
+        const waitComplete = async (sessionID?: string) => {
+          const deadline = performance.now() + 2_000
+          while (performance.now() < deadline) {
+            const st = await KiloIndexing.current(sessionID)
+            if (st.state === "Complete") return st
+            await new Promise((r) => setTimeout(r, 10))
+          }
+          throw new Error(`indexing did not reach Complete for ${sessionID ?? "default"}`)
+        }
+
+        // 1. Default whole-workspace unit AND a tab with explicit { includePaths: [] } share ONE worker
+        const explicitWhole = await createSession({ includePaths: [] })
+        await waitComplete(undefined)
+        await waitComplete(explicitWhole.id)
+        const rootInits = events.filter((e) => e.op === "init" && e.dir !== "projA")
+        expect(rootInits).toHaveLength(1)
+
+        // 2. Tab A (live) + Tab B (manual) on projA share ONE worker (live wins, zero concurrent workers)
+        const tabLive = await createSession({ includePaths: ["projA"], watcherMode: "live" })
+        const tabManual = await createSession({ includePaths: ["projA"], watcherMode: "manual" })
+        await waitComplete(tabLive.id)
+        await waitComplete(tabManual.id)
+        expect(maxConcurrentProjA).toBe(1)
+        expect(events.filter((e) => e.op === "init" && e.dir === "projA")).toHaveLength(1)
+
+        // 3. Switching Tab A to manual transitions the single projA worker sequentially (dispose BEFORE re-init)
+        await updateSession(tabLive.id, { includePaths: ["projA"], watcherMode: "manual" })
+        await waitComplete(tabLive.id)
+        expect(maxConcurrentProjA).toBe(1)
+        const projAEvents = events.filter((e) => e.dir === "projA")
+        expect(projAEvents.map((e) => `${e.op}:${e.watcherMode ?? ""}`)).toEqual([
+          "init:live",
+          "dispose:",
+          "init:manual",
+        ])
+      },
+    })
+  })
 })

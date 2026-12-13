@@ -250,3 +250,83 @@ test("releases enabled workers after provider initialization errors", async () =
   expect(drivers.has(engine)).toBe(false)
   expect(drivers.size).toBe(3)
 })
+
+test("rescan starts non-blocking and does not deadlock dispose while an embedding call is in flight", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(
+    path.join(tmp.path, "a.ts"),
+    "export function alpha(value: number) {\n  const scaled = value * 2\n  return scaled + 42\n}\n",
+  )
+
+  const secondScanEntered = Promise.withResolvers<void>()
+  const releaseSecondScan = Promise.withResolvers<void>()
+  let blockNextEmbed = false
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const body = (await req.json()) as { input: string | string[] }
+      const input = Array.isArray(body.input) ? body.input : [body.input]
+      if (blockNextEmbed) {
+        blockNextEmbed = false
+        secondScanEntered.resolve()
+        await releaseSecondScan.promise
+      }
+      return Response.json({
+        object: "list",
+        model: "fixture-model",
+        data: input.map((_, index) => ({ object: "embedding", index, embedding: [0.1, 0.2, 0.3] })),
+        usage: { prompt_tokens: 1, total_tokens: 1 },
+      })
+    },
+  })
+
+  const complete = Promise.withResolvers<void>()
+  const failures: unknown[] = []
+  const engine = IndexingWorker.create(tmp.path, tmp.path, {
+    status(st) {
+      if (st.state === "Complete") complete.resolve()
+    },
+    telemetry() {},
+    warning() {},
+    log() {},
+    failure(err) {
+      failures.push(err)
+    },
+  })
+
+  try {
+    await engine.init({
+      enabled: true,
+      embedderProvider: "openai-compatible",
+      vectorStoreProvider: "lancedb",
+      modelId: "fixture-model",
+      modelDimension: 3,
+      watcherMode: "manual",
+      openAiCompatibleBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+    })
+    await complete.promise
+
+    // Modify file so manual rescan has to call the slow embedder endpoint
+    await Bun.write(
+      path.join(tmp.path, "a.ts"),
+      "export function alpha(value: number) {\n  const scaled = value * 3\n  return scaled + 99\n}\n",
+    )
+    blockNextEmbed = true
+    const rescanStatus = await engine.rescan!()
+    // rescan RPC must return promptly BEFORE the slow embedding request completes
+    expect(["In Progress", "Complete"]).toContain(rescanStatus.state)
+    await secondScanEntered.promise
+
+    // Disposing while rescan is blocked on the embedder must NOT deadlock behind rescan RPC
+    const disposing = engine.dispose()
+    releaseSecondScan.resolve()
+    await disposing
+  } finally {
+    releaseSecondScan.resolve()
+    await engine.dispose()
+    server.stop(true)
+  }
+
+  expect(failures).toEqual([])
+})

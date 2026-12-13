@@ -348,7 +348,7 @@ const IndexingTab: Component = () => {
     const draft = tuningDrafts()[`${scope()}.${key}`]
     if (draft !== undefined) return draft
     const value = cfg()[key]
-    return value === undefined ? "" : String(value)
+    return value === undefined || value === null ? "" : String(value)
   }
 
   const extensionValue = () => {

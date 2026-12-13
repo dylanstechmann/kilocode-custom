@@ -129,7 +129,7 @@ async function handle(request: Request) {
         })
         return
       }
-      await entry.manager.triggerRescan()
+      await entry.manager.startRescan()
       send({
         type: "result",
         id: request.id,

@@ -419,6 +419,41 @@ export class CodeIndexManager {
     return this.startIndexing()
   }
 
+  /**
+   * Starts a manual rescan without blocking on full directory scan completion,
+   * matching initialize()'s background execution so worker RPC queues stay responsive
+   * to search and dispose requests while the scan runs.
+   */
+  public async startRescan(): Promise<void> {
+    if (this._disposed) return
+    if (!this.isFeatureEnabled) return
+
+    await this.refreshBaseline()
+    if (this.waiting()) return
+
+    log.info("manual indexing rescan requested", { workspacePath: this.workspacePath })
+
+    const currentStatus = this.getCurrentStatus()
+    if (currentStatus.systemStatus === "Error") {
+      log.info("recovering from indexing error state before rescan", {
+        workspacePath: this.workspacePath,
+        message: currentStatus.message,
+      })
+      this.resetRetryState()
+      void this.recoverFromError("manual").catch((err) => {
+        log.error("manual indexing recovery failed", { workspacePath: this.workspacePath, err })
+      })
+      return
+    }
+
+    this.assertInitialized()
+    this.emitStart("manual")
+    log.info("delegating non-blocking manual indexing rescan to orchestrator", { workspacePath: this.workspacePath })
+    void this._orchestrator!.startIndexing("manual").catch((err) => {
+      log.error("manual indexing rescan failed", { workspacePath: this.workspacePath, err })
+    })
+  }
+
   public stopWatcher(): void {
     if (!this.isFeatureEnabled) return
     this._orchestrator?.stopWatcher()

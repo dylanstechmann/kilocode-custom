@@ -34,7 +34,7 @@ import { revertPromptState } from "../../context/session-utils"
 import { useLocalTabs } from "../../context/local-tabs"
 import { showTabStrip } from "../../utils/local-tabs"
 import { useServer } from "../../context/server"
-import { useIndexing } from "../../context/indexing"
+import { formatIndexingLabel, indexingTone, useIndexing } from "../../context/indexing"
 import { indexingButtonVisible } from "../../context/indexing-utils"
 import { mcpAuthIssues } from "./session-issues"
 import { SessionIssues } from "./SessionIssues"
@@ -1971,12 +1971,13 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   const foldable = createMemo(() => {
     const list: OverflowItem[] = []
     if (showIndexing()) {
-      const tone = indexing.tone()
+      const current = indexing.statusFor(sid())
+      const tone = indexingTone(current)
       list.push({
         key: "indexing",
         icon: "database",
         label: language.t("prompt.action.indexing"),
-        description: indexing.status().message || indexing.label(),
+        description: current.message || formatIndexingLabel(current),
         tone: tone === "muted" ? undefined : tone,
         dot: tone === "error" || tone === "warning" ? tone : undefined,
         run: handleOpenIndexingSettings,

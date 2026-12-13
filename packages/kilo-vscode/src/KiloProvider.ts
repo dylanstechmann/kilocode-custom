@@ -708,6 +708,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
   private indexingTarget?: { source: string; directory: string; projectId?: string }
   private scopedIndexingRefreshTimer?: ReturnType<typeof setTimeout>
   private scopedIndexingRefreshSessionID?: string
+  private defaultIndexingRefreshTimer?: ReturnType<typeof setTimeout>
   private slimEditMetadata = true
 
   private pendingFollowup: Followup | null = null
@@ -3183,6 +3184,20 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     }
   }
 
+  private hasDefaultIndexingIncludePaths(): boolean {
+    const msg = this.cachedConfigMessage as { config?: { indexing?: { includePaths?: unknown } } } | null
+    const paths = msg?.config?.indexing?.includePaths
+    return Array.isArray(paths) && paths.length > 0
+  }
+
+  private scheduleDefaultIndexingRefresh(): void {
+    if (this.defaultIndexingRefreshTimer) return
+    this.defaultIndexingRefreshTimer = setTimeout(() => {
+      this.defaultIndexingRefreshTimer = undefined
+      void this.fetchAndSendIndexingStatus()
+    }, 250)
+  }
+
   private scheduleScopedIndexingRefresh(sessionID: string): void {
     this.scopedIndexingRefreshSessionID = sessionID
     if (this.scopedIndexingRefreshTimer) return
@@ -3872,8 +3887,11 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         status,
         projectId,
         ...(needsSessionStatus && sid ? { sessionID: sid } : {}),
+        ...(!needsSessionStatus && sessionID && !projectId ? { clearSessionID: sessionID } : {}),
       }
-      if (!needsSessionStatus) this.cachedIndexingStatusMessage = message
+      if (!needsSessionStatus) {
+        this.cachedIndexingStatusMessage = { type: "indexingStatusLoaded", status, projectId }
+      }
       this.postMessage(message)
     } catch (error) {
       console.error("[Kilo New] KiloProvider: Failed to fetch indexing status:", error)
@@ -5347,6 +5365,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       const dir = resolved.dir
       if (indexingOverride !== undefined) {
         await this.applySessionIndexing(sid, dir, indexingOverride)
+        void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
       }
 
       const parts: Array<TextPartInput | FilePartInput> = []
@@ -5452,6 +5471,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       const dir = resolved.dir
       if (indexingOverride !== undefined) {
         await this.applySessionIndexing(sid, dir, indexingOverride)
+        void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
       }
 
       if (messageID) {
@@ -6622,11 +6642,18 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       const active = this.currentSession
       const hasOverride = active ? sessionIndexing(active.metadata) !== null : false
       if (hasOverride) {
-        if (!props.targetKey) return
+        // Refresh the active scoped session on any indexing event for its directory,
+        // including whole-workspace overrides whose unit may emit without targetKey.
         this.scheduleScopedIndexingRefresh(active!.id)
         return
       }
-      if (props.targetKey) return
+      if (props.targetKey) {
+        // Multi-subfolder workspace defaults emit per-unit targetKey events that need aggregated status.
+        if (this.hasDefaultIndexingIncludePaths()) {
+          this.scheduleDefaultIndexingRefresh()
+        }
+        return
+      }
       this.indexingStatusRequest++
       const message = {
         type: "indexingStatusLoaded",
@@ -7580,6 +7607,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     if (this.scopedIndexingRefreshTimer) {
       clearTimeout(this.scopedIndexingRefreshTimer)
       this.scopedIndexingRefreshTimer = undefined
+    }
+    if (this.defaultIndexingRefreshTimer) {
+      clearTimeout(this.defaultIndexingRefreshTimer)
+      this.defaultIndexingRefreshTimer = undefined
     }
     this.latch?.dispose()
     this.latch = undefined

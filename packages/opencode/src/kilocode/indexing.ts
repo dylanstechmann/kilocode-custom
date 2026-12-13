@@ -13,6 +13,7 @@ import {
   normalizeIncludePaths,
   toIndexingConfigInput,
   type IndexingConfig,
+  type IndexingWatcherMode,
 } from "@kilocode/kilo-indexing/config"
 import { hasIndexingPlugin } from "@kilocode/kilo-indexing/detect"
 import { IndexingStatus, disabledIndexingStatus } from "@kilocode/kilo-indexing/status"
@@ -363,6 +364,8 @@ export namespace KiloIndexing {
     ancestorRoot?: string
     baseline?: string
     isDefault: boolean
+    isDefaultConfig: boolean
+    watcherMode: IndexingWatcherMode
     sessionOverride: SessionIndexingOverride | null
     fingerprint: string
   }
@@ -373,7 +376,10 @@ export namespace KiloIndexing {
     unitDir: string
     relPath: string
     ancestorRoot?: string
+    baseline?: string
     isDefault: boolean
+    isDefaultConfig: boolean
+    watcherMode: IndexingWatcherMode
     sessionOverride: SessionIndexingOverride | null
     lastUsedAt: number
     instance: InstanceContext
@@ -401,11 +407,15 @@ export namespace KiloIndexing {
   const IDLE_EVICT_MS = 15 * 60_000
   const DEFAULT_SEARCH_LIMIT = 50
 
-  // Pooled registry keyed by canonical unitKey = zeroID(unitDir, root, unitFingerprint)
-  // so tabs sharing the same (unitDir, embeddingProfile) share one live worker & store.
+  // Pooled registry keyed by canonical storage key = zeroID(unitDir, root, storageIdentity)
+  // so tabs targeting the same on-disk store NEVER spawn concurrent workers against the same LanceDB directory.
   const units = new Map<string, Cache>()
   // Maps workspaceDir -> active unitKeys associated with that workspace.
   const workspaceUnits = new Map<string, Set<string>>()
+  // Tracks watcherMode demanded by each active session scope per unitKey (live wins if any tab wants live).
+  const unitWatcherDemands = new Map<string, Map<string, IndexingWatcherMode>>()
+  // Tracks which unitKeys each session scope currently references so old demands are pruned on scope change.
+  const sessionUnitKeys = new Map<string, Set<string>>()
   // Fast lookup for the default whole-workspace/default-config unit key per workspaceDir.
   const defaultUnitKey = new Map<string, string>()
   const projects = new Map<string, string>()
@@ -421,10 +431,67 @@ export namespace KiloIndexing {
 
   function unlinkUnit(workspaceDir: string, key: string) {
     const set = workspaceUnits.get(workspaceDir)
-    if (!set) return
-    set.delete(key)
-    if (set.size === 0) workspaceUnits.delete(workspaceDir)
+    if (set) {
+      set.delete(key)
+      if (set.size === 0) workspaceUnits.delete(workspaceDir)
+    }
     if (defaultUnitKey.get(workspaceDir) === key) defaultUnitKey.delete(workspaceDir)
+    unitWatcherDemands.delete(key)
+    for (const [scopeKey, keys] of sessionUnitKeys.entries()) {
+      keys.delete(key)
+      if (keys.size === 0) sessionUnitKeys.delete(scopeKey)
+    }
+  }
+
+  function clearWorkspaceScopes(workspaceDir: string) {
+    const prefix = `${workspaceDir}\0`
+    for (const scopeKey of [...sessionUnitKeys.keys()]) {
+      if (!scopeKey.startsWith(prefix)) continue
+      const keys = sessionUnitKeys.get(scopeKey)
+      sessionUnitKeys.delete(scopeKey)
+      if (!keys) continue
+      for (const key of keys) {
+        const demands = unitWatcherDemands.get(key)
+        if (!demands) continue
+        demands.delete(scopeKey)
+        if (demands.size === 0) unitWatcherDemands.delete(key)
+      }
+    }
+  }
+
+  function recordSessionWatcherDemands(
+    scopeKey: string,
+    keepKeys: ReadonlySet<string>,
+    demandedMode: IndexingWatcherMode,
+  ) {
+    const previous = sessionUnitKeys.get(scopeKey)
+    if (previous) {
+      for (const oldKey of previous) {
+        if (keepKeys.has(oldKey)) continue
+        const demands = unitWatcherDemands.get(oldKey)
+        if (!demands) continue
+        demands.delete(scopeKey)
+        if (demands.size === 0) unitWatcherDemands.delete(oldKey)
+      }
+    }
+    sessionUnitKeys.set(scopeKey, new Set(keepKeys))
+    for (const key of keepKeys) {
+      let demands = unitWatcherDemands.get(key)
+      if (!demands) {
+        demands = new Map()
+        unitWatcherDemands.set(key, demands)
+      }
+      demands.set(scopeKey, demandedMode)
+    }
+  }
+
+  function resolveUnitWatcherMode(key: string, fallback: IndexingWatcherMode): IndexingWatcherMode {
+    const demands = unitWatcherDemands.get(key)
+    if (!demands || demands.size === 0) return fallback
+    for (const mode of demands.values()) {
+      if (mode === "live") return "live"
+    }
+    return "manual"
   }
 
   function applySessionOverride(base: IndexingConfig, override: SessionIndexingOverride | null): IndexingConfig {
@@ -489,6 +556,39 @@ export namespace KiloIndexing {
       case "voyage":
         return { apiKey: resolved.voyageApiKey ?? "" }
     }
+  }
+
+  function computeStorageIdentity(input: {
+    unitDir: string
+    ancestorRoot?: string
+    disabledEnv: boolean
+    platform: string
+    consented: boolean
+    hasPlugin: boolean
+    baseline?: string
+    resolved: IndexingConfigInput
+    managed: boolean
+  }) {
+    const r = input.resolved
+    return JSON.stringify({
+      unitDir: input.unitDir,
+      ancestorRoot: input.ancestorRoot ?? "",
+      disabledEnv: input.disabledEnv,
+      platform: input.platform,
+      consented: input.consented,
+      hasPlugin: input.hasPlugin,
+      baseline: input.baseline ?? "",
+      enabled: r.enabled,
+      embedderProvider: r.embedderProvider,
+      modelId: r.modelId ?? "",
+      modelDimension: r.modelDimension ?? null,
+      vectorStoreProvider: r.vectorStoreProvider ?? "",
+      lancedbDir: r.lancedbVectorStoreDirectory ?? "",
+      qdrantUrl: r.qdrantUrl ?? "",
+      qdrantApiKey: r.qdrantApiKey ?? "",
+      fileExtensions: r.fileExtensions ?? [],
+      providerAuth: providerFingerprint(r, input.managed),
+    })
   }
 
   function computeFingerprint(input: {
@@ -762,7 +862,13 @@ export namespace KiloIndexing {
       hit.sessionOverride,
       hit.unitDir,
       hit.ancestorRoot,
-      baselineOverride !== undefined ? baselineOverride : hit.relPath ? "" : undefined,
+      baselineOverride !== undefined
+        ? baselineOverride
+        : hit.baseline !== undefined
+          ? hit.baseline
+          : hit.relPath
+            ? ""
+            : undefined,
     )
     hit.fingerprint = effective.fingerprint
     const { baseline, project, consented, hasPlugin, resolved, managed } = effective
@@ -1090,7 +1196,7 @@ export namespace KiloIndexing {
     const now = Date.now()
     const overrides: Cache[] = []
     for (const [key, item] of units.entries()) {
-      if (item.isDefault || keepKeys.has(key)) continue
+      if (item.isDefault || item.isDefaultConfig || keepKeys.has(key)) continue
       if (now - item.lastUsedAt > IDLE_EVICT_MS) {
         units.delete(key)
         unlinkUnit(item.workspaceDir, key)
@@ -1133,7 +1239,10 @@ export namespace KiloIndexing {
             unitDir: hit.unitDir,
             relPath: hit.relPath,
             ancestorRoot: hit.ancestorRoot,
+            baseline: hit.baseline,
             isDefault: hit.isDefault,
+            isDefaultConfig: hit.isDefaultConfig,
+            watcherMode: hit.watcherMode,
             sessionOverride: hit.sessionOverride,
             fingerprint: hit.fingerprint ?? "",
           },
@@ -1159,7 +1268,10 @@ export namespace KiloIndexing {
       unitDir: spec.unitDir,
       relPath: spec.relPath,
       ancestorRoot: spec.ancestorRoot,
+      baseline: spec.baseline,
       isDefault: spec.isDefault,
+      isDefaultConfig: spec.isDefaultConfig,
+      watcherMode: spec.watcherMode,
       sessionOverride: spec.sessionOverride,
       lastUsedAt: Date.now(),
       instance,
@@ -1207,12 +1319,13 @@ export namespace KiloIndexing {
         ).catch(() => null)
       : null
 
-    // Fast path for removed/unsafe/disabled-env default workspace without session override:
-    // matches exact legacy behavior before resolving subfolders.
+    // Fast path for default workspace without session override when no conflicting
+    // override watcher demands exist on the default unit.
     if (!sessionOverride) {
       const existingDefaultKey = defaultUnitKey.get(workspaceDir)
       const existingDefault = existingDefaultKey ? units.get(existingDefaultKey) : undefined
-      if (existingDefault && !existingDefault.disposed) {
+      const demands = existingDefaultKey ? unitWatcherDemands.get(existingDefaultKey) : undefined
+      if (existingDefault && !existingDefault.disposed && (!demands || demands.size <= 1)) {
         existingDefault.instance = instance
         existingDefault.lastUsedAt = Date.now()
         return { caches: [existingDefault], missing: [], maxResults: DEFAULT_SEARCH_LIMIT }
@@ -1239,6 +1352,8 @@ export namespace KiloIndexing {
           unitDir: workspaceDir,
           relPath: "",
           isDefault: !sessionOverride,
+          isDefaultConfig: !sessionOverride,
+          watcherMode: "live",
           sessionOverride,
           fingerprint: "",
         },
@@ -1262,6 +1377,8 @@ export namespace KiloIndexing {
           unitDir: workspaceDir,
           relPath: "",
           isDefault: !sessionOverride,
+          isDefaultConfig: !sessionOverride,
+          watcherMode: "live",
           sessionOverride,
           fingerprint: "",
         },
@@ -1283,34 +1400,72 @@ export namespace KiloIndexing {
     }
 
     const isDefaultScope = sessionOverride === null
-    const resolvedCaches: Cache[] = []
-    const keepKeys = new Set<string>()
+    const scopeKey = `${workspaceDir}\0${sessionID ?? "__default__"}`
+    const demandedMode: IndexingWatcherMode = effective.resolved.watcherMode === "manual" ? "manual" : "live"
+    const platform = process.env["KILO_PLATFORM"] ?? ""
 
-    for (const spec of folderSpecs) {
-      const unitFingerprint = computeFingerprint({
+    const planned = folderSpecs.map((spec) => {
+      const storageIdentity = computeStorageIdentity({
         unitDir: spec.unitDir,
         ancestorRoot: spec.ancestorRoot,
         disabledEnv: false,
-        platform: process.env["KILO_PLATFORM"] ?? "",
+        platform,
         consented: effective.consented,
         hasPlugin: effective.hasPlugin,
         baseline: spec.baseline,
         resolved: effective.resolved,
         managed: effective.managed,
       })
-      const key =
-        isDefaultScope && !spec.relPath ? zeroID(spec.unitDir, root) : zeroID(spec.unitDir, root, unitFingerprint)
-      keepKeys.add(key)
+      // Key strictly by storage identity (never by isDefaultScope or watcherMode) so two tabs
+      // targeting the same on-disk LanceDB store ALWAYS share one serialized unit worker.
+      const key = zeroID(spec.unitDir, root, storageIdentity)
+      return { spec, key }
+    })
+
+    const keepKeys = new Set(planned.map((item) => item.key))
+    recordSessionWatcherDemands(scopeKey, keepKeys, demandedMode)
+
+    const resolvedCaches: Cache[] = []
+
+    for (const { spec, key } of planned) {
+      const effectiveWatcherMode = resolveUnitWatcherMode(key, demandedMode)
+      const effectiveResolved: IndexingConfigInput =
+        (effective.resolved.watcherMode ?? "live") === effectiveWatcherMode
+          ? effective.resolved
+          : { ...effective.resolved, watcherMode: effectiveWatcherMode }
+      const effectiveOverride: SessionIndexingOverride | null =
+        effectiveWatcherMode === demandedMode
+          ? sessionOverride
+          : { ...(sessionOverride ?? {}), watcherMode: effectiveWatcherMode }
+      const unitFingerprint = computeFingerprint({
+        unitDir: spec.unitDir,
+        ancestorRoot: spec.ancestorRoot,
+        disabledEnv: false,
+        platform,
+        consented: effective.consented,
+        hasPlugin: effective.hasPlugin,
+        baseline: spec.baseline,
+        resolved: effectiveResolved,
+        managed: effective.managed,
+      })
 
       const existing = units.get(key)
-      if (existing && !existing.disposed) {
+      if (existing && !existing.disposed && existing.watcherMode === effectiveWatcherMode) {
         existing.instance = instance
         existing.lastUsedAt = Date.now()
+        if (isDefaultScope) {
+          existing.isDefaultConfig = true
+          if (folderSpecs.length === 1) {
+            existing.isDefault = true
+            if (!spec.relPath) defaultUnitKey.set(workspaceDir, key)
+          }
+        }
         linkUnit(workspaceDir, key)
         resolvedCaches.push(existing)
         continue
       }
 
+      const retiring = existing && !existing.disposed ? retire(existing) : undefined
       const created = startUnit(
         {
           key,
@@ -1319,11 +1474,15 @@ export namespace KiloIndexing {
           relPath: spec.relPath,
           ancestorRoot: spec.ancestorRoot,
           baseline: spec.baseline,
-          isDefault: isDefaultScope && folderSpecs.length === 1 && !spec.relPath,
-          sessionOverride,
+          isDefault: isDefaultScope && folderSpecs.length === 1,
+          isDefaultConfig: isDefaultScope,
+          watcherMode: effectiveWatcherMode,
+          sessionOverride: effectiveOverride,
           fingerprint: unitFingerprint,
         },
         instance,
+        0,
+        retiring,
       )
       resolvedCaches.push(created)
     }
@@ -1338,8 +1497,10 @@ export namespace KiloIndexing {
     workspaceUnits.delete(dir)
     defaultUnitKey.delete(dir)
     projects.delete(dir)
+    clearWorkspaceScopes(dir)
     for (const key of keys) {
       const existing = units.get(key)
+      unitWatcherDemands.delete(key)
       if (existing) {
         units.delete(key)
         await retire(existing)
@@ -1351,6 +1512,22 @@ export namespace KiloIndexing {
     if (reason !== "config") return
     const keys = [...(workspaceUnits.get(dir) ?? [])]
     if (keys.length === 0) return
+
+    const sampleInstance = keys.map((key) => units.get(key)?.instance).find(Boolean)
+    let nextDefaultRelPaths: Set<string> | undefined
+    let nextDefaultUnitCount: number | undefined
+    let nextWorkspaceBaseline: string | undefined
+    if (sampleInstance) {
+      try {
+        const nextWorkspace = await resolveEffectiveConfig(sampleInstance, null)
+        nextWorkspaceBaseline = nextWorkspace.baseline
+        const nextDefault = resolveSubfolderUnits(dir, nextWorkspace.resolved.includePaths, nextWorkspace.baseline)
+        nextDefaultRelPaths = new Set(nextDefault.units.map((u) => u.relPath))
+        nextDefaultUnitCount = nextDefault.units.length
+      } catch (err) {
+        log.warn("failed to evaluate workspace default indexing scope after reload", { err, workspacePath: dir })
+      }
+    }
 
     for (const key of keys) {
       const existing = units.get(key)
@@ -1367,18 +1544,23 @@ export namespace KiloIndexing {
         continue
       }
       try {
+        const expectedBaseline = !existing.relPath
+          ? nextWorkspaceBaseline
+          : nextWorkspaceBaseline && existsSync(path.resolve(nextWorkspaceBaseline, existing.relPath))
+            ? path.resolve(nextWorkspaceBaseline, existing.relPath)
+            : undefined
         const next = await resolveEffectiveConfig(
           existing.instance,
           existing.sessionOverride,
           existing.unitDir,
           existing.ancestorRoot,
-          existing.relPath ? "" : undefined,
+          expectedBaseline ?? "",
         )
-        // Check if workspace default includePaths changed for a default whole-workspace unit
         const defaultScopeChanged =
-          existing.isDefault &&
-          !existing.relPath &&
-          (next.resolved.includePaths?.length ?? 0) > 0
+          existing.isDefaultConfig &&
+          nextDefaultRelPaths !== undefined &&
+          (!nextDefaultRelPaths.has(existing.relPath) ||
+            (existing.isDefault && nextDefaultUnitCount !== 1))
         if (!defaultScopeChanged && next.fingerprint === existing.fingerprint) {
           log.info("preserving running indexing worker after non-indexing config change", {
             workspacePath: existing.unitDir,
@@ -1429,8 +1611,10 @@ export namespace KiloIndexing {
       workspaceUnits.delete(workspaceDir)
       defaultUnitKey.delete(workspaceDir)
       projects.delete(workspaceDir)
+      clearWorkspaceScopes(workspaceDir)
       for (const key of keys) {
         const existing = units.get(key)
+        unitWatcherDemands.delete(key)
         if (existing) {
           units.delete(key)
           await retire(existing)

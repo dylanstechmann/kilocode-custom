@@ -609,4 +609,94 @@ describe("KiloProvider indexing refresh", () => {
     expect(msg?.type).toBe("indexingStatusLoaded")
     expect(msg?.status?.state).toBe("Complete")
   })
+
+  it("emits clearSessionID when fetching status for a session whose override was reset to workspace default", async () => {
+    const fixture = indexing()
+    const original = globalThis.fetch
+    globalThis.fetch = (async () => Response.json(complete)) as typeof fetch
+    try {
+      await (
+        fixture.internal.fetchAndSendIndexingStatus as unknown as (
+          dir?: string,
+          projectId?: string,
+          sessionID?: string,
+        ) => Promise<void>
+      )(undefined, undefined, "ses_indexing")
+
+      const loaded = fixture.messages.find((m) => m.type === "indexingStatusLoaded")
+      expect(loaded).toMatchObject({
+        type: "indexingStatusLoaded",
+        status: complete,
+        clearSessionID: "ses_indexing",
+      })
+      expect(loaded?.sessionID).toBeUndefined()
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+
+  it("refreshes scoped session status on directory indexing.status events even without targetKey", async () => {
+    const fixture = indexing()
+    const refreshed: Array<string | undefined> = []
+    ;(
+      fixture.internal as unknown as {
+        currentSession: { id: string; metadata?: Record<string, unknown> }
+        fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+      }
+    ).currentSession = {
+      id: "ses_indexing",
+      metadata: { "kilo.indexing": { includePaths: [] } },
+    }
+    ;(
+      fixture.internal as unknown as {
+        fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+      }
+    ).fetchAndSendIndexingStatus = async (_dir, _projectId, sessionID) => {
+      refreshed.push(sessionID)
+    }
+
+    fixture.internal.handleEvent(
+      {
+        type: "indexing.status",
+        properties: { status: complete },
+      },
+      "/repo",
+    )
+
+    await new Promise((r) => setTimeout(r, 350))
+    expect(refreshed).toEqual(["ses_indexing"])
+  })
+
+  it("refreshes workspace-default status on targetKey events when default config scopes includePaths", async () => {
+    const fixture = indexing()
+    const refreshed: Array<string | undefined> = []
+    ;(
+      fixture.internal as unknown as {
+        cachedConfigMessage: unknown
+        fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+      }
+    ).cachedConfigMessage = {
+      type: "configLoaded",
+      config: { indexing: { includePaths: ["projA", "projB"] } },
+    }
+    ;(
+      fixture.internal as unknown as {
+        fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+      }
+    ).fetchAndSendIndexingStatus = async (_dir, _projectId, sessionID) => {
+      refreshed.push(sessionID)
+    }
+
+    fixture.internal.handleEvent(
+      {
+        type: "indexing.status",
+        properties: { status: complete, targetKey: "unit-projA" },
+      },
+      "/repo",
+    )
+
+    await new Promise((r) => setTimeout(r, 350))
+    expect(refreshed).toHaveLength(1)
+    expect(refreshed[0]).toBeUndefined()
+  })
 })

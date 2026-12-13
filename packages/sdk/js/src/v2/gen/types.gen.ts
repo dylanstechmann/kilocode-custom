@@ -2360,6 +2360,9 @@ export type IndexingConfig = {
   embeddingBatchSize?: number
   scannerMaxBatchRetries?: number
   fileExtensions?: Array<string>
+  includePaths?: Array<string>
+  watcherDebounceMs?: number
+  watcherMode?: "live" | "manual"
 }
 
 export type PermissionActionConfig = "ask" | "allow" | "deny"
@@ -6357,6 +6360,7 @@ export type EventIndexingStatus = {
   type: "indexing.status"
   properties: {
     status: IndexingStatus
+    targetKey?: string
   }
 }
 
@@ -17429,6 +17433,7 @@ export type IndexingStatusData = {
   query?: {
     directory?: string
     workspace?: string
+    sessionID?: string
   }
   url: "/indexing/status"
 }
@@ -17457,6 +17462,7 @@ export type IndexingWarningsData = {
   query?: {
     directory?: string
     workspace?: string
+    sessionID?: string
   }
   url: "/indexing/warnings"
 }
@@ -17478,6 +17484,35 @@ export type IndexingWarningsResponses = {
 }
 
 export type IndexingWarningsResponse = IndexingWarningsResponses[keyof IndexingWarningsResponses]
+
+export type IndexingRescanData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+    sessionID?: string
+  }
+  url: "/indexing/rescan"
+}
+
+export type IndexingRescanErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type IndexingRescanError = IndexingRescanErrors[keyof IndexingRescanErrors]
+
+export type IndexingRescanResponses = {
+  /**
+   * Indexing status
+   */
+  200: IndexingStatus
+}
+
+export type IndexingRescanResponse = IndexingRescanResponses[keyof IndexingRescanResponses]
 
 export type IndexingModelsData = {
   body?: never
