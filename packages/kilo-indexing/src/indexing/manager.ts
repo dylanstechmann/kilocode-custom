@@ -14,6 +14,7 @@ import { Log } from "../util/log"
 import { loadIgnore } from "./shared/load-ignore"
 import { sanitizeErrorMessage } from "./shared/validation-helpers"
 import { WorktreeOverlay } from "./worktree-overlay"
+import { resolveEmbeddingProfile } from "./embedding-profile"
 
 const log = Log.create({ service: "indexing-manager" })
 const BASELINE_CHECK_INTERVAL = 1_000
@@ -64,6 +65,14 @@ export class CodeIndexManager {
     private readonly embeddingTransport?: EmbeddingTransport,
   ) {
     this._stateManager = new CodeIndexStateManager()
+  }
+
+  private createCache(workspacePath: string): CacheManager {
+    const config = this._configManager?.getConfig()
+    const profile = config
+      ? resolveEmbeddingProfile(config.embedderProvider, config.modelId, config.modelDimension)
+      : undefined
+    return new CacheManager(this.cacheDirectory, workspacePath, profile)
   }
 
   public get onProgressUpdate() {
@@ -325,7 +334,7 @@ export class CodeIndexManager {
 
     if (!this._cacheManager) {
       log.info("initializing indexing cache", { cacheDirectory: this.cacheDirectory })
-      this._cacheManager = new CacheManager(this.cacheDirectory, this.workspacePath)
+      this._cacheManager = this.createCache(this.workspacePath)
       await this._cacheManager.initialize()
       if (this._disposed) return { requiresRestart }
       log.info("indexing cache initialized", { cacheDirectory: this.cacheDirectory })
@@ -489,7 +498,7 @@ export class CodeIndexManager {
     const baselinePath = this.baselinePath
 
     const task = (async () => {
-      const cache = new CacheManager(this.cacheDirectory, baselinePath)
+      const cache = this.createCache(baselinePath)
       const stamp = await cache.stamp()
       const force = now - this._baselineSigned >= BASELINE_SIGNATURE_INTERVAL
       if (!force && stamp === this._baselineStamp) return
@@ -526,7 +535,7 @@ export class CodeIndexManager {
   private async createBaseline(factory: CodeIndexServiceFactory): Promise<Baseline | undefined> {
     if (!this.baselinePath) return
 
-    const cache = new CacheManager(this.cacheDirectory, this.baselinePath)
+    const cache = this.createCache(this.baselinePath)
     await cache.initialize()
     const signature = cache.signature()
     const stamp = await cache.stamp()
@@ -562,6 +571,9 @@ export class CodeIndexManager {
 
   private async _recreateServices(prepared?: Baseline): Promise<void> {
     log.info("starting indexing service recreation", { workspacePath: this.workspacePath })
+    await this._cacheManager?.flush()
+    this._cacheManager = this.createCache(this.workspacePath)
+    await this._cacheManager.initialize()
     const factory = new CodeIndexServiceFactory(
       this._configManager!,
       this.workspacePath,
@@ -659,7 +671,7 @@ export class CodeIndexManager {
     if (requiresRestart && this.isFeatureEnabled && this.isFeatureConfigured) {
       try {
         if (!this._cacheManager) {
-          this._cacheManager = new CacheManager(this.cacheDirectory, this.workspacePath)
+          this._cacheManager = this.createCache(this.workspacePath)
           await this._cacheManager.initialize()
         }
         await this._recreateServices()

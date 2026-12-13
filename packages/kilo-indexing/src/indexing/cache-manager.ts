@@ -3,6 +3,7 @@ import fs from "fs/promises"
 import path from "path"
 import type { ICacheManager } from "./interfaces/cache"
 import { Log } from "../util/log"
+import { getEmbeddingProfileKey, type EmbeddingProfile } from "./embedding-profile"
 
 const log = Log.create({ service: "indexing-cache" })
 
@@ -21,9 +22,11 @@ export class CacheManager implements ICacheManager {
   constructor(
     private readonly cacheDirectory: string,
     private readonly workspacePath: string,
+    profile?: EmbeddingProfile,
   ) {
     const hash = createHash("sha256").update(workspacePath).digest("hex")
-    this.cachePath = path.join(cacheDirectory, `roo-index-cache-${hash}.json`)
+    const key = profile ? `-${getEmbeddingProfileKey(profile)}` : ""
+    this.cachePath = path.join(cacheDirectory, `roo-index-cache-${hash}${key}.json`)
   }
 
   async initialize(): Promise<void> {

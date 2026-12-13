@@ -84,6 +84,23 @@ describe("QdrantVectorStore", () => {
     expect((vectorStore as any).vectorSize).toBe(mockVectorSize)
   })
 
+  test("uses independent collections for different embedding profiles", () => {
+    const a = new QdrantVectorStore(mockWorkspacePath, mockQdrantUrl, mockVectorSize, mockApiKey, {
+      provider: "openai",
+      modelId: "model-a",
+      dimension: mockVectorSize,
+    })
+    const b = new QdrantVectorStore(mockWorkspacePath, mockQdrantUrl, mockVectorSize, mockApiKey, {
+      provider: "openai",
+      modelId: "model-b",
+      dimension: mockVectorSize,
+    })
+
+    expect(a["collectionName"]).not.toBe(b["collectionName"])
+    expect(a["collectionName"]).toStartWith(expectedCollectionName)
+    expect(b["collectionName"]).toStartWith(expectedCollectionName)
+  })
+
   test("should handle constructor with default URL when none provided", () => {
     const vectorStoreWithDefaults = new QdrantVectorStore(mockWorkspacePath, undefined as any, mockVectorSize)
 

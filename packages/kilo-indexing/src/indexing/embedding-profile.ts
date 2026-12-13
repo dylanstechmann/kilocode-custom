@@ -1,3 +1,4 @@
+import { createHash } from "crypto"
 import type { EmbedderProvider } from "./interfaces/manager"
 import { getDefaultModelId, getModelDimension } from "./model-registry"
 
@@ -32,4 +33,9 @@ export function resolveEmbeddingProfile(
 export function isEmbeddingProfileEqual(a?: EmbeddingProfile, b?: EmbeddingProfile): boolean {
   if (!a || !b) return false
   return a.provider === b.provider && a.modelId === b.modelId && a.dimension === b.dimension
+}
+
+export function getEmbeddingProfileKey(profile: EmbeddingProfile): string {
+  const identity = JSON.stringify([profile.provider, profile.modelId, profile.dimension])
+  return createHash("sha256").update(identity).digest("hex").slice(0, 16)
 }

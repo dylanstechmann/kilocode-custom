@@ -5,7 +5,7 @@ import type { IVectorStore } from "../interfaces/vector-store"
 import type { Payload, VectorStoreSearchResult } from "../interfaces"
 import { DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_SEARCH_MIN_SCORE } from "../constants"
 import { Log } from "../../util/log"
-import type { EmbeddingProfile } from "../embedding-profile"
+import { getEmbeddingProfileKey, type EmbeddingProfile } from "../embedding-profile"
 
 const log = Log.create({ service: "qdrant-store" })
 
@@ -101,7 +101,8 @@ export class QdrantVectorStore implements IVectorStore {
         modelId: "",
         dimension: vectorSize,
       } as EmbeddingProfile)
-    this.collectionName = `ws-${hash.substring(0, 16)}`
+    const key = profile ? `-${getEmbeddingProfileKey(profile)}` : ""
+    this.collectionName = `ws-${hash.substring(0, 16)}${key}`
   }
 
   /**

@@ -11,7 +11,7 @@ import {
 } from "../constants"
 import fs from "fs"
 import { Log } from "../../util/log"
-import type { EmbeddingProfile } from "../embedding-profile"
+import { getEmbeddingProfileKey, type EmbeddingProfile } from "../embedding-profile"
 import { loadLanceDB } from "./lancedb-loader"
 
 const log = Log.create({ service: "lancedb-store" })
@@ -33,6 +33,11 @@ function native<T>(key: string, run: () => Promise<T>): Promise<T> {
     if (nativeQueues.get(key) === tail) nativeQueues.delete(key)
   })
   return task
+}
+
+function corrupt(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.includes("Invalid range 0..0 for object of size 0 bytes")
 }
 
 const SCHEMA = "2"
@@ -74,9 +79,10 @@ export class LanceDBVectorStore implements IVectorStore {
         dimension: vectorSize,
       } as EmbeddingProfile)
     const basename = path.basename(workspacePath)
-    // Generate database directory name from workspace path
+    // Keep independent indexes so changing embedders never destroys the previous model's work.
     const hash = createHash("sha256").update(workspacePath).digest("hex")
-    const dbName = `${basename}-${hash.substring(0, 16)}`
+    const key = profile ? `-${getEmbeddingProfileKey(profile)}` : ""
+    const dbName = `${basename}-${hash.substring(0, 16)}${key}`
     // Set up database path
     this.dbPath = path.join(dbDirectory, dbName)
   }
@@ -295,6 +301,10 @@ export class LanceDBVectorStore implements IVectorStore {
   }
 
   async initialize(): Promise<boolean> {
+    return this.open()
+  }
+
+  private async open(recovered = false): Promise<boolean> {
     try {
       await this.closeConnect()
       const db = await this.getDb()
@@ -359,6 +369,14 @@ export class LanceDBVectorStore implements IVectorStore {
       })
       return false
     } catch (error) {
+      if (!recovered && corrupt(error)) {
+        log.warn("Rebuilding LanceDB store after detecting a zero-byte object", {
+          workspacePath: this.workspacePath,
+          dbPath: this.dbPath,
+        })
+        await this.deleteCollection()
+        return this.open(true)
+      }
       log.error("Failed to initialize LanceDB store", { error })
       throw new Error(`Failed to initialize LanceDB store: ${(error as Error).message}`, { cause: error })
     }
