@@ -43,12 +43,13 @@ export namespace IndexingWorker {
   }
 
   export type Driver = {
-    init(input: IndexingConfigInput, baselineDirectory?: string): Promise<IndexingStatus>
+    init(input: IndexingConfigInput, baselineDirectory?: string, ancestorRoot?: string): Promise<IndexingStatus>
     search(query: string, directoryPrefix?: string): Promise<VectorStoreSearchResult[]>
+    rescan?(): Promise<IndexingStatus>
     dispose(): Promise<void>
   }
 
-  export type Factory = (directory: string, root: string, hooks: Hooks) => Driver
+  export type Factory = (directory: string, root: string, hooks: Hooks, key?: string) => Driver
 
   type Host = Driver & {
     use(hooks: Hooks): void
@@ -60,6 +61,7 @@ export namespace IndexingWorker {
   type Outgoing =
     | Omit<Extract<Request, { method: "init" }>, "id">
     | Omit<Extract<Request, { method: "search" }>, "id">
+    | Omit<Extract<Request, { method: "rescan" }>, "id">
     | Omit<Extract<Request, { method: "dispose" }>, "id">
 
   type Channel = {
@@ -160,8 +162,8 @@ export namespace IndexingWorker {
     })
   }
 
-  const worker = (directory: string, root: string, hooks: Hooks): Host => {
-    const key = zeroID(directory, root)
+  const worker = (directory: string, root: string, hooks: Hooks, explicitKey?: string): Host => {
+    const key = explicitKey ?? zeroID(directory, root)
     const state = channel()
     let active = true
     let callbacks = hooks
@@ -205,7 +207,7 @@ export namespace IndexingWorker {
         lifetime.abort()
         callbacks.failure(err)
       },
-      init(config, baselineDirectory) {
+      init(config, baselineDirectory, ancestorRoot) {
         lifetime.abort()
         lifetime = new AbortController()
         active = true
@@ -222,6 +224,7 @@ export namespace IndexingWorker {
               root,
               config,
               baselineDirectory,
+              ancestorRoot,
               lancedbPath: process.env.KILO_LANCEDB_PATH,
               managed: !!callbacks.transport && "managed" in callbacks.transport,
               generation,
@@ -237,6 +240,12 @@ export namespace IndexingWorker {
         return call(state, { type: "request", key, method: "search", input: { query, directoryPrefix } }, (message) => {
           if (message.ok && message.method === "search") return message.value
           throw new Error("Unexpected indexing worker search response.")
+        })
+      },
+      rescan() {
+        return call(state, { type: "request", key, method: "rescan", input: undefined }, (message) => {
+          if (message.ok && message.method === "rescan") return message.value
+          throw new Error("Unexpected indexing worker rescan response.")
         })
       },
       async dispose() {
@@ -268,15 +277,15 @@ export namespace IndexingWorker {
 
   let factory: Factory | undefined
 
-  export function create(directory: string, root: string, hooks: Hooks) {
-    if (factory) return factory(directory, root, hooks)
-    const key = zeroID(directory, root)
+  export function create(directory: string, root: string, hooks: Hooks, explicitKey?: string) {
+    if (factory) return factory(directory, root, hooks, explicitKey)
+    const key = explicitKey ?? zeroID(directory, root)
     const existing = pool.get(key)
     if (existing) {
       existing.use(hooks)
       return existing
     }
-    const next = worker(directory, root, hooks)
+    const next = worker(directory, root, hooks, key)
     pool.set(key, next)
     return next
   }

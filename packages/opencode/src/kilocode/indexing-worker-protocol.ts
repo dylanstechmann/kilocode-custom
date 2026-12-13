@@ -12,6 +12,7 @@ export type InitInput = {
   root: string
   config: IndexingConfigInput
   baselineDirectory?: string
+  ancestorRoot?: string
   lancedbPath?: string
   generation: string
   managed: boolean
@@ -26,11 +27,13 @@ export type Request =
       method: "search"
       input: { query: string; directoryPrefix?: string }
     }
+  | { type: "request"; id: number; key: string; method: "rescan"; input: undefined }
   | { type: "request"; id: number; key: string; method: "dispose"; input: undefined }
 
 export type Result =
   | { type: "result"; id: number; method: "init"; ok: true; value: IndexingStatus }
   | { type: "result"; id: number; method: "search"; ok: true; value: VectorStoreSearchResult[] }
+  | { type: "result"; id: number; method: "rescan"; ok: true; value: IndexingStatus }
   | { type: "result"; id: number; method: "dispose"; ok: true; value: undefined }
   | { type: "result"; id: number; method: Request["method"]; ok: false; error: WorkerError }
 

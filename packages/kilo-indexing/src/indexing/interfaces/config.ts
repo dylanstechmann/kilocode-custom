@@ -1,4 +1,5 @@
 import type { EmbedderProvider } from "./manager"
+import type { IndexingWatcherMode } from "../constants"
 
 export type ManagedEmbedding = (body: string, validationTimeoutMs?: number) => Promise<Response>
 export type EmbeddingTransport = { managed: ManagedEmbedding } | { beforeEmbedding(): Promise<void> }
@@ -34,6 +35,9 @@ export interface CodeIndexConfig {
   embeddingBatchSize?: number
   scannerMaxBatchRetries?: number
   fileExtensions: string[]
+  includePaths?: string[]
+  watcherDebounceMs: number
+  watcherMode: IndexingWatcherMode
 }
 
 export type PreviousConfigSnapshot = {
@@ -62,4 +66,7 @@ export type PreviousConfigSnapshot = {
   qdrantUrl?: string
   qdrantApiKey?: string
   fileExtensions: string[]
+  includePaths?: string[]
+  watcherDebounceMs: number
+  watcherMode: IndexingWatcherMode
 }

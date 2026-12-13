@@ -248,4 +248,19 @@ describe("loadIgnore", () => {
     expect(ig.ignores("pkg[1]/secret.ts")).toBe(true)
     expect(ig.ignores("pkg1/secret.ts")).toBe(false)
   })
+
+  test("inherits ancestor .gitignore and .kilocodeignore rules when scoped to a subfolder", async () => {
+    await mkdir(path.join(root, "projA", "secret"), { recursive: true })
+    await mkdir(path.join(root, "projA", "src"), { recursive: true })
+    await writeFile(path.join(root, ".kilocodeignore"), "*.secret.ts\nprojA/secret/\n")
+    await writeFile(path.join(root, "projA", ".gitignore"), "generated/\n!keep.secret.ts\n")
+
+    const ig = await loadIgnore(path.join(root, "projA"), root)
+
+    expect(ig.ignores("foo.secret.ts")).toBe(true)
+    expect(ig.ignores("secret/key.ts")).toBe(true)
+    expect(ig.ignores("generated/out.ts")).toBe(true)
+    expect(ig.ignores("keep.secret.ts")).toBe(false)
+    expect(ig.ignores("src/app.ts")).toBe(false)
+  })
 })

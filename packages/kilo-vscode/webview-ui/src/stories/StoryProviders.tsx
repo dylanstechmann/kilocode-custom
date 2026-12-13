@@ -243,6 +243,8 @@ export function mockSessionValue(overrides?: {
     selected: () => ({ providerID: "kilo", modelID: "anthropic/claude-sonnet-4-6" }),
     modelForAgent: () => ({ providerID: "kilo", modelID: "anthropic/claude-sonnet-4-6" }),
     selectModel: noop,
+    sessionIndexing: () => null,
+    setSessionIndexing: noop,
     trackScopes: () => noop,
     costBreakdown: () => [],
     showsUsageCosts: () => false,

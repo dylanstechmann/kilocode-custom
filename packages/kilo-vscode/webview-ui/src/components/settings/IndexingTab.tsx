@@ -1,7 +1,12 @@
 import { Component, For, Show, createMemo, createSignal } from "solid-js"
 import { Button } from "@kilocode/kilo-ui/button"
 import { Card } from "@kilocode/kilo-ui/card"
-import { DEFAULT_VECTOR_STORE, isFileExtension, parseFileExtensions } from "@kilocode/kilo-indexing/config"
+import {
+  DEFAULT_VECTOR_STORE,
+  isFileExtension,
+  normalizeIncludePaths,
+  parseFileExtensions,
+} from "@kilocode/kilo-indexing/config"
 import { formatKiloEmbeddingModelLabel, getKiloEmbeddingModel } from "@kilocode/kilo-indexing/embedding-models"
 import { Select } from "@kilocode/kilo-ui/select"
 import { Switch } from "@kilocode/kilo-ui/switch"
@@ -13,7 +18,11 @@ import { useLanguage } from "../../context/language"
 import { useProvider } from "../../context/provider"
 import { useServer } from "../../context/server"
 import { useVSCode } from "../../context/vscode"
-import type { IndexingConfig, IndexingProvider as ProviderId } from "../../types/messages"
+import type {
+  IndexingConfig,
+  IndexingProvider as ProviderId,
+  IndexingWatcherMode,
+} from "../../types/messages"
 import { KILO_PROVIDER_ID } from "../../../../src/shared/provider-model"
 import SettingsRow from "./SettingsRow"
 import {
@@ -30,7 +39,12 @@ import {
 
 type Option = { value: string; label: string }
 type Project = { id: string; root: string; label: string }
-type TuningKey = "searchMinScore" | "searchMaxResults" | "embeddingBatchSize" | "scannerMaxBatchRetries"
+type TuningKey =
+  | "searchMinScore"
+  | "searchMaxResults"
+  | "embeddingBatchSize"
+  | "scannerMaxBatchRetries"
+  | "watcherDebounceMs"
 
 const allProviders: { value: ProviderId; label: string }[] = [
   { value: "kilo", label: "Kilo" },
@@ -50,11 +64,17 @@ const stores: Option[] = [
   { value: "qdrant", label: "Qdrant" },
 ]
 
-const tuning: Array<{ key: TuningKey; label: string; placeholder: string }> = [
-  { key: "searchMinScore", label: "Search Min Score", placeholder: "0.4" },
-  { key: "searchMaxResults", label: "Search Max Results", placeholder: "50" },
-  { key: "embeddingBatchSize", label: "Embedding Batch Size", placeholder: "60" },
-  { key: "scannerMaxBatchRetries", label: "Scanner Max Batch Retries", placeholder: "3" },
+const watcherModes: Array<{ value: IndexingWatcherMode; label: string }> = [
+  { value: "live", label: "Live (watch file edits)" },
+  { value: "manual", label: "Manual (re-scan on demand)" },
+]
+
+const tuning: Array<{ key: TuningKey; label: string; placeholder: string; min?: number; max?: number }> = [
+  { key: "searchMinScore", label: "Search Min Score", placeholder: "0.4", min: 0, max: 1 },
+  { key: "searchMaxResults", label: "Search Max Results", placeholder: "50", min: 1 },
+  { key: "embeddingBatchSize", label: "Embedding Batch Size", placeholder: "60", min: 1 },
+  { key: "scannerMaxBatchRetries", label: "Scanner Max Batch Retries", placeholder: "3", min: 0 },
+  { key: "watcherDebounceMs", label: "Watcher Debounce (ms)", placeholder: "1500", min: 250, max: 60000 },
 ]
 
 function sourceLabel(source: IndexingSource) {
@@ -174,6 +194,7 @@ const IndexingTab: Component = () => {
   const [tuningDrafts, setTuningDrafts] = createSignal<Record<string, string>>({})
   const [extensionDrafts, setExtensionDrafts] = createSignal<Record<string, string>>({})
   const [extensionErrors, setExtensionErrors] = createSignal<Record<string, string>>({})
+  const [includePathDrafts, setIncludePathDrafts] = createSignal<Record<string, string>>({})
   const [scope, setScope] = createSignal<IndexingScope>("global")
 
   const globalCfg = createMemo<IndexingConfig>(() => globalConfig().indexing ?? {})
@@ -352,6 +373,22 @@ const IndexingTab: Component = () => {
     updateIndexing({ fileExtensions: parseFileExtensions(value) })
     setExtensionDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== scope())))
     setExtensionErrors((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== scope())))
+  }
+
+  const includePathsValue = () => {
+    const draft = includePathDrafts()[scope()]
+    if (draft !== undefined) return draft
+    return cfg().includePaths?.join(", ") ?? ""
+  }
+
+  const saveIncludePaths = (value: string) => {
+    const rawItems = value
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean)
+    const normalized = rawItems.length > 0 ? normalizeIncludePaths(rawItems) : undefined
+    updateIndexing({ includePaths: normalized && normalized.length > 0 ? normalized : undefined })
+    setIncludePathDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== scope())))
   }
 
   const content = (_scope: IndexingScope) => (
@@ -613,6 +650,46 @@ const IndexingTab: Component = () => {
 
       <Card>
         <SettingsRow
+          title="Included Subfolders"
+          description={description(
+            "Optional comma-separated relative subfolders to index instead of the whole workspace (e.g. apps/web, packages/core). Leave empty to index the entire workspace.",
+            [["includePaths"]],
+          )}
+          tag={() => tag(scope(), [["includePaths"]])}
+        >
+          <TextField
+            value={includePathsValue()}
+            placeholder="All folders (e.g. project-a, packages/core)"
+            onInput={(e: InputEvent) => {
+              const target = e.currentTarget as HTMLInputElement
+              setIncludePathDrafts((prev) => ({ ...prev, [scope()]: target.value }))
+            }}
+            onBlur={(e: FocusEvent) => {
+              const target = e.currentTarget as HTMLInputElement
+              saveIncludePaths(target.value)
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow
+          title="Watcher Mode"
+          description={description(
+            "Live watches file edits automatically with debounce; Manual pauses live re-embedding during heavy multi-agent edits until you trigger Re-scan.",
+            [["watcherMode"]],
+          )}
+          tag={() => tag(scope(), [["watcherMode"]])}
+        >
+          <Select
+            options={watcherModes}
+            current={watcherModes.find((item) => item.value === (cfg().watcherMode ?? "live"))}
+            value={(item) => item.value}
+            label={(item) => item.label}
+            onSelect={(item) => updateIndexing({ watcherMode: item?.value })}
+            variant="secondary"
+            size="small"
+            triggerVariant="settings"
+          />
+        </SettingsRow>
+        <SettingsRow
           title={language.t("settings.indexing.fileExtensions.title")}
           description={description(language.t("settings.indexing.fileExtensions.description"), [["fileExtensions"]])}
           tag={() => tag(scope(), [["fileExtensions"]])}
@@ -650,8 +727,7 @@ const IndexingTab: Component = () => {
                 onBlur={(e: FocusEvent) => {
                   const target = e.currentTarget as HTMLInputElement
                   const integer = item.key !== "searchMinScore"
-                  const max = item.key === "searchMinScore" ? 1 : undefined
-                  saveNumber(item.key, target.value, { integer, min: 0, max })
+                  saveNumber(item.key, target.value, { integer, min: item.min ?? 0, max: item.max })
                 }}
               />
             </SettingsRow>

@@ -37,6 +37,10 @@ export const QDRANT_CODE_BLOCK_NAMESPACE = "f47ac10b-58cc-4372-a567-0e02b2c3d479
 export const MAX_FILE_SIZE_BYTES = 1 * 1024 * 1024 // 1MB
 // Defensive bound on establishing the native file-watcher subscription.
 export const PARCEL_SUBSCRIBE_TIMEOUT_MS = 10_000
+export const DEFAULT_WATCHER_DEBOUNCE_MS = 1_500
+export const MIN_WATCHER_DEBOUNCE_MS = 250
+export const MAX_WATCHER_DEBOUNCE_MS = 60_000
+export type IndexingWatcherMode = "live" | "manual"
 
 /**Directory Scanner */
 export const MAX_LIST_FILES_LIMIT_CODE_INDEX = 50_000

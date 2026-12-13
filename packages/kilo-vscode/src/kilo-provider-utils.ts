@@ -11,6 +11,7 @@ import {
   type SessionPageState,
 } from "./kilo-provider/session-page"
 import * as path from "path"
+import { sessionIndexing } from "./shared/session-indexing"
 
 export { SessionStreamScheduler } from "./kilo-provider/session-stream-scheduler"
 
@@ -237,6 +238,7 @@ export function sessionToWebview(
       modelID: session.model.id,
       ...(session.model.variant && session.model.variant !== "default" ? { variant: session.model.variant } : {}),
     },
+    indexing: sessionIndexing(session.metadata),
     // Use null (not undefined) so the value survives postMessage JSON serialization.
     // Without this, unrevert responses lose the revert key entirely and the
     // SolidJS store merge never clears the existing revert state.

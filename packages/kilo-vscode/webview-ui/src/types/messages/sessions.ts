@@ -1,4 +1,5 @@
 import type { KilocodeSessionModelUsageResponse } from "@kilocode/sdk/v2"
+import type { SessionIndexingOverride } from "./config"
 import type { Part, TokenUsage } from "./parts"
 
 export type SessionModelUsage = KilocodeSessionModelUsageResponse
@@ -53,6 +54,8 @@ export interface SessionInfo {
   agent?: string
   /** Model and effort the server last ran this session with; no variant means Default. */
   model?: { providerID: string; modelID: string; variant?: string }
+  /** Per-conversation indexing override (scope/model/watcher mode); null inherits workspace default. */
+  indexing?: SessionIndexingOverride | null
   goal?: {
     text: string
     active: boolean

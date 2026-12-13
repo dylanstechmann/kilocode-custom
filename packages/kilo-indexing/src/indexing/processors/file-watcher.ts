@@ -14,6 +14,10 @@ import {
   MAX_BATCH_RETRIES,
   INITIAL_RETRY_DELAY_MS,
   PARCEL_SUBSCRIBE_TIMEOUT_MS,
+  DEFAULT_WATCHER_DEBOUNCE_MS,
+  MIN_WATCHER_DEBOUNCE_MS,
+  MAX_WATCHER_DEBOUNCE_MS,
+  type IndexingWatcherMode,
 } from "../constants"
 import { scannerExtensions } from "../shared/supported-extensions"
 import {
@@ -154,7 +158,8 @@ export class FileWatcher implements IFileWatcher {
   private subscription?: FileWatchSubscription
   private accumulatedEvents: Map<string, { path: string; type: "create" | "change" | "delete" }> = new Map()
   private batchProcessDebounceTimer?: NodeJS.Timeout
-  private readonly BATCH_DEBOUNCE_DELAY_MS = 500
+  private readonly batchDebounceDelayMs: number
+  private readonly watcherMode: IndexingWatcherMode
   private readonly FILE_PROCESSING_CONCURRENCY_LIMIT = 10
   private batchSegmentThreshold: number
   private maxBatchRetries: number
@@ -195,6 +200,8 @@ export class FileWatcher implements IFileWatcher {
     extensions: readonly string[] = scannerExtensions,
     private readonly parser: ICodeParser = codeParser,
     private readonly subscribeFn: FileWatchSubscribe = parcelSubscribe,
+    debounceMs: number = DEFAULT_WATCHER_DEBOUNCE_MS,
+    watcherMode: IndexingWatcherMode = "live",
   ) {
     if (ignoreInstance) {
       this.ignoreInstance = ignoreInstance
@@ -202,6 +209,10 @@ export class FileWatcher implements IFileWatcher {
     this.batchSegmentThreshold = batchSegmentThreshold ?? BATCH_SEGMENT_THRESHOLD
     this.maxBatchRetries = maxBatchRetries ?? MAX_BATCH_RETRIES
     this.extensions = new Set(extensions)
+    this.batchDebounceDelayMs = Number.isFinite(debounceMs)
+      ? Math.max(MIN_WATCHER_DEBOUNCE_MS, Math.min(MAX_WATCHER_DEBOUNCE_MS, Math.round(debounceMs)))
+      : DEFAULT_WATCHER_DEBOUNCE_MS
+    this.watcherMode = watcherMode === "manual" ? "manual" : "live"
   }
 
   private emitRetry(attempt: number, batchSize: number, err: unknown): void {
@@ -245,6 +256,10 @@ export class FileWatcher implements IFileWatcher {
    * proceed rather than failing indexing.
    */
   async initialize(): Promise<void> {
+    if (this.watcherMode === "manual") {
+      log.info("file watcher disabled (manual mode)", { workspacePath: this.workspacePath })
+      return
+    }
     if (this.ready) {
       await this.ready
       return
@@ -377,7 +392,7 @@ export class FileWatcher implements IFileWatcher {
         this.drainTask = undefined
         if (this.collecting && this.accumulatedEvents.size > 0) this.scheduleBatchProcessing()
       })
-    }, this.BATCH_DEBOUNCE_DELAY_MS)
+    }, this.batchDebounceDelayMs)
   }
 
   /**

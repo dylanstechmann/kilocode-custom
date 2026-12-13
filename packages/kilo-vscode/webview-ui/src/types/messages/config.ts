@@ -99,6 +99,16 @@ export type IndexingProvider =
   | "openrouter"
   | "voyage"
 
+export type IndexingWatcherMode = "live" | "manual"
+
+export interface SessionIndexingOverride {
+  provider?: IndexingProvider | null
+  model?: string | null
+  dimension?: number | null
+  includePaths?: string[] | null
+  watcherMode?: IndexingWatcherMode | null
+}
+
 export interface IndexingConfig {
   enabled?: boolean
   provider?: IndexingProvider
@@ -122,6 +132,9 @@ export interface IndexingConfig {
   embeddingBatchSize?: number
   scannerMaxBatchRetries?: number
   fileExtensions?: string[]
+  includePaths?: string[] | null
+  watcherDebounceMs?: number | null
+  watcherMode?: IndexingWatcherMode | null
 }
 
 export type KiloEmbeddingModel = {

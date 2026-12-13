@@ -52,6 +52,7 @@ import { SpeechToTextButton } from "../speech-to-text/SpeechToTextButton"
 import { canUseSpeechToText, selectedSpeechToTextModel } from "../speech-to-text/availability"
 import { PromptSelectors } from "./PromptSelectors"
 import { PromptOverflow, type OverflowItem } from "./PromptOverflow"
+import { IndexingPopover } from "./IndexingPopover"
 import { fold, reserve } from "./prompt-fold"
 import { useFileMention } from "../../hooks/useFileMention"
 import { usePasteCollapse } from "../../hooks/usePasteCollapse"
@@ -2365,16 +2366,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
           </div>
           <Show when={showIndexing()}>
             <div class="prompt-action" data-folded={folded("indexing") ? "" : undefined}>
-              <Tooltip value={indexing.status().message || indexing.label()} placement="top" openDelay={0}>
-                <IconButton
-                  icon="database"
-                  variant="ghost"
-                  size="small"
-                  onClick={handleOpenIndexingSettings}
-                  aria-label={language.t("prompt.action.indexing")}
-                  class={`prompt-indexing-button prompt-indexing-button--${indexing.tone()}`}
-                />
-              </Tooltip>
+              <IndexingPopover sessionID={sid} onOpenSettings={handleOpenIndexingSettings} />
             </div>
           </Show>
           <Show when={sandboxVisible()}>

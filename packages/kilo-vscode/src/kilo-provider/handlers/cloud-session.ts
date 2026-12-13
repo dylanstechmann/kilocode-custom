@@ -13,6 +13,7 @@ import { type ReviewMessageData } from "../../shared/review-comments"
 import { feedbackMetadata, type BrowserFeedbackData } from "../../shared/browser-feedback"
 import { mergeInjected } from "../../shared/injected-prompt"
 import { completesWithoutStatus } from "../command-completion"
+import { updateSessionIndexing, type SessionIndexingOverride } from "../../shared/session-indexing"
 
 const TIMEOUT = 30_000
 
@@ -133,6 +134,7 @@ export async function handleImportAndSend(
   commandArgs?: string,
   browserFeedback?: BrowserFeedbackData,
   injectedTitle?: string,
+  indexingOverride?: SessionIndexingOverride | null,
 ): Promise<void> {
   if (!ctx.client) {
     ctx.postMessage({
@@ -157,6 +159,14 @@ export async function handleImportAndSend(
       { signal: AbortSignal.timeout(TIMEOUT) },
     )
     session = result.data as Session | undefined
+    if (session && indexingOverride !== undefined) {
+      session = await updateSessionIndexing({
+        client,
+        sessionID: session.id,
+        directory: dir,
+        indexing: indexingOverride,
+      })
+    }
   } catch (error) {
     console.error("[Kilo New] KiloProvider: ❌ Cloud session import failed:", error)
     ctx.postMessage({

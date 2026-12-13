@@ -238,5 +238,44 @@ describe("CodeIndexConfigManager", () => {
       expect(cfg.loadConfiguration(createInput({ fileExtensions: [".js", ".PHP", "php"] })).requiresRestart).toBe(false)
       expect(cfg.loadConfiguration(createInput({ fileExtensions: [".css"] })).requiresRestart).toBe(true)
     })
+
+    test("normalizes includePaths and restarts when includePaths, watcherDebounceMs, or watcherMode change", () => {
+      const cfg = new CodeIndexConfigManager(
+        createInput({
+          includePaths: ["./projB/", "projA\\sub", "projA", "../escape", "/abs"],
+          watcherDebounceMs: 2000,
+          watcherMode: "live",
+        }),
+      )
+
+      expect(cfg.getConfig().includePaths).toEqual(["projA", "projB"])
+      expect(cfg.getConfig().watcherDebounceMs).toBe(2000)
+      expect(cfg.getConfig().watcherMode).toBe("live")
+
+      expect(
+        cfg.loadConfiguration(
+          createInput({
+            includePaths: ["projB", "./projA/", "projA/child"],
+            watcherDebounceMs: 2000,
+            watcherMode: "live",
+          }),
+        ).requiresRestart,
+      ).toBe(false)
+
+      expect(
+        cfg.loadConfiguration(createInput({ includePaths: ["projA"], watcherDebounceMs: 2000, watcherMode: "live" }))
+          .requiresRestart,
+      ).toBe(true)
+
+      expect(
+        cfg.loadConfiguration(createInput({ includePaths: ["projA"], watcherDebounceMs: 3000, watcherMode: "live" }))
+          .requiresRestart,
+      ).toBe(true)
+
+      expect(
+        cfg.loadConfiguration(createInput({ includePaths: ["projA"], watcherDebounceMs: 3000, watcherMode: "manual" }))
+          .requiresRestart,
+      ).toBe(true)
+    })
   })
 })

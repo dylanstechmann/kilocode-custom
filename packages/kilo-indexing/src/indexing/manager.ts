@@ -63,6 +63,7 @@ export class CodeIndexManager {
     private readonly cacheDirectory: string,
     public readonly baselinePath?: string,
     private readonly embeddingTransport?: EmbeddingTransport,
+    private readonly ancestorRoot?: string,
   ) {
     this._stateManager = new CodeIndexStateManager()
   }
@@ -414,6 +415,10 @@ export class CodeIndexManager {
     await this._orchestrator!.startIndexing("manual")
   }
 
+  public async triggerRescan(): Promise<void> {
+    return this.startIndexing()
+  }
+
   public stopWatcher(): void {
     if (!this.isFeatureEnabled) return
     this._orchestrator?.stopWatcher()
@@ -582,7 +587,7 @@ export class CodeIndexManager {
       (event) => this.handleTelemetry(event),
       this.embeddingTransport,
     )
-    const ignoreInstance = await loadIgnore(this.workspacePath)
+    const ignoreInstance = await loadIgnore(this.workspacePath, this.ancestorRoot)
     const config = this._configManager!.getConfig()
     const baseline = prepared ?? (await this.createBaseline(factory))
     const { embedder, vectorStore, scanner, fileWatcher } = factory.createServices(this._cacheManager!, ignoreInstance)

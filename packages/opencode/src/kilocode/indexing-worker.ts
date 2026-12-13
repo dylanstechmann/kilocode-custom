@@ -87,6 +87,7 @@ async function init(request: Extract<Request, { method: "init" }>) {
             await dispatch(request, {})
           },
         },
+    request.input.ancestorRoot,
   )
   const progress = manager.onProgressUpdate.on(() => {
     send({ type: "event", key: request.key, event: "status", data: status.normalizeIndexingStatus(manager) })
@@ -112,6 +113,30 @@ async function handle(request: Request) {
         .get(request.key)
         ?.manager.searchIndex(request.input.query, request.input.directoryPrefix)
       send({ type: "result", id: request.id, method: "search", ok: true, value: value ?? [] })
+      return
+    }
+
+    if (request.method === "rescan") {
+      const entry = managers.get(request.key)
+      const status = await import("@kilocode/kilo-indexing/status")
+      if (!entry) {
+        send({
+          type: "result",
+          id: request.id,
+          method: "rescan",
+          ok: true,
+          value: status.disabledIndexingStatus(),
+        })
+        return
+      }
+      await entry.manager.triggerRescan()
+      send({
+        type: "result",
+        id: request.id,
+        method: "rescan",
+        ok: true,
+        value: status.normalizeIndexingStatus(entry.manager),
+      })
       return
     }
 

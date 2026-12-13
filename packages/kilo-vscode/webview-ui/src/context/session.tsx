@@ -30,6 +30,7 @@ import { showToast } from "@kilocode/kilo-ui/toast"
 import { touch } from "@kilocode/kilo-ui/tool-motion"
 import type {
   SessionInfo,
+  SessionIndexingOverride,
   SessionModelUsage,
   SessionUpdate,
   Message,
@@ -79,6 +80,13 @@ import {
 import { Identifier } from "../utils/id"
 import { resolveModelSelection, unavailableModelToast } from "./model-selection"
 import { COMPOSER, getAgentModel, getSelected } from "./session-model-store"
+import {
+  getSessionIndexing,
+  getSessionIndexingRequest,
+  moveSessionIndexing,
+  setSessionIndexing as writeSessionIndexing,
+  type SessionIndexingSelections,
+} from "./session-indexing-state"
 import { isModelValid } from "./provider-utils"
 import { createSessionRecovery } from "./session-recovery"
 import { errorIDs, preserveSessionErrors, withoutResolvedSessionErrors } from "./session-errors"
@@ -119,6 +127,7 @@ interface SessionStore {
   toolParts: Record<string, ToolPart[]> // sessionID -> compact per-session tool index
   todos: Record<string, TodoItem[]> // sessionID -> todos
   sessionOverrides: Record<string, Record<string, ModelSelection>> // scope -> agent -> explicit model pick
+  indexingSelections: SessionIndexingSelections
   agentSelections: Record<string, string> // sessionID -> agent name
   variantSelections: Record<string, string> // session/agent scoped variant key -> variant name
   recentModels: ModelSelection[]
@@ -376,6 +385,7 @@ export const SessionProvider: ParentComponent = (props) => {
     toolParts: {},
     todos: {},
     sessionOverrides: {},
+    indexingSelections: {},
     agentSelections: {},
     variantSelections: {},
     recentModels: [],
@@ -596,6 +606,22 @@ export const SessionProvider: ParentComponent = (props) => {
         rememberEffort(agent, model, value === "" ? "" : (preserveVariant(value, list) ?? ""))
       }
     })
+  }
+
+  function sessionIndexing(sessionID?: string): SessionIndexingOverride | null {
+    const id = sessionID ?? currentSessionID() ?? COMPOSER
+    return getSessionIndexing(store.indexingSelections, store.sessions, id)
+  }
+
+  function indexingRequest(sessionID?: string) {
+    return getSessionIndexingRequest(store.indexingSelections, sessionID ?? currentSessionID() ?? COMPOSER)
+  }
+
+  function setSessionIndexing(override: SessionIndexingOverride | null, sessionID?: string) {
+    const id = sessionID ?? currentSessionID() ?? COMPOSER
+    setStore("indexingSelections", writeSessionIndexing(store.indexingSelections, id, override))
+    if (isDraftScope(id) || id.startsWith("cloud:")) return
+    vscode.postMessage({ type: "setSessionIndexing", sessionID: id, indexing: override })
   }
 
   function selectKiloModel(modelID?: string, agent?: string) {
@@ -1178,6 +1204,7 @@ export const SessionProvider: ParentComponent = (props) => {
         if (pendingAgent) setStore("agentSelections", session.id, pendingAgent)
         // Move the draft's whole per-agent pick map, so each agent keeps its model.
         if (pendingPicks) setStore("sessionOverrides", session.id, pendingPicks)
+        setStore("indexingSelections", moveSessionIndexing(store.indexingSelections, draftID, session.id))
         memory.forget(draftID)
         agentDrafts.promote(draftID)
       } else if (pendingAgent && !store.agentSelections[session.id]) {
@@ -1850,6 +1877,12 @@ export const SessionProvider: ParentComponent = (props) => {
     const prev = store.sessions[session.id]?.revert
     const next = session.revert ?? undefined
     setStore("sessions", session.id, session)
+    if (session.indexing !== undefined) {
+      setStore(
+        "indexingSelections",
+        produce((selections) => void delete selections[session.id]),
+      )
+    }
     const info = store.sessions[session.id]
     if (info) recoverInfo(info)
     if (!changed || (prev?.messageID === next?.messageID && prev?.partID === next?.partID)) return
@@ -1928,6 +1961,7 @@ export const SessionProvider: ParentComponent = (props) => {
           }
           delete s.agentSelections[sessionID]
           delete s.sessionOverrides[sessionID]
+          delete s.indexingSelections[sessionID]
           for (const key of sessionVariantKeys(s.variantSelections, sessionID)) delete s.variantSelections[key]
         }),
       )
@@ -2046,6 +2080,10 @@ export const SessionProvider: ParentComponent = (props) => {
         return next
       })
       setStore("sessions", session.id, session)
+      setStore(
+        "indexingSelections",
+        produce((selections) => void delete selections[cloudKey]),
+      )
 
       const pendingAgent = pendingAgentSelection()
       if (pendingAgent && !store.agentSelections[session.id]) {
@@ -2105,6 +2143,7 @@ export const SessionProvider: ParentComponent = (props) => {
 
   // A fresh draft continues the no-session composer's picks and effort.
   function adoptComposer(draft: string) {
+    setStore("indexingSelections", moveSessionIndexing(store.indexingSelections, COMPOSER, draft))
     const picks = store.sessionOverrides[COMPOSER]
     if (picks) setStore("sessionOverrides", draft, picks)
     for (const [key, value] of Object.entries(transferVariants(store.variantSelections, COMPOSER, draft))) {
@@ -2242,6 +2281,7 @@ export const SessionProvider: ParentComponent = (props) => {
         modelID: settings.model?.modelID,
         agent: settings.agent,
         variant: settings.variant,
+        indexingOverride: indexingRequest(scope),
         files,
         review,
         browserFeedback,
@@ -2272,6 +2312,7 @@ export const SessionProvider: ParentComponent = (props) => {
       modelID: settings.model?.modelID,
       agent: settings.agent,
       variant: settings.variant,
+      indexingOverride: indexingRequest(scope),
       files,
       review,
       browserFeedback,
@@ -2337,6 +2378,7 @@ export const SessionProvider: ParentComponent = (props) => {
         text: `/${command} ${args}`.trim(),
         messageID,
         ...settings,
+        indexingOverride: indexingRequest(scope),
         files,
         command,
         commandArgs: args,
@@ -2366,6 +2408,7 @@ export const SessionProvider: ParentComponent = (props) => {
       draftID: effectiveDraftID,
       projectId,
       ...settings,
+      indexingOverride: indexingRequest(scope),
       files,
       agentManagerContext: context,
     })
@@ -2958,6 +3001,8 @@ export const SessionProvider: ParentComponent = (props) => {
     selected,
     modelForAgent,
     selectModel,
+    sessionIndexing,
+    setSessionIndexing,
     trackScopes: memory.track,
     costBreakdown,
     showsUsageCosts,

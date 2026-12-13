@@ -1,0 +1,51 @@
+import type { SessionIndexingOverride, SessionInfo } from "../types/messages"
+
+export type SessionIndexingSelections = Record<string, SessionIndexingOverride | null>
+
+export function getSessionIndexing(
+  selections: SessionIndexingSelections,
+  sessions: Record<string, SessionInfo>,
+  id: string | undefined,
+): SessionIndexingOverride | null {
+  if (!id) return null
+  if (Object.prototype.hasOwnProperty.call(selections, id)) return selections[id] ?? null
+  return sessions[id]?.indexing ?? null
+}
+
+export function setSessionIndexing(
+  selections: SessionIndexingSelections,
+  id: string,
+  override: SessionIndexingOverride | null,
+): SessionIndexingSelections {
+  return { ...selections, [id]: override }
+}
+
+export function moveSessionIndexing(
+  selections: SessionIndexingSelections,
+  from: string,
+  to: string,
+): SessionIndexingSelections {
+  if (!Object.prototype.hasOwnProperty.call(selections, from)) return selections
+  const next = { ...selections, [to]: selections[from] ?? null }
+  delete next[from]
+  return next
+}
+
+export function getSessionIndexingRequest(
+  selections: SessionIndexingSelections,
+  id: string | undefined,
+): SessionIndexingOverride | null | undefined {
+  if (!id || !Object.prototype.hasOwnProperty.call(selections, id)) return undefined
+  return selections[id] ?? null
+}
+
+export function hasSessionIndexingOverride(override: SessionIndexingOverride | null | undefined): boolean {
+  if (!override) return false
+  return Boolean(
+    override.provider ||
+      override.model ||
+      override.dimension ||
+      override.watcherMode ||
+      override.includePaths !== undefined,
+  )
+}

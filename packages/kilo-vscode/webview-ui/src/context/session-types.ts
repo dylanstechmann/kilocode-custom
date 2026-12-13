@@ -15,6 +15,7 @@ import type {
   PermissionRequest,
   QuestionRequest,
   SessionCloseReason,
+  SessionIndexingOverride,
   SessionInfo,
   SessionModelUsage,
   SessionStatus,
@@ -116,6 +117,8 @@ export interface SessionContextValue {
   selected: (sessionID?: string) => ModelSelection | null
   modelForAgent: (agent: string) => ModelSelection | null
   selectModel: (providerID: string, modelID: string, sessionID?: string) => void
+  sessionIndexing: (sessionID?: string) => SessionIndexingOverride | null
+  setSessionIndexing: (override: SessionIndexingOverride | null, sessionID?: string) => void
   trackScopes: (ids: Accessor<readonly string[]>) => () => void
 
   // Cost and context usage for the current session

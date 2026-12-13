@@ -147,6 +147,10 @@ export class CodeIndexOrchestrator {
     return task
   }
 
+  public triggerRescan(): Promise<void> {
+    return this.startIndexing("manual")
+  }
+
   private async runIndexing(trigger: IndexingTelemetryTrigger): Promise<void> {
     log.info("indexing start requested", {
       workspacePath: this.workspacePath,

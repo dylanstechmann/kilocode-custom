@@ -193,6 +193,7 @@ class WorkspaceIgnore implements IgnoreMatcher {
   constructor(
     private readonly matcher: Ignore,
     private readonly watchGlobs: readonly string[] = [],
+    private readonly ancestorPrefix = "",
   ) {}
 
   ignores(filePath: string): boolean {
@@ -201,7 +202,7 @@ class WorkspaceIgnore implements IgnoreMatcher {
       return false
     }
 
-    return this.matcher.ignores(rel)
+    return this.matcher.ignores(this.ancestorPrefix ? `${this.ancestorPrefix}/${rel}` : rel)
   }
 
   watchIgnoreGlobs(): readonly string[] {
@@ -209,7 +210,30 @@ class WorkspaceIgnore implements IgnoreMatcher {
   }
 }
 
-export async function loadIgnore(root: string): Promise<IgnoreMatcher> {
+async function readAncestorEntries(ancestorRoot: string, relFromAncestor: string): Promise<Entry[]> {
+  const segments = relFromAncestor.split("/").slice(0, -1)
+  const dirs = [""]
+  let current = ""
+  for (const segment of segments) {
+    current = current ? `${current}/${segment}` : segment
+    dirs.push(current)
+  }
+
+  const entries: Entry[] = []
+  for (const dir of dirs) {
+    const fullDir = dir ? path.join(ancestorRoot, dir) : ancestorRoot
+    for (const name of files) {
+      const txt = await read(path.join(fullDir, name))
+      if (txt !== undefined) {
+        entries.push({ dir, name, txt })
+      }
+    }
+  }
+  return entries
+}
+
+export async function loadIgnore(root: string, ancestorRoot?: string): Promise<IgnoreMatcher> {
+  const relFromAncestor = ancestorRoot ? relative(ancestorRoot, root) : undefined
   const paths = await glob("**/{.gitignore,.kilocodeignore}", {
     cwd: root,
     absolute: true,
@@ -260,6 +284,26 @@ export async function loadIgnore(root: string): Promise<IgnoreMatcher> {
     })
 
   const matcher = ignore()
+  if (ancestorRoot && relFromAncestor) {
+    const ancestors = await readAncestorEntries(ancestorRoot, relFromAncestor)
+    for (const entry of ancestors) {
+      if (!entry.dir) {
+        if (entry.txt?.trim()) matcher.add(entry.txt)
+        matcher.add(entry.name)
+      } else {
+        if (entry.txt?.trim()) matcher.add(rules(entry.dir, entry.txt))
+        matcher.add(`${entry.dir}/${entry.name}`)
+      }
+    }
+    for (const entry of sorted) {
+      const scopedDir = entry.dir ? `${relFromAncestor}/${entry.dir}` : relFromAncestor
+      if (entry.txt?.trim()) matcher.add(rules(scopedDir, entry.txt))
+      matcher.add(`${scopedDir}/${entry.name}`)
+    }
+    matcher.add([".gitignore", ".kilocodeignore", "**/.gitignore", "**/.kilocodeignore"])
+    return new WorkspaceIgnore(matcher, pruneGlobs(sorted), relFromAncestor)
+  }
+
   for (const entry of sorted) {
     if (!entry.dir) {
       if (entry.txt?.trim()) {

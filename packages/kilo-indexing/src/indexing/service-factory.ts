@@ -294,6 +294,9 @@ export class CodeIndexServiceFactory {
       meta,
       config.fileExtensions,
       parser,
+      undefined,
+      config.watcherDebounceMs,
+      config.watcherMode,
     )
   }
 

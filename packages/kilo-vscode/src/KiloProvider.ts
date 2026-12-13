@@ -90,6 +90,8 @@ import { ToolInputStream } from "./kilo-provider/tool-input-stream"
 import { handleSidebarWorktreeMessage } from "./kilo-provider/sidebar-worktree"
 import { parseMessageFiles, type MessageFile } from "./kilo-provider/message-files"
 import { renameSession } from "./kilo-provider/rename-session"
+import { sessionIndexing, updateSessionIndexing, type SessionIndexingOverride } from "./shared/session-indexing"
+import { listWorkspaceSubfolders } from "./kilo-provider/workspace-subfolders"
 import { handleFileSearch, type SearchRoot } from "./kilo-provider/file-search"
 import { handleSessionSearch } from "./kilo-provider/session-search"
 import { handleFilePicker } from "./kilo-provider/file-picker"
@@ -301,6 +303,7 @@ type SendWebviewMessage = {
   agentManagerContext?: unknown
   contextDirectory?: unknown
   injectedTitle?: unknown
+  indexingOverride?: SessionIndexingOverride | null
 }
 type SandboxSupportClient = {
   support: (
@@ -703,6 +706,8 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
   private indexingSettingsRequest = 0
   private indexingStatusRequest = 0
   private indexingTarget?: { source: string; directory: string; projectId?: string }
+  private scopedIndexingRefreshTimer?: ReturnType<typeof setTimeout>
+  private scopedIndexingRefreshSessionID?: string
   private slimEditMetadata = true
 
   private pendingFollowup: Followup | null = null
@@ -1600,6 +1605,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
             parseMessageFiles(message.files),
             typeof message.agentManagerContext === "string" ? message.agentManagerContext : undefined,
             typeof msg.contextDirectory === "string" ? msg.contextDirectory : undefined,
+            message.indexingOverride,
           )
           break
         }
@@ -1784,9 +1790,18 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           this.fetchAndSendGlobalConfig().catch((e) => console.error("[Kilo New] fetchAndSendGlobalConfig failed:", e))
           break
         case "requestIndexingStatus":
-          this.fetchAndSendIndexingStatus().catch((e) =>
+          this.fetchAndSendIndexingStatus(undefined, undefined, message.sessionID).catch((e) =>
             console.error("[Kilo New] fetchAndSendIndexingStatus failed:", e),
           )
+          break
+        case "setSessionIndexing":
+          await this.handleSetSessionIndexing(message.sessionID, message.indexing)
+          break
+        case "listWorkspaceSubfolders":
+          await this.handleListWorkspaceSubfolders()
+          break
+        case "rescanSessionIndexing":
+          await this.handleRescanSessionIndexing(message.sessionID)
           break
         case "requestIndexingSettings": {
           const project = await this.sendIndexingSettings(message.projectId)
@@ -1894,6 +1909,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
             typeof message.commandArgs === "string" ? message.commandArgs : undefined,
             feedback?.browserFeedback,
             typeof message.injectedTitle === "string" ? message.injectedTitle : undefined,
+            message.indexingOverride,
           )
           break
         }
@@ -1988,6 +2004,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       typeof message.contextDirectory === "string" ? message.contextDirectory : undefined,
       feedback?.browserFeedback,
       typeof message.injectedTitle === "string" ? message.injectedTitle : undefined,
+      message.indexingOverride,
     )
   }
 
@@ -3102,6 +3119,82 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     }
   }
 
+  private async applySessionIndexing(
+    sessionID: string,
+    directory: string,
+    indexing: SessionIndexingOverride | null,
+  ) {
+    const client = this.client
+    if (!client) throw new Error("Not connected to CLI backend")
+    const updated = await updateSessionIndexing({ client, sessionID, directory, indexing })
+    if (this.currentSession?.id === sessionID) this.setCurrentSession(updated)
+    this.postMessage({ type: "sessionUpdated", session: this.sessionToWebview(updated) })
+  }
+
+  private async handleSetSessionIndexing(sessionID: string, indexing: SessionIndexingOverride | null): Promise<void> {
+    if (!this.client) {
+      this.postMessage({ type: "error", message: "Not connected to CLI backend" })
+      return
+    }
+    if (this.isAmbiguousSession(sessionID)) {
+      this.postAmbiguousSession(sessionID)
+      return
+    }
+    try {
+      await this.applySessionIndexing(sessionID, this.getWorkspaceDirectory(sessionID), indexing)
+      await this.fetchAndSendIndexingStatus(undefined, undefined, sessionID)
+    } catch (error) {
+      console.error("[Kilo New] KiloProvider: Failed to set session indexing:", error)
+      this.postMessage({ type: "error", message: getErrorMessage(error) || "Failed to update indexing settings" })
+    }
+  }
+
+  private async handleListWorkspaceSubfolders(): Promise<void> {
+    const root = this.getWorkspaceDirectory(this.currentSession?.id)
+    const folders = await listWorkspaceSubfolders(root)
+    this.postMessage({ type: "workspaceSubfoldersLoaded", folders, root })
+  }
+
+  private async handleRescanSessionIndexing(sessionID?: string): Promise<void> {
+    const config = this.connectionService.getServerConfig()
+    if (!config) return
+    const sid = sessionID ?? this.currentSession?.id
+    const dir = this.getWorkspaceDirectory(sid)
+    if (!dir) return
+    try {
+      const root = this.extensionContext ? (await indexingConsentStore(this.extensionContext).project(dir)).root : dir
+      const auth = Buffer.from(`kilo:${config.password}`).toString("base64")
+      const query = sid ? `?sessionID=${encodeURIComponent(sid)}` : ""
+      const res = await fetch(`${config.baseUrl}/indexing/rescan${query}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "x-kilo-directory": encodeURIComponent(root),
+        },
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const status = (await res.json()) as IndexingStatus
+      const message = { type: "indexingStatusLoaded", status, sessionID: sid }
+      if (!sid) this.cachedIndexingStatusMessage = message
+      this.postMessage(message)
+    } catch (error) {
+      console.error("[Kilo New] KiloProvider: Failed to rescan indexing:", error)
+      this.postMessage({ type: "error", message: getErrorMessage(error) || "Failed to rescan index" })
+    }
+  }
+
+  private scheduleScopedIndexingRefresh(sessionID: string): void {
+    this.scopedIndexingRefreshSessionID = sessionID
+    if (this.scopedIndexingRefreshTimer) return
+    this.scopedIndexingRefreshTimer = setTimeout(() => {
+      this.scopedIndexingRefreshTimer = undefined
+      const sid = this.scopedIndexingRefreshSessionID
+      this.scopedIndexingRefreshSessionID = undefined
+      if (!sid || this.currentSession?.id !== sid) return
+      void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
+    }, 250)
+  }
+
   /**
    * Handle renaming a session.
    */
@@ -3725,7 +3818,24 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     return { source, directory: source, projectId: undefined }
   }
 
-  private async fetchAndSendIndexingStatus(directory?: string, projectId?: string): Promise<void> {
+  private async fetchSessionIndexingStatus(
+    dir: string,
+    sessionID: string,
+    config: { baseUrl: string; password: string },
+  ): Promise<IndexingStatus> {
+    const auth = Buffer.from(`kilo:${config.password}`).toString("base64")
+    const res = await fetch(`${config.baseUrl}/indexing/status?sessionID=${encodeURIComponent(sessionID)}`, {
+      method: "GET",
+      headers: {
+        Authorization: `Basic ${auth}`,
+        "x-kilo-directory": encodeURIComponent(dir),
+      },
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return (await res.json()) as IndexingStatus
+  }
+
+  private async fetchAndSendIndexingStatus(directory?: string, projectId?: string, sessionID?: string): Promise<void> {
     if (!this.client || !this.extensionContext) {
       if (this.cachedIndexingStatusMessage) {
         this.postMessage(this.cachedIndexingStatusMessage)
@@ -3735,26 +3845,32 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
 
     const config = this.connectionService.getServerConfig()
     if (!config) return
-    const source = this.getWorkspaceDirectory(this.currentSession?.id)
+    const sid = projectId ? undefined : (sessionID ?? this.currentSession?.id)
+    const source = this.getWorkspaceDirectory(sid)
     const dir = directory ?? source
     if (!dir) return
+    const isActiveTarget = !sessionID || sessionID === this.currentSession?.id
     const target = { source, directory: dir, projectId }
-    this.indexingTarget = target
+    if (isActiveTarget) this.indexingTarget = target
 
     try {
       const store = indexingConsentStore(this.extensionContext)
       const project = await store.project(dir)
-      if (target !== this.indexingScope) return
+      if (isActiveTarget && target !== this.indexingScope) return
       target.directory = project.root
       const request = ++this.indexingStatusRequest
-      const status = await this.syncIndexingConsent(project.root, store.enabled(project.id), config)
-      if (request !== this.indexingStatusRequest || target !== this.indexingScope) return
+      let status = await this.syncIndexingConsent(project.root, store.enabled(project.id), config)
+      if (sid) {
+        status = await this.fetchSessionIndexingStatus(project.root, sid, config)
+      }
+      if (isActiveTarget && (request !== this.indexingStatusRequest || target !== this.indexingScope)) return
       const message = {
         type: "indexingStatusLoaded",
         status,
         projectId,
+        ...(sid ? { sessionID: sid } : {}),
       }
-      this.cachedIndexingStatusMessage = message
+      if (!sid) this.cachedIndexingStatusMessage = message
       this.postMessage(message)
     } catch (error) {
       console.error("[Kilo New] KiloProvider: Failed to fetch indexing status:", error)
@@ -5199,6 +5315,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     contextDirectory?: string,
     browserFeedback?: BrowserFeedbackData,
     injectedTitle?: string,
+    indexingOverride?: SessionIndexingOverride | null,
   ): Promise<void> {
     if (!this.client) {
       this.postMessage({
@@ -5225,6 +5342,9 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       if (sandbox) await sandbox
       const sid = resolved.sid
       const dir = resolved.dir
+      if (indexingOverride !== undefined) {
+        await this.applySessionIndexing(sid, dir, indexingOverride)
+      }
 
       const parts: Array<TextPartInput | FilePartInput> = []
       if (files) {
@@ -5300,6 +5420,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     files?: MessageFile[],
     context?: string,
     contextDirectory?: string,
+    indexingOverride?: SessionIndexingOverride | null,
   ): Promise<void> {
     if (!this.client) {
       this.postMessage({
@@ -5326,6 +5447,9 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       if (sandbox && !stopping) await sandbox
       const sid = resolved.sid
       const dir = resolved.dir
+      if (indexingOverride !== undefined) {
+        await this.applySessionIndexing(sid, dir, indexingOverride)
+      }
 
       if (messageID) {
         this.connectionService.recordMessageSessionId(messageID, sid)
@@ -6491,10 +6615,19 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     if (event.type === "indexing.status") {
       const target = this.indexingScope
       if (directory && !sameDirectory(directory, target.directory)) return
+      const props = event.properties as { status: IndexingStatus; targetKey?: string }
+      const active = this.currentSession
+      const hasOverride = active ? sessionIndexing(active.metadata) !== null : false
+      if (hasOverride) {
+        if (!props.targetKey) return
+        this.scheduleScopedIndexingRefresh(active!.id)
+        return
+      }
+      if (props.targetKey) return
       this.indexingStatusRequest++
       const message = {
         type: "indexingStatusLoaded",
-        status: event.properties.status,
+        status: props.status,
         projectId: target.projectId,
       }
       this.cachedIndexingStatusMessage = message
@@ -7441,6 +7574,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       void vscode.commands.executeCommand("setContext", this.opts.focusContext, false)
     }
     this.setFocusTarget("other")
+    if (this.scopedIndexingRefreshTimer) {
+      clearTimeout(this.scopedIndexingRefreshTimer)
+      this.scopedIndexingRefreshTimer = undefined
+    }
     this.latch?.dispose()
     this.latch = undefined
     this.catalogRetry.dispose()

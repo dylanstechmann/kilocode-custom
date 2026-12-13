@@ -1,0 +1,200 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { Effect } from "effect"
+import fs from "node:fs/promises"
+import path from "node:path"
+import type { Config } from "../../src/config/config"
+import { KiloIndexing } from "../../src/kilocode/indexing"
+import { IndexingWorker } from "../../src/kilocode/indexing-worker-client"
+import { SESSION_INDEXING_METADATA_KEY } from "../../src/kilocode/session-indexing"
+import { Session } from "../../src/session/session"
+import { AppRuntime } from "../../src/effect/app-runtime"
+import { InstanceRef } from "../../src/effect/instance-ref"
+import { Instance } from "../../src/kilocode/instance"
+import { Server } from "../../src/server/server"
+import * as Log from "@opencode-ai/core/util/log"
+import { disposeAllInstances, provideTestInstance, tmpdir } from "../fixture/fixture"
+
+Log.init({ print: false })
+
+const baseCfg: Partial<Config.Info> = {
+  plugin: ["@kilocode/kilo-indexing"],
+  indexing: {
+    enabled: true,
+    provider: "openai",
+    model: "text-embedding-3-small",
+    vectorStore: "qdrant",
+    openai: { apiKey: "sk-test" },
+  },
+}
+
+const configDir = process.env["KILO_CONFIG_DIR"]
+const platform = process.env["KILO_PLATFORM"]
+
+beforeEach(() => {
+  process.env["KILO_PLATFORM"] = "cli"
+})
+
+afterEach(async () => {
+  IndexingWorker.override()
+  if (configDir === undefined) delete process.env["KILO_CONFIG_DIR"]
+  else process.env["KILO_CONFIG_DIR"] = configDir
+  if (platform === undefined) delete process.env["KILO_PLATFORM"]
+  else process.env["KILO_PLATFORM"] = platform
+  await disposeAllInstances()
+})
+
+describe("Design 2 pooled subfolder & per-tab scoped indexing", () => {
+  test("shares unit workers across overlapping scopes, merges workspace-relative search results, and isolates model overrides", async () => {
+    const created: Array<{ dir: string; key?: string; model?: string; ancestor?: string }> = []
+    const searches: Array<{ dir: string; query: string; prefix?: string }> = []
+    let rescans = 0
+
+    IndexingWorker.override((directory, _root, _hooks, key) => {
+      let model: string | undefined
+      return {
+        async init(input, _baseline, ancestorRoot) {
+          model = input.modelId
+          created.push({ dir: directory, key, model, ancestor: ancestorRoot })
+          return {
+            state: "Complete",
+            message: "Indexed",
+            processedFiles: 10,
+            totalFiles: 10,
+            percent: 100,
+          }
+        },
+        async search(query, directoryPrefix) {
+          searches.push({ dir: directory, query, prefix: directoryPrefix })
+          const base = path.basename(directory)
+          if (base === "projA") {
+            return [
+              {
+                id: "a1",
+                score: 0.92,
+                payload: { filePath: "sub/a.ts", codeChunk: "export const a = 1", startLine: 1, endLine: 1 },
+              },
+            ]
+          }
+          if (base === "projB") {
+            return [
+              {
+                id: "b1",
+                score: 0.97,
+                payload: { filePath: "b.ts", codeChunk: "export const b = 2", startLine: 1, endLine: 1 },
+              },
+            ]
+          }
+          return []
+        },
+        async rescan() {
+          rescans += 1
+          return {
+            state: "Complete",
+            message: "Rescanned",
+            processedFiles: 10,
+            totalFiles: 10,
+            percent: 100,
+          }
+        },
+        async dispose() {},
+      }
+    })
+
+    await using tmp = await tmpdir({
+      git: true,
+      config: baseCfg,
+      init: async (dir) => {
+        await fs.mkdir(path.join(dir, "projA", "sub"), { recursive: true })
+        await fs.mkdir(path.join(dir, "projB"), { recursive: true })
+        await Bun.write(path.join(dir, "projA", "sub", "a.ts"), "export const a = 1\n")
+        await Bun.write(path.join(dir, "projB", "b.ts"), "export const b = 2\n")
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmp.path
+
+    await provideTestInstance({
+      directory: tmp.path,
+      fn: async () => {
+        const instance = Instance.current
+        const createSession = (override?: Record<string, unknown>, parentID?: string) =>
+          AppRuntime.runPromise(
+            Session.Service.use((svc) =>
+              svc.create({
+                ...(parentID ? { parentID: parentID as any } : {}),
+                ...(override ? { metadata: { [SESSION_INDEXING_METADATA_KEY]: override } } : {}),
+              }),
+            ).pipe(Effect.provideService(InstanceRef, instance)),
+          )
+
+        const tab1 = await createSession({ includePaths: ["projA"] })
+        const tab2 = await createSession({ includePaths: ["projA", "projB"] })
+        const tab3 = await createSession({ includePaths: ["projA"], model: "text-embedding-3-large" })
+        const childOfTab1 = await createSession(undefined, tab1.id)
+
+        const waitComplete = async (sessionID: string) => {
+          const deadline = performance.now() + 2_000
+          while (performance.now() < deadline) {
+            const st = await KiloIndexing.current(sessionID)
+            if (st.state === "Complete") return st
+            await new Promise((r) => setTimeout(r, 10))
+          }
+          throw new Error(`indexing did not reach Complete for ${sessionID}`)
+        }
+
+        // Tab 1 initializes projA unit
+        const s1 = await waitComplete(tab1.id)
+        expect(s1.state).toBe("Complete")
+        expect(created).toHaveLength(1)
+        expect(path.basename(created[0]!.dir)).toBe("projA")
+        expect(created[0]!.ancestor).toBe(path.resolve(tmp.path))
+
+        // Tab 2 reuses projA unit and creates only projB unit
+        const s2 = await waitComplete(tab2.id)
+        expect(s2.state).toBe("Complete")
+        expect(s2.totalFiles).toBe(20)
+        expect(created).toHaveLength(2)
+        expect(created.map((c) => path.basename(c.dir))).toEqual(["projA", "projB"])
+
+        // Tab 3 with a different model creates its own isolated projA unit
+        const s3 = await waitComplete(tab3.id)
+        expect(s3.state).toBe("Complete")
+        expect(created).toHaveLength(3)
+        expect(created[2]!.model).toBe("text-embedding-3-large")
+
+        // Search on Tab 2 fans out across projA + projB, re-prefixes paths, and sorts descending by score
+        const results = await KiloIndexing.search("hello", undefined, tab2.id)
+        expect(results.map((r) => r.payload?.filePath)).toEqual(["projB/b.ts", "projA/sub/a.ts"])
+        expect(results.map((r) => r.score)).toEqual([0.97, 0.92])
+
+        // Directory-prefixed search on Tab 2 routes ONLY to projA with relative prefix "sub"
+        searches.length = 0
+        const scoped = await KiloIndexing.search("hello", "projA/sub", tab2.id)
+        expect(scoped.map((r) => r.payload?.filePath)).toEqual(["projA/sub/a.ts"])
+        expect(searches).toHaveLength(1)
+        expect(path.basename(searches[0]!.dir)).toBe("projA")
+        expect(searches[0]!.prefix).toBe("sub")
+
+        // Subagent inherits Tab 1's projA scope via parentID walk
+        searches.length = 0
+        const subagentResults = await KiloIndexing.search("hello", undefined, childOfTab1.id)
+        expect(subagentResults.map((r) => r.payload?.filePath)).toEqual(["projA/sub/a.ts"])
+        expect(searches).toHaveLength(1)
+        expect(path.basename(searches[0]!.dir)).toBe("projA")
+
+        // HTTP GET /indexing/status?sessionID=... and POST /indexing/rescan?sessionID=...
+        const app = Server.Default().app
+        const headers = { "x-kilo-directory": tmp.path }
+        const httpStatus = await app.request(`/indexing/status?sessionID=${encodeURIComponent(tab2.id)}`, { headers })
+        expect(httpStatus.status).toBe(200)
+        expect(await httpStatus.json()).toMatchObject({ state: "Complete", totalFiles: 20 })
+
+        const httpRescan = await app.request(`/indexing/rescan?sessionID=${encodeURIComponent(tab2.id)}`, {
+          method: "POST",
+          headers,
+        })
+        expect(httpRescan.status).toBe(200)
+        expect(rescans).toBe(2)
+      },
+    })
+  })
+})

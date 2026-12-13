@@ -567,6 +567,13 @@ export interface IndexingStatusLoadedMessage {
   type: "indexingStatusLoaded"
   status: IndexingStatus
   projectId?: string
+  sessionID?: string
+}
+
+export interface WorkspaceSubfoldersLoadedMessage {
+  type: "workspaceSubfoldersLoaded"
+  folders: string[]
+  root: string
 }
 
 export interface IndexingSettingsLoadedMessage {
@@ -1958,6 +1965,7 @@ export type ExtensionMessage =
   | AgentManagerSettingsLoadedMessage
   | AgentManagerSettingsBranchesLoadedMessage
   | IndexingStatusLoadedMessage
+  | WorkspaceSubfoldersLoadedMessage
   | IndexingSettingsLoadedMessage
   | ChatSettingsLoadedMessage
   | KiloEmbeddingModelsLoadedMessage

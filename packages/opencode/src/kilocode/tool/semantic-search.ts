@@ -59,7 +59,7 @@ export const SemanticSearchTool = Tool.define(
 
         const prefix = normalizeSearchPath(params.path)
         const root = normalizePath(Instance.directory)
-        const matches = yield* Effect.promise(() => KiloIndexing.search(params.query, prefix))
+        const matches = yield* Effect.promise(() => KiloIndexing.search(params.query, prefix, ctx.sessionID))
 
         const results = matches.flatMap<SearchResult>((item) => {
           const payload = item.payload
@@ -89,7 +89,7 @@ export const SemanticSearchTool = Tool.define(
           // building, or broken. Report which, so the caller does not read this
           // as proof that no matching code exists.
           const status = yield* Effect.promise(() =>
-            KiloIndexing.current().then(
+            KiloIndexing.current(ctx.sessionID).then(
               (value) => value,
               () => undefined,
             ),

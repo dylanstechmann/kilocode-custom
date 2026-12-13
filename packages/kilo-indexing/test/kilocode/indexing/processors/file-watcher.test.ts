@@ -738,4 +738,37 @@ describe("FileWatcher subscription", () => {
     await watcher.shutdown()
     expect(backend.unsubscribed).toBe(1)
   })
+
+  test("manual watcherMode skips native file watcher subscription completely", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "watcher-manual-"))
+    const cacheDir = await mkdtemp(path.join(tmpdir(), "watcher-manual-cache-"))
+    const backend = createFakeBackend()
+    const cache = new CacheManager(cacheDir, root)
+    await cache.initialize()
+    const watcher = new FileWatcher(
+      root,
+      cache,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      backend.subscribe,
+      250,
+      "manual",
+    )
+
+    try {
+      await watcher.initialize()
+      expect(backend.subscribed).toBe(0)
+    } finally {
+      await watcher.shutdown()
+      await rm(root, { recursive: true, force: true })
+      await rm(cacheDir, { recursive: true, force: true })
+    }
+  })
 })

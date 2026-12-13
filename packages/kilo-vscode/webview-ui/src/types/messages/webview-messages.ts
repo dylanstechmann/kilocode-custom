@@ -3,7 +3,7 @@ import type { FileAttachment } from "./parts"
 import type { MessageLoadMode, SessionDollarTarget } from "./sessions"
 import type { PermissionFileDiff } from "./permissions"
 import type { ModelSelection, ProviderConfig } from "./providers"
-import type { Config } from "./config"
+import type { Config, SessionIndexingOverride } from "./config"
 import type { ModelAllocation, ReviewCommentEntry, TerminalDestination, TerminalPlacement } from "./agent-manager"
 import type { PRReviewCommentData, ReviewMessageData } from "../../../../src/shared/review-comments"
 import type { BrowserFeedbackData, BrowserReference } from "../../../../src/shared/browser-feedback"
@@ -40,6 +40,7 @@ export interface SendMessageRequest {
   contextDirectory?: string
   /** Label for a prompt Kilo composed, such as an editor code action. */
   injectedTitle?: string
+  indexingOverride?: SessionIndexingOverride | null
 }
 
 export interface ResumeSessionRequest {
@@ -171,6 +172,7 @@ export interface ImportAndSendMessage {
   commandArgs?: string
   /** Label for a prompt Kilo composed, such as an editor code action. */
   injectedTitle?: string
+  indexingOverride?: SessionIndexingOverride | null
 }
 
 export interface LoginRequest {
@@ -383,6 +385,7 @@ export interface SendCommandRequest {
   files?: FileAttachment[]
   agentManagerContext?: string
   contextDirectory?: string
+  indexingOverride?: SessionIndexingOverride | null
 }
 
 export interface RemoveSkillMessage {
@@ -619,6 +622,22 @@ export interface RequestGlobalConfigMessage {
 
 export interface RequestIndexingStatusMessage {
   type: "requestIndexingStatus"
+  sessionID?: string
+}
+
+export interface SetSessionIndexingMessage {
+  type: "setSessionIndexing"
+  sessionID: string
+  indexing: SessionIndexingOverride | null
+}
+
+export interface ListWorkspaceSubfoldersMessage {
+  type: "listWorkspaceSubfolders"
+}
+
+export interface RescanSessionIndexingMessage {
+  type: "rescanSessionIndexing"
+  sessionID?: string
 }
 
 export interface RequestIndexingSettingsMessage {
@@ -1882,6 +1901,9 @@ export type WebviewMessage =
   | RequestConfigMessage
   | RequestGlobalConfigMessage
   | RequestIndexingStatusMessage
+  | SetSessionIndexingMessage
+  | ListWorkspaceSubfoldersMessage
+  | RescanSessionIndexingMessage
   | RequestIndexingSettingsMessage
   | SetIndexingConsentMessage
   | RequestChatSettingsMessage

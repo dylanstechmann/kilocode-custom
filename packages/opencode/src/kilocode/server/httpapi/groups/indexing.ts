@@ -31,11 +31,17 @@ const IndexingConsent = Schema.Struct({
   enabled: Schema.Boolean,
 })
 
+export const IndexingSessionQuery = Schema.Struct({
+  ...WorkspaceRoutingQuery.fields,
+  sessionID: Schema.optional(Schema.String),
+})
+
 export const IndexingPaths = {
   status: `${root}/status`,
   consent: `${root}/consent`,
   models: `${root}/models`,
   warnings: `${root}/warnings`,
+  rescan: `${root}/rescan`,
 } as const
 
 export const IndexingApi = HttpApi.make("indexing")
@@ -43,23 +49,33 @@ export const IndexingApi = HttpApi.make("indexing")
     HttpApiGroup.make("indexing")
       .add(
         HttpApiEndpoint.get("status", IndexingPaths.status, {
-          query: WorkspaceRoutingQuery,
+          query: IndexingSessionQuery,
           success: described(IndexingStatusInfo, "Indexing status"),
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "indexing.status",
             summary: "Get indexing status",
-            description: "Retrieve the current code indexing status for the active project.",
+            description: "Retrieve the current code indexing status for the active project or session.",
           }),
         ),
         HttpApiEndpoint.get("warnings", IndexingPaths.warnings, {
-          query: WorkspaceRoutingQuery,
+          query: IndexingSessionQuery,
           success: described(Schema.Array(IndexingWarningInfo), "Indexing warnings"),
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "indexing.warnings",
             summary: "Get indexing warnings",
-            description: "Retrieve code indexing warnings for the active project.",
+            description: "Retrieve code indexing warnings for the active project or session.",
+          }),
+        ),
+        HttpApiEndpoint.post("rescan", IndexingPaths.rescan, {
+          query: IndexingSessionQuery,
+          success: described(IndexingStatusInfo, "Indexing status"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "indexing.rescan",
+            summary: "Trigger indexing rescan",
+            description: "Trigger an incremental rescan for the active project or session.",
           }),
         ),
       )

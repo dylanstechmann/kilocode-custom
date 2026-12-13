@@ -36,7 +36,15 @@ export function mergeScopedConfig(target: Config, source: Partial<Config>): Conf
 }
 
 function indexingNull(path: readonly string[]) {
-  return path.length === 2 && path[0] === "indexing" && (path[1] === "model" || path[1] === "dimension")
+  return (
+    path.length === 2 &&
+    path[0] === "indexing" &&
+    (path[1] === "model" ||
+      path[1] === "dimension" ||
+      path[1] === "includePaths" ||
+      path[1] === "watcherDebounceMs" ||
+      path[1] === "watcherMode")
+  )
 }
 
 export function configUnsetPaths(value: unknown, prefix: string[] = []): string[][] {

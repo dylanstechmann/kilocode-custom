@@ -1,5 +1,6 @@
 import { createContext, useContext, createMemo, createSignal, onCleanup, createEffect } from "solid-js"
 import type { ParentComponent, Accessor } from "solid-js"
+import { createStore } from "solid-js/store"
 import { useVSCode } from "./vscode"
 import type { ExtensionMessage, IndexingStatus } from "../types/messages"
 import { applyIndexingStatusMessage, formatIndexingLabel, indexingTone } from "./indexing-utils"
@@ -7,9 +8,15 @@ import { useConfig } from "./config"
 
 interface IndexingContextValue {
   status: Accessor<IndexingStatus>
+  statusFor: (sessionID?: string) => IndexingStatus
   loading: Accessor<boolean>
   label: Accessor<string>
   tone: Accessor<"muted" | "warning" | "success" | "error">
+  subfolders: Accessor<string[]>
+  workspaceRoot: Accessor<string>
+  refreshSubfolders: () => void
+  requestStatus: (sessionID?: string) => void
+  rescan: (sessionID?: string) => void
 }
 
 const initial: IndexingStatus = {
@@ -28,14 +35,31 @@ export const IndexingProvider: ParentComponent = (props) => {
   const vscode = useVSCode()
   const { features, settings } = useConfig()
   const [status, setStatus] = createSignal<IndexingStatus>(initial)
+  const [sessionStatuses, setSessionStatuses] = createStore<Record<string, IndexingStatus>>({})
   const [loading, setLoading] = createSignal(true)
+  const [subfolders, setSubfolders] = createSignal<string[]>([])
+  const [workspaceRoot, setWorkspaceRoot] = createSignal("")
+  let activeRequestedSessionID: string | undefined
 
   const unsubscribe = vscode.onMessage((message: ExtensionMessage) => {
+    if (message.type === "workspaceSubfoldersLoaded") {
+      setSubfolders(message.folders)
+      setWorkspaceRoot(message.root)
+      return
+    }
     if (
       message.type === "indexingStatusLoaded" &&
       message.projectId &&
       message.projectId !== settings()["indexing.projectId"]
     ) {
+      return
+    }
+    if (message.type === "indexingStatusLoaded" && message.sessionID) {
+      setSessionStatuses(message.sessionID, message.status)
+      if (!activeRequestedSessionID || activeRequestedSessionID === message.sessionID) {
+        setStatus(message.status)
+        setLoading(false)
+      }
       return
     }
     applyIndexingStatusMessage(message, setStatus, setLoading)
@@ -69,11 +93,36 @@ export const IndexingProvider: ParentComponent = (props) => {
     onCleanup(() => clearInterval(retryTimer))
   })
 
+  const refreshSubfolders = () => {
+    vscode.postMessage({ type: "listWorkspaceSubfolders" })
+  }
+
+  const requestStatus = (sessionID?: string) => {
+    if (!features().indexing) return
+    activeRequestedSessionID = sessionID
+    vscode.postMessage({ type: "requestIndexingStatus", ...(sessionID ? { sessionID } : {}) })
+  }
+
+  const rescan = (sessionID?: string) => {
+    vscode.postMessage({ type: "rescanSessionIndexing", ...(sessionID ? { sessionID } : {}) })
+  }
+
+  const statusFor = (sessionID?: string): IndexingStatus => {
+    if (sessionID && sessionStatuses[sessionID]) return sessionStatuses[sessionID]
+    return status()
+  }
+
   const value: IndexingContextValue = {
     status,
+    statusFor,
     loading,
     label: createMemo(() => formatIndexingLabel(status())),
     tone: createMemo(() => indexingTone(status())),
+    subfolders,
+    workspaceRoot,
+    refreshSubfolders,
+    requestStatus,
+    rescan,
   }
 
   return <IndexingContext.Provider value={value}>{props.children}</IndexingContext.Provider>

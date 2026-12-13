@@ -1,12 +1,50 @@
 import { Schema } from "effect"
 import z from "zod"
 import type { IndexingConfigInput } from "./indexing/config-manager"
-import { DEFAULT_VECTOR_STORE } from "./indexing/constants"
+import {
+  DEFAULT_VECTOR_STORE,
+  MAX_WATCHER_DEBOUNCE_MS,
+  MIN_WATCHER_DEBOUNCE_MS,
+} from "./indexing/constants"
 import type { EmbedderProvider } from "./indexing/interfaces/manager"
 import { FILE_EXTENSION_PATTERN, normalizeFileExtensions } from "./file-extensions"
 
-export { DEFAULT_VECTOR_STORE } from "./indexing/constants"
+export {
+  DEFAULT_VECTOR_STORE,
+  DEFAULT_WATCHER_DEBOUNCE_MS,
+  MAX_WATCHER_DEBOUNCE_MS,
+  MIN_WATCHER_DEBOUNCE_MS,
+  type IndexingWatcherMode,
+} from "./indexing/constants"
 export { isFileExtension, normalizeFileExtensions, parseFileExtensions } from "./file-extensions"
+
+/**
+ * Normalizes workspace-relative subfolder paths for scoped indexing.
+ * Rejects absolute paths and `..` escapes, deduplicates, collapses nested
+ * children already covered by an ancestor entry, and sorts deterministically.
+ */
+export function normalizeIncludePaths(paths?: readonly string[] | null): string[] | undefined {
+  if (!paths || paths.length === 0) return undefined
+  const unique = new Set<string>()
+  for (const raw of paths) {
+    if (typeof raw !== "string") continue
+    const posix = raw.trim().replaceAll("\\", "/")
+    if (!posix) continue
+    if (posix.startsWith("/") || /^[A-Za-z]:/.test(posix)) continue
+    const segments = posix.split("/").filter((seg) => seg.length > 0 && seg !== ".")
+    if (segments.length === 0) continue
+    if (segments.some((seg) => seg === "..")) continue
+    unique.add(segments.join("/"))
+  }
+  if (unique.size === 0) return undefined
+  const sorted = [...unique].sort((a, b) => a.localeCompare(b))
+  const collapsed: string[] = []
+  for (const item of sorted) {
+    if (collapsed.some((parent) => item === parent || item.startsWith(`${parent}/`))) continue
+    collapsed.push(item)
+  }
+  return collapsed.length > 0 ? collapsed : undefined
+}
 
 const providers = [
   "kilo",
@@ -21,6 +59,7 @@ const providers = [
   "voyage",
 ] as const satisfies readonly EmbedderProvider[]
 const stores = ["lancedb", "qdrant"] as const
+const watcherModes = ["live", "manual"] as const
 
 export const IndexingConfig = z
   .object({
@@ -135,6 +174,24 @@ export const IndexingConfig = z
       .min(1)
       .optional()
       .describe("File extension allowlist for codebase indexing (uses built-in defaults if omitted)"),
+    includePaths: z
+      .array(z.string().trim().min(1))
+      .nullable()
+      .optional()
+      .describe("Workspace-relative subfolder paths to index (indexes whole workspace if omitted or empty)"),
+    watcherDebounceMs: z
+      .number()
+      .int()
+      .min(MIN_WATCHER_DEBOUNCE_MS)
+      .max(MAX_WATCHER_DEBOUNCE_MS)
+      .nullable()
+      .optional()
+      .describe("Debounce delay in milliseconds for incremental file-watcher updates (default: 1500)"),
+    watcherMode: z
+      .enum(watcherModes)
+      .nullable()
+      .optional()
+      .describe("File watcher mode: 'live' watches changes automatically; 'manual' only scans on demand"),
   })
   .strict()
   .meta({ ref: "IndexingConfig" })
@@ -143,7 +200,12 @@ export type IndexingConfig = z.infer<typeof IndexingConfig>
 
 const Provider = Schema.Literals(providers)
 const Store = Schema.Literals(stores)
+const WatcherMode = Schema.Literals(watcherModes)
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0))
+const WatcherDebounce = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(MIN_WATCHER_DEBOUNCE_MS),
+  Schema.isLessThanOrEqualTo(MAX_WATCHER_DEBOUNCE_MS),
+)
 const Score = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(1))
 
 export const IndexingSchema = Schema.Struct({
@@ -243,6 +305,15 @@ export const IndexingSchema = Schema.Struct({
   ).annotate({
     description: "File extension allowlist for codebase indexing (uses built-in defaults if omitted)",
   }),
+  includePaths: Schema.optional(Schema.NullOr(Schema.mutable(Schema.Array(Schema.String)))).annotate({
+    description: "Workspace-relative subfolder paths to index (indexes whole workspace if omitted or empty)",
+  }),
+  watcherDebounceMs: Schema.optional(Schema.NullOr(WatcherDebounce)).annotate({
+    description: "Debounce delay in milliseconds for incremental file-watcher updates (default: 1500)",
+  }),
+  watcherMode: Schema.optional(Schema.NullOr(WatcherMode)).annotate({
+    description: "File watcher mode: 'live' watches changes automatically; 'manual' only scans on demand",
+  }),
 }).annotate({
   identifier: "IndexingConfig",
   description: "Codebase indexing configuration",
@@ -265,6 +336,9 @@ export function toIndexingConfigInput(cfg: IndexingConfig | undefined): Indexing
     embeddingBatchSize: cfg?.embeddingBatchSize,
     scannerMaxBatchRetries: cfg?.scannerMaxBatchRetries,
     fileExtensions: normalizeFileExtensions(cfg?.fileExtensions),
+    includePaths: normalizeIncludePaths(cfg?.includePaths),
+    watcherDebounceMs: cfg?.watcherDebounceMs ?? undefined,
+    watcherMode: cfg?.watcherMode ?? undefined,
     kiloApiKey: cfg?.kilo?.apiKey,
     kiloBaseUrl: cfg?.kilo?.baseUrl,
     kiloOrganizationId: cfg?.kilo?.organizationId,

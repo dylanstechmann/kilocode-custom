@@ -20,6 +20,7 @@ export const Event = BusEvent.define(
   "indexing.status",
   Schema.Struct({
     status: IndexingStatusInfo,
+    targetKey: Schema.optional(Schema.String),
   }),
 )
 

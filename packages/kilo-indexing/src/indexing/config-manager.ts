@@ -1,9 +1,18 @@
 import type { EmbedderProvider } from "./interfaces/manager"
 import type { CodeIndexConfig, PreviousConfigSnapshot } from "./interfaces/config"
-import { DEFAULT_SEARCH_MIN_SCORE, DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_VECTOR_STORE } from "./constants"
+import {
+  DEFAULT_SEARCH_MIN_SCORE,
+  DEFAULT_MAX_SEARCH_RESULTS,
+  DEFAULT_VECTOR_STORE,
+  DEFAULT_WATCHER_DEBOUNCE_MS,
+  MAX_WATCHER_DEBOUNCE_MS,
+  MIN_WATCHER_DEBOUNCE_MS,
+  type IndexingWatcherMode,
+} from "./constants"
 import { getDefaultModelId, getModelDimension, getModelScoreThreshold } from "./model-registry"
 import { isEmbeddingProfileEqual, resolveEmbeddingProfile } from "./embedding-profile"
 import { resolveFileExtensions } from "./shared/supported-extensions"
+import { normalizeIncludePaths } from "../config"
 
 /**
  * Raw input fed to CodeIndexConfigManager from the host environment.
@@ -24,6 +33,9 @@ export interface IndexingConfigInput {
   embeddingBatchSize?: number
   scannerMaxBatchRetries?: number
   fileExtensions?: string[]
+  includePaths?: string[]
+  watcherDebounceMs?: number
+  watcherMode?: IndexingWatcherMode
   kiloApiKey?: string
   kiloBaseUrl?: string
   kiloOrganizationId?: string
@@ -73,6 +85,9 @@ export class CodeIndexConfigManager {
   private embeddingBatchSize?: number
   private scannerMaxBatchRetries?: number
   private fileExtensions: string[] = resolveFileExtensions(undefined)
+  private includePaths?: string[]
+  private watcherDebounceMs: number = DEFAULT_WATCHER_DEBOUNCE_MS
+  private watcherMode: IndexingWatcherMode = "live"
 
   constructor(input: IndexingConfigInput, private readonly managedKilo = false) {
     this.applyInput(input)
@@ -100,6 +115,16 @@ export class CodeIndexConfigManager {
     this.embeddingBatchSize = input.embeddingBatchSize
     this.scannerMaxBatchRetries = input.scannerMaxBatchRetries
     this.fileExtensions = resolveFileExtensions(input.fileExtensions)
+    this.includePaths = normalizeIncludePaths(input.includePaths)
+    if (typeof input.watcherDebounceMs === "number" && Number.isFinite(input.watcherDebounceMs)) {
+      this.watcherDebounceMs = Math.max(
+        MIN_WATCHER_DEBOUNCE_MS,
+        Math.min(MAX_WATCHER_DEBOUNCE_MS, Math.round(input.watcherDebounceMs)),
+      )
+    } else {
+      this.watcherDebounceMs = DEFAULT_WATCHER_DEBOUNCE_MS
+    }
+    this.watcherMode = input.watcherMode === "manual" ? "manual" : "live"
     this.modelId = input.modelId
 
     // Validate and set model dimension
@@ -159,6 +184,9 @@ export class CodeIndexConfigManager {
       qdrantUrl: this.qdrantUrl ?? "",
       qdrantApiKey: this.qdrantApiKey ?? "",
       fileExtensions: [...this.fileExtensions],
+      includePaths: this.includePaths ? [...this.includePaths] : undefined,
+      watcherDebounceMs: this.watcherDebounceMs,
+      watcherMode: this.watcherMode,
     }
   }
 
@@ -237,6 +265,9 @@ export class CodeIndexConfigManager {
       return true
 
     if (prev.fileExtensions.join("\0") !== this.fileExtensions.join("\0")) return true
+    if ((prev.includePaths ?? []).join("\0") !== (this.includePaths ?? []).join("\0")) return true
+    if (prev.watcherDebounceMs !== this.watcherDebounceMs) return true
+    if (prev.watcherMode !== this.watcherMode) return true
 
     if (this.hasEmbeddingProfileChanged(prevProvider, prev.modelId, prev.modelDimension)) return true
 
@@ -285,6 +316,9 @@ export class CodeIndexConfigManager {
       embeddingBatchSize: this.currentEmbeddingBatchSize,
       scannerMaxBatchRetries: this.currentScannerMaxBatchRetries,
       fileExtensions: [...this.fileExtensions],
+      includePaths: this.includePaths ? [...this.includePaths] : undefined,
+      watcherDebounceMs: this.watcherDebounceMs,
+      watcherMode: this.watcherMode,
     }
   }
 
