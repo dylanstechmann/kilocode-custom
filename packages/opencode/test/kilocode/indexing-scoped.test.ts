@@ -303,4 +303,91 @@ describe("Design 2 pooled subfolder & per-tab scoped indexing", () => {
       },
     })
   })
+
+  test("inherits provider.openrouter.options.provider.sort for OpenRouter embeddings unless specificProvider is set", async () => {
+    const received: Array<{ provider: string; specific?: string; sort?: unknown }> = []
+    IndexingWorker.override(() => ({
+      async init(input) {
+        received.push({
+          provider: input.embedderProvider,
+          specific: input.openRouterSpecificProvider,
+          sort: input.openRouterProviderSort,
+        })
+        return { state: "Complete", message: "Indexed", processedFiles: 1, totalFiles: 1, percent: 100 }
+      },
+      async search() {
+        return []
+      },
+      async dispose() {},
+    }))
+
+    await using tmpInherited = await tmpdir({
+      git: true,
+      config: {
+        plugin: ["@kilocode/kilo-indexing"],
+        provider: {
+          openrouter: {
+            options: {
+              provider: { sort: "price" },
+            },
+          },
+        },
+        indexing: {
+          enabled: true,
+          provider: "openrouter",
+          model: "openai/text-embedding-3-small",
+          vectorStore: "qdrant",
+          openrouter: { apiKey: "sk-or-test" },
+        },
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmpInherited.path
+    await provideTestInstance({
+      directory: tmpInherited.path,
+      fn: async () => {
+        const deadline = performance.now() + 2_000
+        while (performance.now() < deadline) {
+          if ((await KiloIndexing.current()).state === "Complete") break
+          await new Promise((r) => setTimeout(r, 10))
+        }
+      },
+    })
+
+    await using tmpExplicit = await tmpdir({
+      git: true,
+      config: {
+        plugin: ["@kilocode/kilo-indexing"],
+        provider: {
+          openrouter: {
+            options: {
+              provider: { sort: "price" },
+            },
+          },
+        },
+        indexing: {
+          enabled: true,
+          provider: "openrouter",
+          model: "openai/text-embedding-3-small",
+          vectorStore: "qdrant",
+          openrouter: { apiKey: "sk-or-test", specificProvider: "deepinfra" },
+        },
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmpExplicit.path
+    await provideTestInstance({
+      directory: tmpExplicit.path,
+      fn: async () => {
+        const deadline = performance.now() + 2_000
+        while (performance.now() < deadline) {
+          if ((await KiloIndexing.current()).state === "Complete") break
+          await new Promise((r) => setTimeout(r, 10))
+        }
+      },
+    })
+
+    expect(received).toEqual([
+      { provider: "openrouter", specific: undefined, sort: "price" },
+      { provider: "openrouter", specific: "deepinfra", sort: undefined },
+    ])
+  })
 })
