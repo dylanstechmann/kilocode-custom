@@ -1,5 +1,6 @@
 import type { EmbedderProvider } from "./manager"
 import type { IndexingWatcherMode } from "../constants"
+import type { OpenRouterProviderSort } from "../embedders/openrouter"
 
 export type ManagedEmbedding = (body: string, validationTimeoutMs?: number) => Promise<Response>
 export type EmbeddingTransport = { managed: ManagedEmbedding } | { beforeEmbedding(): Promise<void> }
@@ -26,7 +27,7 @@ export interface CodeIndexConfig {
   mistralOptions?: { apiKey: string }
   vercelAiGatewayOptions?: { apiKey: string }
   bedrockOptions?: { region: string; profile?: string }
-  openRouterOptions?: { apiKey: string; specificProvider?: string }
+  openRouterOptions?: { apiKey: string; specificProvider?: string; providerSort?: OpenRouterProviderSort }
   voyageOptions?: { apiKey: string }
   qdrantUrl?: string
   qdrantApiKey?: string
@@ -62,6 +63,7 @@ export type PreviousConfigSnapshot = {
   bedrockProfile?: string
   openRouterApiKey?: string
   openRouterSpecificProvider?: string
+  openRouterProviderSort?: string
   voyageApiKey?: string
   qdrantUrl?: string
   qdrantApiKey?: string

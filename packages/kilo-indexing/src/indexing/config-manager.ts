@@ -1,5 +1,6 @@
 import type { EmbedderProvider } from "./interfaces/manager"
 import type { CodeIndexConfig, PreviousConfigSnapshot } from "./interfaces/config"
+import type { OpenRouterProviderSort } from "./embedders/openrouter"
 import {
   DEFAULT_SEARCH_MIN_SCORE,
   DEFAULT_MAX_SEARCH_RESULTS,
@@ -50,6 +51,7 @@ export interface IndexingConfigInput {
   bedrockProfile?: string
   openRouterApiKey?: string
   openRouterSpecificProvider?: string
+  openRouterProviderSort?: OpenRouterProviderSort
   voyageApiKey?: string
 }
 
@@ -76,7 +78,7 @@ export class CodeIndexConfigManager {
   private mistralOptions?: { apiKey: string }
   private vercelAiGatewayOptions?: { apiKey: string }
   private bedrockOptions?: { region: string; profile?: string }
-  private openRouterOptions?: { apiKey: string; specificProvider?: string }
+  private openRouterOptions?: { apiKey: string; specificProvider?: string; providerSort?: OpenRouterProviderSort }
   private voyageOptions?: { apiKey: string }
   private qdrantUrl?: string = "http://localhost:6333"
   private qdrantApiKey?: string
@@ -152,7 +154,11 @@ export class CodeIndexConfigManager {
       ? { region: input.bedrockRegion, profile: input.bedrockProfile }
       : undefined
     this.openRouterOptions = input.openRouterApiKey
-      ? { apiKey: input.openRouterApiKey, specificProvider: input.openRouterSpecificProvider }
+      ? {
+          apiKey: input.openRouterApiKey,
+          specificProvider: input.openRouterSpecificProvider,
+          providerSort: input.openRouterProviderSort,
+        }
       : undefined
     this.voyageOptions = input.voyageApiKey ? { apiKey: input.voyageApiKey } : undefined
   }
@@ -180,6 +186,9 @@ export class CodeIndexConfigManager {
       bedrockProfile: this.bedrockOptions?.profile ?? "",
       openRouterApiKey: this.openRouterOptions?.apiKey ?? "",
       openRouterSpecificProvider: this.openRouterOptions?.specificProvider ?? "",
+      openRouterProviderSort: this.openRouterOptions?.providerSort
+        ? JSON.stringify(this.openRouterOptions.providerSort)
+        : "",
       voyageApiKey: this.voyageOptions?.apiKey ?? "",
       qdrantUrl: this.qdrantUrl ?? "",
       qdrantApiKey: this.qdrantApiKey ?? "",
@@ -258,6 +267,10 @@ export class CodeIndexConfigManager {
       return true
     if ((prev.openRouterApiKey ?? "") !== (this.openRouterOptions?.apiKey ?? "")) return true
     if ((prev.openRouterSpecificProvider ?? "") !== (this.openRouterOptions?.specificProvider ?? "")) return true
+    const currentOpenRouterSort = this.openRouterOptions?.providerSort
+      ? JSON.stringify(this.openRouterOptions.providerSort)
+      : ""
+    if ((prev.openRouterProviderSort ?? "") !== currentOpenRouterSort) return true
     if ((prev.voyageApiKey ?? "") !== (this.voyageOptions?.apiKey ?? "")) return true
 
     // Qdrant connection changes

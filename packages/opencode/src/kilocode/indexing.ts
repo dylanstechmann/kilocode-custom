@@ -6,6 +6,7 @@ import {
   KILO_INDEXING_FEATURE,
   type IndexingConfigInput,
   type IndexingTelemetryEvent,
+  type OpenRouterProviderSort,
   type VectorStoreSearchResult,
 } from "@kilocode/kilo-indexing/engine"
 import { EmbeddingProblem } from "@kilocode/kilo-indexing/embedding-problem"
@@ -334,6 +335,20 @@ function trackTelemetry(event: IndexingTelemetryEvent, permit: TelemetryScope): 
   )
 }
 
+function extractOpenRouterProviderSort(cfg?: Config.Info, globalCfg?: Config.Info): OpenRouterProviderSort | undefined {
+  const raw =
+    (cfg?.provider?.openrouter?.options?.provider as Record<string, unknown> | null | undefined)?.sort ??
+    (globalCfg?.provider?.openrouter?.options?.provider as Record<string, unknown> | null | undefined)?.sort
+  if (raw === "price" || raw === "throughput" || raw === "latency") return raw
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>
+    const by = obj.by === "price" || obj.by === "throughput" || obj.by === "latency" ? obj.by : undefined
+    const partition = obj.partition === "model" || obj.partition === "none" ? obj.partition : undefined
+    if (by || partition) return { ...(by ? { by } : {}), ...(partition ? { partition } : {}) }
+  }
+  return undefined
+}
+
 export namespace KiloIndexing {
   export const Status = IndexingStatus
   export type Status = z.infer<typeof Status>
@@ -626,6 +641,7 @@ export namespace KiloIndexing {
       searchMaxResults: r.searchMaxResults ?? null,
       embeddingBatchSize: r.embeddingBatchSize ?? null,
       scannerMaxBatchRetries: r.scannerMaxBatchRetries ?? null,
+      openRouterProviderSort: r.openRouterProviderSort ?? null,
       providerAuth: providerFingerprint(r, input.managed),
     })
   }
@@ -659,7 +675,14 @@ export namespace KiloIndexing {
       { ...merged, enabled: platform === "vscode" ? true : merged.enabled },
       global,
     )
-    const resolved = enrichKilo(indexingConfig, auth)
+    const inheritedSort =
+      indexingConfig.embedderProvider === "openrouter" && !indexingConfig.openRouterSpecificProvider
+        ? extractOpenRouterProviderSort(startup.cfg, startup.globalConfig)
+        : undefined
+    const resolved = enrichKilo(
+      inheritedSort ? { ...indexingConfig, openRouterProviderSort: inheritedSort } : indexingConfig,
+      auth,
+    )
     const managed = Boolean(resolved.enabled && auth.managed && resolved.embedderProvider === "kilo")
     const effectiveBaseline = unitBaseline !== undefined ? unitBaseline || undefined : startup.baseline
     const fingerprint = computeFingerprint({

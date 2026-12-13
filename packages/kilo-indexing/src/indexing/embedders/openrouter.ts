@@ -26,6 +26,15 @@ const log = Log.create({ service: "embedder-openrouter" })
 // Default provider name when no specific provider is selected
 export const OPENROUTER_DEFAULT_PROVIDER_NAME = "[default]"
 
+export type OpenRouterProviderSort =
+  | "price"
+  | "throughput"
+  | "latency"
+  | {
+      by?: "price" | "throughput" | "latency"
+      partition?: "model" | "none"
+    }
+
 interface EmbeddingItem {
   embedding: string | number[]
   [key: string]: any
@@ -53,6 +62,7 @@ export class OpenRouterEmbedder implements IEmbedder {
   private readonly baseUrl: string = "https://openrouter.ai/api/v1"
   private readonly specificProvider?: string
   private readonly dimensions?: number
+  private readonly providerSort?: OpenRouterProviderSort
 
   // Global rate limiting state shared across all instances
   private static globalRateLimitState = createRateLimitState()
@@ -71,6 +81,7 @@ export class OpenRouterEmbedder implements IEmbedder {
     maxItemTokens?: number,
     specificProvider?: string,
     dimensions?: number,
+    providerSort?: OpenRouterProviderSort,
   ) {
     if (!apiKey) {
       throw new Error("API key is required for OpenRouter embedder")
@@ -94,6 +105,21 @@ export class OpenRouterEmbedder implements IEmbedder {
     this.defaultModelId = modelId || getDefaultModelId("openrouter")
     this.maxItemTokens = maxItemTokens || MAX_ITEM_TOKENS
     this.dimensions = dimensions
+    this.providerSort = providerSort
+  }
+
+  private providerRouting(): Record<string, unknown> | undefined {
+    if (this.specificProvider) {
+      return {
+        order: [this.specificProvider],
+        only: [this.specificProvider],
+        allow_fallbacks: false,
+      }
+    }
+    if (this.providerSort) {
+      return { sort: this.providerSort }
+    }
+    return undefined
   }
 
   /**
@@ -149,13 +175,10 @@ export class OpenRouterEmbedder implements IEmbedder {
           requestParams.dimensions = this.dimensions
         }
 
-        // Add provider routing if a specific provider is set
-        if (this.specificProvider) {
-          requestParams.provider = {
-            order: [this.specificProvider],
-            only: [this.specificProvider],
-            allow_fallbacks: false,
-          }
+        // Add provider routing if a specific provider or inherited provider sort is set
+        const providerRouting = this.providerRouting()
+        if (providerRouting) {
+          requestParams.provider = providerRouting
         }
 
         const response = (await this.embeddingsClient.embeddings.create(requestParams)) as OpenRouterEmbeddingResponse
@@ -234,13 +257,10 @@ export class OpenRouterEmbedder implements IEmbedder {
           requestParams.dimensions = this.dimensions
         }
 
-        // Add provider routing if a specific provider is set
-        if (this.specificProvider) {
-          requestParams.provider = {
-            order: [this.specificProvider],
-            only: [this.specificProvider],
-            allow_fallbacks: false,
-          }
+        // Add provider routing if a specific provider or inherited provider sort is set
+        const providerRouting = this.providerRouting()
+        if (providerRouting) {
+          requestParams.provider = providerRouting
         }
 
         const response = (await this.embeddingsClient.embeddings.create(requestParams, {

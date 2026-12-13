@@ -1540,6 +1540,8 @@ export function options(input: {
     result["usage"] = {
       include: true,
     }
+    const routing = openRouterProviderRouting(input.model, input.providerOptions)
+    if (routing) result["provider"] = routing
     if (input.model.api.id.includes("gemini-3")) {
       result["reasoning"] = { effort: "high" }
     }
@@ -1690,7 +1692,27 @@ export function options(input: {
   return result
 }
 
-export function smallOptions(model: Provider.Model) {
+function openRouterProviderRouting(
+  model: Provider.Model,
+  providerOptions?: Record<string, any>,
+): Record<string, unknown> | undefined {
+  if (
+    model.api.npm !== "@openrouter/ai-sdk-provider" &&
+    model.api.npm !== "@kilocode/kilo-gateway" &&
+    model.providerID !== "openrouter"
+  ) {
+    return undefined
+  }
+  const raw = providerOptions?.provider
+  if (!isPlainObject(raw)) return undefined
+  const entries = Object.entries(raw).filter(([, value]) => value !== undefined && value !== null)
+  if (entries.length === 0) return undefined
+  return Object.fromEntries(entries)
+}
+
+export function smallOptions(model: Provider.Model, providerOptions?: Record<string, any>) {
+  const routing = openRouterProviderRouting(model, providerOptions)
+  const withRouting = (opts: Record<string, any>) => (routing ? mergeDeep({ provider: routing }, opts) : opts)
   const small = Object.values(model.variants ?? {})[0] ?? {}
   if (
     model.providerID === "openai" ||
@@ -1699,25 +1721,25 @@ export function smallOptions(model: Provider.Model) {
     model.api.npm === "@ai-sdk/xai"
   ) {
     const base = { store: false }
-    return mergeDeep(base, small)
+    return withRouting(mergeDeep(base, small))
   }
   if (model.providerID === "openrouter" || model.providerID === "llmgateway") {
     if (Object.keys(small).length === 0 && model.api.id.includes("google")) {
-      return { reasoning: { enabled: false } }
+      return withRouting({ reasoning: { enabled: false } })
     }
   }
   if (model.api.npm === "@kilocode/kilo-gateway") {
     // kilocode_change
-    if (!model.capabilities.reasoning) return {} // kilocode_change - omit unsupported reasoning options
-    return { reasoning: { enabled: true } } // kilocode_change - use the model's supported default effort
+    if (!model.capabilities.reasoning) return withRouting({}) // kilocode_change - omit unsupported reasoning options
+    return withRouting({ reasoning: { enabled: true } }) // kilocode_change - use the model's supported default effort
   }
 
   if (model.providerID === "venice") {
-    if (Object.keys(small).length > 0) return small
-    return { veniceParameters: { disableThinking: true } }
+    if (Object.keys(small).length > 0) return withRouting(small)
+    return withRouting({ veniceParameters: { disableThinking: true } })
   }
 
-  return small
+  return withRouting(small)
 }
 
 // Maps model ID prefix to provider slug used in providerOptions.

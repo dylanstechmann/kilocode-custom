@@ -153,10 +153,12 @@ function recalledMemory(turn: Turn) {
 
 // --- Model resolution + invocation (host provider/`ai` -> port ModelHandle) --------------------
 
-function consolidationOptions(model: Provider.Model) {
-  if (model.api.npm === "@ai-sdk/openai-compatible") return { ...ProviderTransform.smallOptions(model), stream: false }
+function consolidationOptions(model: Provider.Model, providerOptions?: Record<string, unknown>) {
+  if (model.api.npm === "@ai-sdk/openai-compatible") {
+    return { ...ProviderTransform.smallOptions(model, providerOptions), stream: false }
+  }
   if (model.providerID === "openai" || model.api.npm === "@ai-sdk/openai") return { store: false }
-  return ProviderTransform.smallOptions(model)
+  return ProviderTransform.smallOptions(model, providerOptions)
 }
 
 function consolidationPrompt(input: { model: Provider.Model; options: Record<string, unknown>; system: string }) {
@@ -226,8 +228,8 @@ async function memoryText(input: {
   }
 }
 
-function modelOptions(model: Provider.Model, language: LanguageModelV3) {
-  const options = consolidationOptions(model)
+function modelOptions(model: Provider.Model, language: LanguageModelV3, providerOptions?: Record<string, unknown>) {
+  const options = consolidationOptions(model, providerOptions)
   // No explicit output cap: valid output is already bounded by the compact-JSON prompt, the parser's
   // 64KB guard, and the capture timeout — and some backends reject explicit caps outright.
   const temperature = ProviderTransform.temperature(model)
@@ -299,8 +301,9 @@ export namespace MemoryModel {
                 ProviderV2.ID.make(ref.providerID),
                 ModelV2.ID.make(ref.modelID),
               )
+              const provider = yield* input.provider.getProvider(source.providerID)
               const language = yield* input.provider.getLanguage(source)
-              return modelOptions(source, language)
+              return modelOptions(source, language, provider?.options)
             })
           const fallback = (reason: string) =>
             Effect.gen(function* () {

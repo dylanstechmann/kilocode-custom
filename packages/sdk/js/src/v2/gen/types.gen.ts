@@ -2449,6 +2449,56 @@ export type ProviderConfig = {
      */
     headerTimeout?: number | false
     chunkTimeout?: number
+    provider?: {
+      /**
+       * Sort OpenRouter providers by price, throughput, or latency
+       */
+      sort?:
+        | "price"
+        | "throughput"
+        | "latency"
+        | {
+            by?: "price" | "throughput" | "latency"
+            partition?: "model" | "none"
+          }
+      order?: Array<string>
+      only?: Array<string>
+      ignore?: Array<string>
+      allow_fallbacks?: boolean
+      require_parameters?: boolean
+      data_collection?: "allow" | "deny"
+      zdr?: boolean
+      quantizations?: Array<"int4" | "int8" | "fp4" | "fp6" | "fp8" | "fp16" | "bf16" | "fp32" | "unknown">
+      /**
+       * Preferred minimum throughput in tokens per second (number or percentile thresholds)
+       */
+      preferred_min_throughput?:
+        | number
+        | {
+            p50?: number
+            p75?: number
+            p90?: number
+            p99?: number
+          }
+      /**
+       * Preferred maximum latency (TTFT) in seconds (number or percentile thresholds)
+       */
+      preferred_max_latency?:
+        | number
+        | {
+            p50?: number
+            p75?: number
+            p90?: number
+            p99?: number
+          }
+      max_price?: {
+        prompt?: number | string
+        completion?: number | string
+        image?: number | string
+        audio?: number | string
+        request?: number | string
+      }
+    }
     [key: string]: unknown
   }
   models?: {

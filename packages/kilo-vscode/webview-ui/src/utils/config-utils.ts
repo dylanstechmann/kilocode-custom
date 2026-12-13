@@ -63,8 +63,9 @@ export function pruneConfigSet(value: unknown, prefix: string[] = []): unknown {
     Object.entries(value).flatMap(([key, item]) => {
       const path = [...prefix, key]
       if (item === undefined || (item === null && !indexingNull(path))) return []
+      const hadEntries = isRecord(item) && Object.keys(item).length > 0
       const next = pruneConfigSet(item, path)
-      if (path[0] === "indexing" && isRecord(next) && Object.keys(next).length === 0) return []
+      if ((path[0] === "indexing" || hadEntries) && isRecord(next) && Object.keys(next).length === 0) return []
       return [[key, next]]
     }),
   )

@@ -18,6 +18,7 @@ export interface OpenRouterOptions {
   readonly usage?: boolean | Record<string, unknown>
   readonly reasoning?: Record<string, unknown>
   readonly promptCacheKey?: string
+  readonly provider?: Record<string, unknown>
 }
 
 export type OpenRouterProviderOptionsInput = ProviderOptions & {
@@ -63,6 +64,9 @@ const bodyOptions = (input: unknown) => {
         : {}),
     ...(isRecord(openrouter.reasoning) ? { reasoning: openrouter.reasoning } : {}),
     ...(typeof openrouter.promptCacheKey === "string" ? { prompt_cache_key: openrouter.promptCacheKey } : {}),
+    ...(isRecord(openrouter.provider) && Object.keys(openrouter.provider).length > 0
+      ? { provider: openrouter.provider }
+      : {}),
   }
 }
 

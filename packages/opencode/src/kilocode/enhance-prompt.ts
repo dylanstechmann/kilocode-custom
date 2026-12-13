@@ -37,8 +37,9 @@ export async function enhancePrompt(text: string): Promise<string> {
       Effect.gen(function* () {
         const ref = yield* svc.defaultModel()
         const model = (yield* svc.getSmallModel(ref.providerID)) ?? (yield* svc.getModel(ref.providerID, ref.modelID))
+        const provider = yield* svc.getProvider(model.providerID)
         const language = yield* svc.getLanguage(model)
-        return { model, language }
+        return { model, provider, language }
       }),
     ),
   )
@@ -48,7 +49,7 @@ export async function enhancePrompt(text: string): Promise<string> {
     temperature: resolved.model.capabilities.temperature ? 0.7 : undefined,
     providerOptions: ProviderTransform.providerOptions(
       resolved.model,
-      mergeDeep(ProviderTransform.smallOptions(resolved.model), resolved.model.options),
+      mergeDeep(ProviderTransform.smallOptions(resolved.model, resolved.provider?.options), resolved.model.options),
     ),
     maxRetries: 3,
     system: INSTRUCTION,
