@@ -28,6 +28,13 @@ const OpenRouterQuantization = Schema.Literals([
   "unknown",
 ])
 
+const OpenRouterPercentileThresholds = Schema.Struct({
+  p50: Schema.optional(Schema.Finite),
+  p75: Schema.optional(Schema.Finite),
+  p90: Schema.optional(Schema.Finite),
+  p99: Schema.optional(Schema.Finite),
+})
+
 export const OpenRouterProviderRouting = Schema.StructWithRest(
   Schema.Struct({
     sort: Schema.optional(Schema.NullOr(OpenRouterProviderSort)).annotate({
@@ -57,11 +64,15 @@ export const OpenRouterProviderRouting = Schema.StructWithRest(
     quantizations: Schema.optional(Schema.NullOr(Schema.mutable(Schema.Array(OpenRouterQuantization)))).annotate({
       description: "Filter providers by model quantization levels",
     }),
-    preferred_min_throughput: Schema.optional(Schema.NullOr(Schema.Finite)).annotate({
-      description: "Preferred minimum throughput in tokens per second",
+    preferred_min_throughput: Schema.optional(
+      Schema.NullOr(Schema.Union([Schema.Finite, OpenRouterPercentileThresholds])),
+    ).annotate({
+      description: "Preferred minimum throughput in tokens per second (number or percentile thresholds)",
     }),
-    preferred_max_latency: Schema.optional(Schema.NullOr(Schema.Finite)).annotate({
-      description: "Preferred maximum latency (TTFT) in seconds",
+    preferred_max_latency: Schema.optional(
+      Schema.NullOr(Schema.Union([Schema.Finite, OpenRouterPercentileThresholds])),
+    ).annotate({
+      description: "Preferred maximum latency (TTFT) in seconds (number or percentile thresholds)",
     }),
     max_price: Schema.optional(
       Schema.NullOr(

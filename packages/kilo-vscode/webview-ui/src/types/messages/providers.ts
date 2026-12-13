@@ -73,6 +73,13 @@ export type OpenRouterProviderSort =
 
 export type OpenRouterQuantization = "int4" | "int8" | "fp4" | "fp6" | "fp8" | "fp16" | "bf16" | "fp32" | "unknown"
 
+export interface OpenRouterPercentileThresholds {
+  p50?: number
+  p75?: number
+  p90?: number
+  p99?: number
+}
+
 export interface OpenRouterProviderRouting {
   sort?: OpenRouterProviderSort | null
   order?: string[] | null
@@ -83,8 +90,8 @@ export interface OpenRouterProviderRouting {
   data_collection?: "allow" | "deny" | null
   zdr?: boolean | null
   quantizations?: OpenRouterQuantization[] | null
-  preferred_min_throughput?: number | null
-  preferred_max_latency?: number | null
+  preferred_min_throughput?: number | OpenRouterPercentileThresholds | null
+  preferred_max_latency?: number | OpenRouterPercentileThresholds | null
   max_price?: {
     prompt?: number | string
     completion?: number | string

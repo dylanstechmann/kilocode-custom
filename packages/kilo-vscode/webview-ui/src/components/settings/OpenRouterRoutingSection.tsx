@@ -14,7 +14,9 @@ import {
   OPENROUTER_SORT_OPTIONS,
   buildOpenRouterRoutingPatch,
   buildOpenRouterRoutingResetPatch,
+  formatThresholdInput,
   hasOpenRouterRouting,
+  isPercentileThreshold,
   parsePositiveNumber,
   parseProviderSlugList,
   readOpenRouterRouting,
@@ -47,16 +49,20 @@ const OpenRouterRoutingSection: Component = () => {
   const numberValue = (key: "preferred_min_throughput" | "preferred_max_latency") => {
     const draft = drafts()[key]
     if (draft !== undefined) return draft
-    const val = routing()[key]
-    return val === undefined || val === null ? "" : String(val)
+    return formatThresholdInput(routing()[key])
   }
 
+  const thresholdPlaceholder = (key: "preferred_min_throughput" | "preferred_max_latency", fallback: string) =>
+    isPercentileThreshold(routing()[key]) ? "Custom percentiles (JSON)" : fallback
+
   const saveList = (key: "order" | "only" | "ignore", value: string) => {
+    if (drafts()[key] === undefined) return
     save({ [key]: parseProviderSlugList(value) })
     clearDraft(key)
   }
 
   const saveNumber = (key: "preferred_min_throughput" | "preferred_max_latency", value: string) => {
+    if (drafts()[key] === undefined) return
     const parsed = parsePositiveNumber(value)
     if (parsed !== undefined) save({ [key]: parsed })
     clearDraft(key)
@@ -230,7 +236,7 @@ const OpenRouterRoutingSection: Component = () => {
             <div style={{ display: "grid", "grid-template-columns": "1fr 1fr", gap: "8px" }}>
               <TextField
                 label="Min Throughput (tok/s)"
-                placeholder="e.g. 50"
+                placeholder={thresholdPlaceholder("preferred_min_throughput", "e.g. 50")}
                 value={numberValue("preferred_min_throughput")}
                 onInput={(e: InputEvent) =>
                   setDrafts((prev) => ({
@@ -244,7 +250,7 @@ const OpenRouterRoutingSection: Component = () => {
               />
               <TextField
                 label="Max Latency (seconds)"
-                placeholder="e.g. 2.5"
+                placeholder={thresholdPlaceholder("preferred_max_latency", "e.g. 2.5")}
                 value={numberValue("preferred_max_latency")}
                 onInput={(e: InputEvent) =>
                   setDrafts((prev) => ({

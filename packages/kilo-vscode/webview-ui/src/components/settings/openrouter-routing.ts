@@ -1,5 +1,6 @@
 import type {
   Config,
+  OpenRouterPercentileThresholds,
   OpenRouterProviderRouting,
   OpenRouterProviderSort,
   OpenRouterQuantization,
@@ -93,6 +94,14 @@ export function parsePositiveNumber(input: string): number | null | undefined {
   const num = Number(trimmed)
   if (!Number.isFinite(num) || num <= 0) return undefined
   return num
+}
+
+export function isPercentileThreshold(value: unknown): value is OpenRouterPercentileThresholds {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
+export function formatThresholdInput(value: number | OpenRouterPercentileThresholds | null | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? String(value) : ""
 }
 
 export function buildOpenRouterRoutingPatch(patch: Partial<OpenRouterProviderRouting>): Partial<Config> {

@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { mergeDeep } from "remeda"
 import { ConfigProviderV1 } from "@opencode-ai/core/v1/config/provider"
+import { KilocodeConfigWriter } from "@/kilocode/config/writer"
 import { ProviderTransform } from "@/provider/transform"
 import type { Provider } from "@/provider/provider"
+import { tmpdir } from "../fixture/fixture"
 
 function fakeModel(overrides: Record<string, any> = {}): Provider.Model {
   return {
@@ -74,10 +76,14 @@ describe("OpenRouter provider routing", () => {
       options: {
         provider: {
           sort: { by: "throughput", partition: "none" },
+          preferred_min_throughput: { p50: 50, p90: 30 },
+          preferred_max_latency: { p50: 1.5, p99: 4 },
         },
       },
     })
     expect(objectSort.options?.provider?.sort).toEqual({ by: "throughput", partition: "none" })
+    expect(objectSort.options?.provider?.preferred_min_throughput).toEqual({ p50: 50, p90: 30 })
+    expect(objectSort.options?.provider?.preferred_max_latency).toEqual({ p50: 1.5, p99: 4 })
 
     expect(() =>
       decode({
@@ -177,5 +183,58 @@ describe("OpenRouter provider routing", () => {
       provider: { sort: "price" },
     })
     expect(small.provider).toBeUndefined()
+  })
+
+  test("KilocodeConfigWriter persists and unsets OpenRouter routing including percentile thresholds cleanly", async () => {
+    await using tmp = await tmpdir()
+    const write = (input: { set?: Record<string, unknown>; unset?: string[][] }) =>
+      KilocodeConfigWriter.write({
+        directory: tmp.path,
+        worktree: tmp.path,
+        scope: "project",
+        ...input,
+      })
+
+    const saved = await write({
+      set: {
+        provider: {
+          openrouter: {
+            options: {
+              provider: {
+                sort: "price",
+                preferred_min_throughput: { p50: 50, p90: 30 },
+                preferred_max_latency: { p50: 1.5 },
+              },
+            },
+          },
+        },
+      },
+    })
+    expect(saved.ok).toBe(true)
+    if (!saved.ok) return
+    expect((saved.target.raw.provider as any)?.openrouter?.options?.provider).toEqual({
+      sort: "price",
+      preferred_min_throughput: { p50: 50, p90: 30 },
+      preferred_max_latency: { p50: 1.5 },
+    })
+
+    const clearedSort = await write({
+      set: {},
+      unset: [["provider", "openrouter", "options", "provider", "sort"]],
+    })
+    expect(clearedSort.ok).toBe(true)
+    if (!clearedSort.ok) return
+    expect((clearedSort.target.raw.provider as any)?.openrouter?.options?.provider).toEqual({
+      preferred_min_throughput: { p50: 50, p90: 30 },
+      preferred_max_latency: { p50: 1.5 },
+    })
+
+    const reset = await write({
+      set: {},
+      unset: [["provider", "openrouter", "options", "provider"]],
+    })
+    expect(reset.ok).toBe(true)
+    if (!reset.ok) return
+    expect((reset.target.raw.provider as any)?.openrouter?.options?.provider).toBeUndefined()
   })
 })

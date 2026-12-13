@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test"
 import {
   buildOpenRouterRoutingPatch,
   buildOpenRouterRoutingResetPatch,
+  formatThresholdInput,
   hasOpenRouterRouting,
+  isPercentileThreshold,
   parsePositiveNumber,
   parseProviderSlugList,
   readOpenRouterRouting,
@@ -77,8 +79,21 @@ describe("openrouter-routing settings helpers", () => {
 
     const clearSort = buildOpenRouterRoutingPatch({ sort: null })
     expect(configUnsetPaths(clearSort)).toEqual([["provider", "openrouter", "options", "provider", "sort"]])
+    expect(pruneConfigSet(clearSort)).toEqual({})
 
     const reset = buildOpenRouterRoutingResetPatch()
     expect(configUnsetPaths(reset)).toEqual([["provider", "openrouter", "options", "provider"]])
+    expect(pruneConfigSet(reset)).toEqual({})
+  })
+
+  it("handles percentile threshold objects without rendering [object Object]", () => {
+    expect(formatThresholdInput(50)).toBe("50")
+    expect(formatThresholdInput(null)).toBe("")
+    expect(formatThresholdInput(undefined)).toBe("")
+    expect(formatThresholdInput({ p50: 50, p90: 30 })).toBe("")
+    expect(isPercentileThreshold({ p50: 50 })).toBe(true)
+    expect(isPercentileThreshold(50)).toBe(false)
+    expect(isPercentileThreshold(null)).toBe(false)
+    expect(hasOpenRouterRouting({ preferred_min_throughput: { p50: 50 } })).toBe(true)
   })
 })
