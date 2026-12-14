@@ -8,6 +8,7 @@ import type { VSCodeAPI, WebviewMessage, ExtensionMessage } from "../types/messa
 import { ClipboardProvider } from "@kilocode/kilo-ui/context/clipboard"
 import { edge } from "../sidebar-position"
 import { protect } from "../utils/webview-message"
+import { plainClone } from "../utils/plain-clone"
 import { stabilize } from "../utils/webview-viewport"
 
 // Get the VS Code API (only available in webview context)
@@ -17,12 +18,17 @@ export function getVSCodeAPI(): VSCodeAPI {
   if (!vscodeApi) {
     // In VS Code webview, acquireVsCodeApi is available globally
     if (typeof acquireVsCodeApi === "function") {
-      vscodeApi = acquireVsCodeApi()
+      const raw = acquireVsCodeApi()
+      vscodeApi = {
+        postMessage: (msg) => raw.postMessage(plainClone(msg)),
+        getState: () => raw.getState(),
+        setState: (state) => raw.setState(plainClone(state)),
+      }
     } else {
       // Mock for development/testing outside VS Code
       console.warn("[Kilo New] Running outside VS Code, using mock API")
       vscodeApi = {
-        postMessage: (msg) => console.log("[Kilo New] Mock postMessage:", msg),
+        postMessage: (msg) => console.log("[Kilo New] Mock postMessage:", plainClone(msg)),
         getState: () => undefined,
         setState: () => {},
       }

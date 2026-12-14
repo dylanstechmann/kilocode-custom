@@ -77,6 +77,7 @@ import {
   type MessagePageState,
 } from "./session-utils"
 import { Identifier } from "../utils/id"
+import { plainClone } from "../utils/plain-clone"
 import { resolveModelSelection, unavailableModelToast } from "./model-selection"
 import { COMPOSER, getAgentModel, getSelected } from "./session-model-store"
 import type { SessionIndexingSelections } from "./session-indexing-state"
@@ -508,9 +509,12 @@ export const SessionProvider: ParentComponent = (props) => {
   }
 
   function pushRecent(selection: ModelSelection) {
-    const key = `${selection.providerID}/${selection.modelID}`
-    const filtered = store.recentModels.filter((r) => `${r.providerID}/${r.modelID}` !== key)
-    const updated = [selection, ...filtered].slice(0, RECENT_LIMIT)
+    const pick = { providerID: selection.providerID, modelID: selection.modelID }
+    const key = `${pick.providerID}/${pick.modelID}`
+    const filtered = store.recentModels
+      .filter((r) => `${r.providerID}/${r.modelID}` !== key)
+      .map((r) => ({ providerID: r.providerID, modelID: r.modelID }))
+    const updated = [pick, ...filtered].slice(0, RECENT_LIMIT)
     setStore("recentModels", updated)
     vscode.postMessage({ type: "persistRecents", recents: updated })
   }
@@ -2843,7 +2847,7 @@ export const SessionProvider: ParentComponent = (props) => {
     // directly rather than re-deriving mentions from the text via regex, which
     // truncates at the first space in a filename (see PromptInput's
     // setChatBoxMessage handler).
-    window.postMessage({ type: "setChatBoxMessage", text, paths, sessions, images, review, browser }, window.origin)
+    window.postMessage(plainClone({ type: "setChatBoxMessage", text, paths, sessions, images, review, browser }), window.origin)
     vscode.postMessage({ type: "revertSession", sessionID: id, messageID, partID })
   }
 

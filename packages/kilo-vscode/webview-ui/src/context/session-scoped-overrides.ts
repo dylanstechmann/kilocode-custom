@@ -7,26 +7,21 @@ import type {
   SessionUpdate,
   WebviewMessage,
 } from "../types/messages"
+import { plainClone } from "../utils/plain-clone"
 import { COMPOSER } from "./session-model-store"
 import {
   getSessionIndexing,
   getSessionIndexingRequest,
-  moveSessionIndexing,
-  setSessionIndexing as writeSessionIndexing,
   type SessionIndexingSelections,
 } from "./session-indexing-state"
 import {
   getSubagentModel,
   getSubagentRequest,
-  moveSubagentModel,
-  setSubagentModel as writeSubagentModel,
   type SubagentSelections,
 } from "./session-subagent-model"
 import {
   getTabSettings,
   getTabSettingsRequest,
-  moveTabSettings,
-  setTabSettings as writeTabSettings,
   type TabSettingsSelections,
 } from "./session-tab-settings-state"
 
@@ -49,31 +44,38 @@ export function createSessionScopedOverrides<T extends ScopedStore>(input: {
   const sessionIndexing = (sessionID?: string): SessionIndexingOverride | null =>
     getSessionIndexing(input.store.indexingSelections, input.store.sessions, scopeOf(sessionID))
 
-  const indexingRequest = (sessionID?: string) =>
-    getSessionIndexingRequest(input.store.indexingSelections, scopeOf(sessionID))
+  const indexingRequest = (sessionID?: string) => {
+    const value = getSessionIndexingRequest(input.store.indexingSelections, scopeOf(sessionID))
+    return value === undefined ? undefined : plainClone(value)
+  }
 
   const setSessionIndexing = (override: SessionIndexingOverride | null, sessionID?: string) => {
     const id = scopeOf(sessionID)
+    const next = override === null ? null : plainClone(override)
     input.setStore(
-      "indexingSelections" as never,
-      writeSessionIndexing(input.store.indexingSelections, id, override) as never,
+      produce((s) => {
+        s.indexingSelections[id] = next
+      }),
     )
     if (input.isDraftScope(id) || id.startsWith("cloud:")) return
-    input.postMessage({ type: "setSessionIndexing", sessionID: id, indexing: override })
+    input.postMessage({ type: "setSessionIndexing", sessionID: id, indexing: next })
   }
 
   const subagentModel = (sessionID?: string): ModelSelection | null =>
     getSubagentModel(input.store.subagentSelections, input.store.sessions, scopeOf(sessionID))
 
-  const subagentRequest = (sessionID?: string) =>
-    getSubagentRequest(input.store.subagentSelections, scopeOf(sessionID))
+  const subagentRequest = (sessionID?: string) => {
+    const value = getSubagentRequest(input.store.subagentSelections, scopeOf(sessionID))
+    return value === undefined ? undefined : plainClone(value)
+  }
 
   const selectSubagentModel = (providerID: string, modelID: string, sessionID?: string) => {
     const id = scopeOf(sessionID)
     const model = providerID && modelID ? { providerID, modelID } : null
     input.setStore(
-      "subagentSelections" as never,
-      writeSubagentModel(input.store.subagentSelections, id, model) as never,
+      produce((s) => {
+        s.subagentSelections[id] = model
+      }),
     )
     if (input.isDraftScope(id) || id.startsWith("cloud:")) return
     input.postMessage({ type: "setSessionSubagentModel", sessionID: id, model })
@@ -82,31 +84,40 @@ export function createSessionScopedOverrides<T extends ScopedStore>(input: {
   const tabSettings = (sessionID?: string): SessionTabSettings | null =>
     getTabSettings(input.store.tabSettingsSelections, input.store.sessions, scopeOf(sessionID))
 
-  const tabSettingsRequest = (sessionID?: string) =>
-    getTabSettingsRequest(input.store.tabSettingsSelections, scopeOf(sessionID))
+  const tabSettingsRequest = (sessionID?: string) => {
+    const value = getTabSettingsRequest(input.store.tabSettingsSelections, scopeOf(sessionID))
+    return value === undefined ? undefined : plainClone(value)
+  }
 
   const setTabSettings = (settings: SessionTabSettings | null, sessionID?: string) => {
     const id = scopeOf(sessionID)
+    const next = settings === null ? null : plainClone(settings)
     input.setStore(
-      "tabSettingsSelections" as never,
-      writeTabSettings(input.store.tabSettingsSelections, id, settings) as never,
+      produce((s) => {
+        s.tabSettingsSelections[id] = next
+      }),
     )
     if (input.isDraftScope(id) || id.startsWith("cloud:")) return
-    input.postMessage({ type: "setSessionTabSettings", sessionID: id, tabSettings: settings })
+    input.postMessage({ type: "setSessionTabSettings", sessionID: id, tabSettings: next })
   }
 
   const move = (from: string, to: string) => {
+    if (from === to) return
     input.setStore(
-      "indexingSelections" as never,
-      moveSessionIndexing(input.store.indexingSelections, from, to) as never,
-    )
-    input.setStore(
-      "subagentSelections" as never,
-      moveSubagentModel(input.store.subagentSelections, from, to) as never,
-    )
-    input.setStore(
-      "tabSettingsSelections" as never,
-      moveTabSettings(input.store.tabSettingsSelections, from, to) as never,
+      produce((s) => {
+        if (Object.prototype.hasOwnProperty.call(s.indexingSelections, from)) {
+          s.indexingSelections[to] = plainClone(s.indexingSelections[from] ?? null)
+          delete s.indexingSelections[from]
+        }
+        if (Object.prototype.hasOwnProperty.call(s.subagentSelections, from)) {
+          s.subagentSelections[to] = plainClone(s.subagentSelections[from] ?? null)
+          delete s.subagentSelections[from]
+        }
+        if (Object.prototype.hasOwnProperty.call(s.tabSettingsSelections, from)) {
+          s.tabSettingsSelections[to] = plainClone(s.tabSettingsSelections[from] ?? null)
+          delete s.tabSettingsSelections[from]
+        }
+      }),
     )
   }
 

@@ -28,7 +28,7 @@
 
 .globe-title {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--kilo-font-size-14);
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -43,7 +43,7 @@
 }
 
 .globe-storage-pill {
-  font-size: 11px;
+  font-size: var(--kilo-font-size-11);
   padding: 2px 8px;
   border-radius: 999px;
   background: var(--surface-raised-base, var(--vscode-badge-background));
@@ -57,7 +57,7 @@
   justify-content: space-between;
   gap: 8px;
   padding: 7px 14px;
-  font-size: 12px;
+  font-size: var(--kilo-font-size-12);
   color: var(--text-weak-base, var(--vscode-descriptionForeground));
   border-bottom: 1px solid var(--border-weak-base, var(--vscode-panel-border));
   flex-shrink: 0;
@@ -81,7 +81,7 @@
   gap: 8px;
   padding: 8px 12px;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: var(--kilo-font-size-12);
 }
 
 .globe-banner--info {
@@ -107,13 +107,13 @@
 
 .globe-panel-title {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--kilo-font-size-13);
   font-weight: 600;
 }
 
 .globe-panel-desc {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--kilo-font-size-12);
   color: var(--text-weak-base, var(--vscode-descriptionForeground));
 }
 
@@ -130,7 +130,7 @@
 }
 
 .globe-label {
-  font-size: 11px;
+  font-size: var(--kilo-font-size-11);
   font-weight: 500;
   color: var(--text-weak-base, var(--vscode-descriptionForeground));
 }
@@ -153,7 +153,7 @@
   gap: 5px;
   padding: 3px 8px;
   border-radius: 4px;
-  font-size: 12px;
+  font-size: var(--kilo-font-size-12);
   cursor: pointer;
   border: 1px solid var(--border-weak-base, var(--vscode-panel-border));
   background: transparent;
@@ -196,12 +196,12 @@
 }
 
 .globe-mode-title {
-  font-size: 12px;
+  font-size: var(--kilo-font-size-12);
   font-weight: 600;
 }
 
 .globe-mode-sub {
-  font-size: 11px;
+  font-size: var(--kilo-font-size-11);
   color: var(--text-weak-base, var(--vscode-descriptionForeground));
 }
 
@@ -242,13 +242,13 @@
 }
 
 .globe-card-name {
-  font-size: 13px;
+  font-size: var(--kilo-font-size-13);
   font-weight: 600;
   word-break: break-word;
 }
 
 .globe-badge {
-  font-size: 10px;
+  font-size: var(--kilo-font-size-10);
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
@@ -283,7 +283,7 @@
 }
 
 .globe-scope-pill {
-  font-size: 11px;
+  font-size: var(--kilo-font-size-11);
   padding: 2px 6px;
   border-radius: 4px;
   background: var(--background-base, var(--vscode-editor-background));
@@ -295,7 +295,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  font-size: 11px;
+  font-size: var(--kilo-font-size-11);
   color: var(--text-weak-base, var(--vscode-descriptionForeground));
 }
 
@@ -322,7 +322,7 @@
 }
 
 .globe-footer {
-  font-size: 11px;
+  font-size: var(--kilo-font-size-11);
   color: var(--text-weak-base, var(--vscode-descriptionForeground));
   word-break: break-all;
   padding-top: 4px;
@@ -332,7 +332,7 @@
 .globe-empty {
   padding: 24px 14px;
   text-align: center;
-  font-size: 12px;
+  font-size: var(--kilo-font-size-12);
   color: var(--text-weak-base, var(--vscode-descriptionForeground));
   border: 1px dashed var(--border-weak-base, var(--vscode-panel-border));
   border-radius: 8px;
