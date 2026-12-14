@@ -4,6 +4,7 @@ import { Card } from "@kilocode/kilo-ui/card"
 import { useVSCode } from "../../context/vscode"
 import { useLanguage } from "../../context/language"
 import { useConfig } from "../../context/config"
+import { useTabConfig } from "../../context/tab-config"
 import type { BrowserSettings } from "../../types/messages"
 import SettingsRow from "./SettingsRow"
 
@@ -27,6 +28,7 @@ const BrowserTab: Component = () => {
   const { postMessage, onMessage } = useVSCode()
   const { t } = useLanguage()
   const { globalConfig, projectConfig, updateGlobalConfig } = useConfig()
+  const tabConfig = useTabConfig()
 
   const [settings, setSettings] = createSignal<BrowserSettings>({
     enabled: false,
@@ -55,7 +57,7 @@ const BrowserTab: Component = () => {
     updateGlobalConfig({ web_search: checked })
   }
 
-  const overridden = () => projectConfig().web_search !== undefined
+  const overridden = () => !tabConfig?.isPerTab && projectConfig().web_search !== undefined
 
   return (
     <div style={{ display: "flex", "flex-direction": "column", gap: "16px" }}>
@@ -86,7 +88,7 @@ const BrowserTab: Component = () => {
           <SettingsRow
             title={t("settings.webTools.webSearch.enable")}
             description={t("settings.webTools.webSearch.description")}
-            tag={() => t("settings.config.scope.global")}
+            tag={tabConfig?.isPerTab ? undefined : () => t("settings.config.scope.global")}
             last={!overridden()}
           >
             <Switch checked={globalConfig().web_search ?? false} onChange={updateWebsearch} hideLabel>

@@ -32,7 +32,7 @@ import { Provider } from "@/provider/provider"
 
 import { WebSearchTool } from "./websearch"
 import { KiloToolRegistry } from "../kilocode/tool/registry" // kilocode_change
-import { mergeSessionTabConfig } from "../kilocode/session-config" // kilocode_change
+import { filterTabMcpTools, mergeSessionTabConfig } from "../kilocode/session-config" // kilocode_change
 import type { SessionIndexingOverride } from "../kilocode/session-indexing" // kilocode_change
 import { KiloCodeMode } from "../kilocode/tool/code-mode" // kilocode_change
 import { Notebook } from "@/kilocode/notebook/service" // kilocode_change
@@ -404,6 +404,7 @@ const layer = Layer.effect(
         agent: Agent.Info
         permission?: PermissionV1.Ruleset
         networkRestricted?: boolean // kilocode_change
+        tabConfig?: Partial<Config.Info> | null // kilocode_change
       },
       cfg: Config.Info,
     ) {
@@ -414,7 +415,7 @@ const layer = Layer.effect(
       if (!mode) return
       // kilocode_change end
       const ruleset = Permission.merge(input.agent.permission, input.permission ?? [])
-      const tools = Permission.visibleTools(yield* mcp.tools(), ruleset)
+      const tools = Permission.visibleTools(filterTabMcpTools(yield* mcp.tools(), input.tabConfig), ruleset) // kilocode_change
       if (Object.keys(tools).length === 0) return
       // kilocode_change start - describe the catalog with the resolved Code Mode module
       return mode.describeCatalog(tools, Object.keys(yield* mcp.clients()).map(McpCatalog.sanitize))

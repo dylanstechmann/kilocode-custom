@@ -1,6 +1,7 @@
 import { Effect } from "effect"
 import type { Config } from "@/config/config"
 import { Config as ConfigSvc } from "@/config/config"
+import { sanitize as sanitizeMcpName } from "@/kilocode/mcp/tool-id"
 import { Permission } from "@/permission"
 import { Session } from "@/session/session"
 import { SessionID } from "@/session/schema"
@@ -161,6 +162,44 @@ function mergeRecords(
 export function mergeSessionTabConfig(base: Config.Info, override: Partial<Config.Info> | null): Config.Info {
   if (!override) return base
   return mergeRecords(base as unknown as Record<string, unknown>, override as unknown as Record<string, unknown>) as unknown as Config.Info
+}
+
+/**
+ * Merge a per-tab OpenRouter `options.provider` routing patch onto the base
+ * provider routing object, stripping explicit `null` clears and returning
+ * `undefined` when cleared or empty.
+ */
+export function mergeOpenRouterRouting(
+  base: unknown,
+  patch: unknown,
+): Record<string, unknown> | undefined {
+  if (patch === null) return undefined
+  if (!isPlainRecord(patch)) return isPlainRecord(base) ? (cloneSafe(base) as Record<string, unknown>) : undefined
+  const baseObj = isPlainRecord(base) ? (cloneSafe(base) as Record<string, unknown>) : {}
+  const merged = mergeRecords(baseObj, patch)
+  return Object.keys(merged).length > 0 ? merged : undefined
+}
+
+/**
+ * Filter out MCP tools belonging to servers disabled in this tab's settings.
+ * Shared across direct MCP tool registration, Code Mode catalog description,
+ * and Code Mode execution so per-tab MCP toggles work identically in both modes.
+ */
+export function filterTabMcpTools<T>(
+  tools: Record<string, T>,
+  tabCfg: Partial<Config.Info> | null | undefined,
+): Record<string, T> {
+  if (!tabCfg?.mcp) return tools
+  const disabledPrefixes = Object.entries(tabCfg.mcp)
+    .filter(([, entry]) => entry && typeof entry === "object" && "enabled" in entry && entry.enabled === false)
+    .map(([name]) => sanitizeMcpName(name) + "_")
+  if (disabledPrefixes.length === 0) return tools
+  const out: Record<string, T> = {}
+  for (const [key, entry] of Object.entries(tools)) {
+    if (disabledPrefixes.some((prefix) => key.startsWith(prefix))) continue
+    out[key] = entry
+  }
+  return out
 }
 
 export function sessionTabPermissionRuleset(

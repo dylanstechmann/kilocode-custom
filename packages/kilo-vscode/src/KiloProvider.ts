@@ -712,7 +712,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
   private indexingTarget?: { source: string; directory: string; projectId?: string }
   private scopedIndexingRefreshTimer?: ReturnType<typeof setTimeout>
   private scopedIndexingRefreshSessionID?: string
-  private activeDraftIndexing?: { key: string; override: SessionIndexingOverride }
+  private activeDraftIndexing = new Map<string, SessionIndexingOverride>()
   private draftIndexingRefreshTimer?: ReturnType<typeof setTimeout>
   private defaultIndexingRefreshTimer?: ReturnType<typeof setTimeout>
   private slimEditMetadata = true
@@ -1804,10 +1804,26 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           this.fetchAndSendGlobalConfig().catch((e) => console.error("[Kilo New] fetchAndSendGlobalConfig failed:", e))
           break
         case "requestIndexingStatus":
-          if (message.draftKey && message.indexingOverride) {
-            this.activeDraftIndexing = { key: message.draftKey, override: message.indexingOverride }
-          } else if (message.draftKey && message.indexingOverride === null) {
-            if (this.activeDraftIndexing?.key === message.draftKey) this.activeDraftIndexing = undefined
+          if (message.draftKey) {
+            if (message.indexingOverride && message.indexingOverride.enabled === true) {
+              this.activeDraftIndexing.set(message.draftKey, message.indexingOverride)
+            } else {
+              this.activeDraftIndexing.delete(message.draftKey)
+              if (message.indexingOverride === null || message.indexingOverride?.enabled === false) {
+                this.postMessage({
+                  type: "indexingStatusLoaded",
+                  status: {
+                    state: "Disabled",
+                    message: "Indexing disabled for this tab.",
+                    processedFiles: 0,
+                    totalFiles: 0,
+                    percent: 0,
+                  },
+                  sessionID: message.draftKey,
+                })
+                break
+              }
+            }
           }
           this.fetchAndSendIndexingStatus(
             undefined,
@@ -3200,6 +3216,9 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     }
     try {
       await this.applySessionTabSettings(sessionID, this.getWorkspaceDirectory(sessionID), tabSettings)
+      if (this.currentSession?.id === sessionID && sessionIndexing(this.currentSession.metadata)?.enabled === true) {
+        void this.fetchAndSendIndexingStatus(undefined, undefined, sessionID)
+      }
     } catch (error) {
       console.error("[Kilo New] KiloProvider: Failed to set session tab settings:", error)
       this.postMessage({ type: "error", message: getErrorMessage(error) || "Failed to save tab settings" })
@@ -3217,6 +3236,20 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     }
     try {
       await this.applySessionIndexing(sessionID, this.getWorkspaceDirectory(sessionID), indexing)
+      if (indexing === null || indexing.enabled === false) {
+        this.postMessage({
+          type: "indexingStatusLoaded",
+          status: {
+            state: "Disabled",
+            message: "Indexing disabled for this tab.",
+            processedFiles: 0,
+            totalFiles: 0,
+            percent: 0,
+          },
+          ...(indexing === null ? { clearSessionID: sessionID } : { sessionID }),
+        })
+        return
+      }
       await this.fetchAndSendIndexingStatus(undefined, undefined, sessionID)
     } catch (error) {
       console.error("[Kilo New] KiloProvider: Failed to set session indexing:", error)
@@ -3310,12 +3343,13 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
   }
 
   private scheduleDraftIndexingRefresh(): void {
-    if (this.draftIndexingRefreshTimer || !this.activeDraftIndexing) return
+    if (this.draftIndexingRefreshTimer || this.activeDraftIndexing.size === 0) return
     this.draftIndexingRefreshTimer = setTimeout(() => {
       this.draftIndexingRefreshTimer = undefined
-      const draft = this.activeDraftIndexing
-      if (!draft || this.currentSession) return
-      void this.fetchAndSendIndexingStatus(undefined, undefined, undefined, draft.override, draft.key)
+      if (this.activeDraftIndexing.size === 0) return
+      for (const [key, override] of this.activeDraftIndexing.entries()) {
+        void this.fetchAndSendIndexingStatus(undefined, undefined, undefined, override, key)
+      }
     }, 250)
   }
   /**
@@ -3984,7 +4018,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     const source = this.getWorkspaceDirectory(sid ?? this.currentSession?.id)
     const dir = directory ?? source
     if (!dir) return
-    const isActiveTarget = !sessionID || sessionID === this.currentSession?.id
+    const isActiveTarget = !draftKey && (!sessionID || sessionID === this.currentSession?.id)
     const target = { source, directory: dir, projectId }
     if (isActiveTarget) this.indexingTarget = target
 
@@ -5488,13 +5522,15 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       if (sandbox) await sandbox
       const sid = resolved.sid
       const dir = resolved.dir
+      if (draftID) this.activeDraftIndexing.delete(draftID)
+      if (tabSettings !== undefined) await this.applySessionTabSettings(sid, dir, tabSettings)
+      if (subagentModel !== undefined) await this.applySubagentModel(sid, dir, subagentModel)
       if (indexingOverride !== undefined) {
         await this.applySessionIndexing(sid, dir, indexingOverride)
-        void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
+        if (indexingOverride?.enabled === true) {
+          void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
+        }
       }
-
-      if (subagentModel !== undefined) await this.applySubagentModel(sid, dir, subagentModel)
-      if (tabSettings !== undefined) await this.applySessionTabSettings(sid, dir, tabSettings)
 
       const parts: Array<TextPartInput | FilePartInput> = []
       if (files) {
@@ -5599,13 +5635,15 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       if (sandbox && !stopping) await sandbox
       const sid = resolved.sid
       const dir = resolved.dir
+      if (draftID) this.activeDraftIndexing.delete(draftID)
+      if (tabSettings !== undefined) await this.applySessionTabSettings(sid, dir, tabSettings)
+      if (subagentModel !== undefined) await this.applySubagentModel(sid, dir, subagentModel)
       if (indexingOverride !== undefined) {
         await this.applySessionIndexing(sid, dir, indexingOverride)
-        void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
+        if (indexingOverride?.enabled === true) {
+          void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
+        }
       }
-
-      if (subagentModel !== undefined) await this.applySubagentModel(sid, dir, subagentModel)
-      if (tabSettings !== undefined) await this.applySessionTabSettings(sid, dir, tabSettings)
 
       if (messageID) {
         this.connectionService.recordMessageSessionId(messageID, sid)
@@ -6778,10 +6816,11 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         // Refresh the active scoped session on any indexing event for its directory,
         // including whole-workspace overrides whose unit may emit without targetKey.
         this.scheduleScopedIndexingRefresh(active!.id)
-        return
       }
-      if (!active && this.activeDraftIndexing) {
+      if (this.activeDraftIndexing.size > 0) {
         this.scheduleDraftIndexingRefresh()
+      }
+      if (hasOverride || (!active && this.activeDraftIndexing.size > 0)) {
         return
       }
       if (props.targetKey) {

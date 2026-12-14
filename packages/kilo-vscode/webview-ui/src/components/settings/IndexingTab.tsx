@@ -150,7 +150,10 @@ const IndexingTab: Component = () => {
     return selectedPaths().filter((p) => !top.has(p))
   })
   const needsFolderBeforeEnable = createMemo(
-    () => indexing.subfolders().length > 0 && selectedPaths().length === 0 && !explicitWholeWorkspace(),
+    () =>
+      (!indexing.subfoldersLoaded() || indexing.subfolders().length > 0) &&
+      selectedPaths().length === 0 &&
+      !explicitWholeWorkspace(),
   )
 
   const effectiveStatus = createMemo<IndexingStatus>(() => {
@@ -180,13 +183,24 @@ const IndexingTab: Component = () => {
     const merged: SessionIndexingOverride = { ...(override() ?? {}), ...patch }
     const next = compactIndexingOverride(merged)
     session.setSessionIndexing(next, id)
-    if (!isRemoteSessionID(id) && next?.enabled === true) {
-      indexing.requestStatus(undefined, next, id)
+    if (!isRemoteSessionID(id)) {
+      if (next?.enabled === true) {
+        indexing.requestStatus(undefined, next, id)
+      } else {
+        indexing.requestStatus(undefined, null, id)
+      }
     }
   }
 
   const setEnabled = (nextEnabled: boolean) => {
     if (nextEnabled && needsFolderBeforeEnable()) {
+      if (!indexing.subfoldersLoaded()) {
+        indexing.refreshSubfolders()
+        setScopeGuardError(
+          "Loading workspace subfolders… select a project subfolder below (or explicitly click 'Whole Workspace') first.",
+        )
+        return
+      }
       setScopeGuardError(
         "Select at least one project subfolder below (or explicitly click 'Whole Workspace') before enabling indexing for this tab.",
       )
@@ -266,24 +280,46 @@ const IndexingTab: Component = () => {
   const selectedProvider = createMemo<ProviderId | undefined>(
     () => override()?.provider ?? baseIndexing().provider ?? (kiloAvailable() ? "kilo" : undefined),
   )
-  const effectiveModel = createMemo(() => override()?.model ?? baseIndexing().model ?? "")
-  const effectiveDimension = createMemo(() => override()?.dimension ?? baseIndexing().dimension ?? undefined)
+  const effectiveModel = createMemo(() => {
+    const o = override()
+    if (o && "model" in o) return o.model ?? ""
+    return baseIndexing().model ?? ""
+  })
+  const effectiveDimension = createMemo(() => {
+    const o = override()
+    if (o && "dimension" in o) return o.dimension ?? undefined
+    return baseIndexing().dimension ?? undefined
+  })
   const kiloValue = () => knownKiloModel(effectiveModel()) ?? kiloDefault()
   const staleKiloModel = () => selectedProvider() === "kilo" && !!effectiveModel() && !knownKiloModel(effectiveModel())
   const providers = createMemo(() =>
     allProviders.filter((item) => item.value !== "kilo" || kiloAvailable() || selectedProvider() === "kilo"),
   )
-  const vectorStore = createMemo(() => override()?.vectorStore ?? baseIndexing().vectorStore ?? DEFAULT_VECTOR_STORE)
-  const effectiveWatcherMode = createMemo<IndexingWatcherMode>(
-    () => override()?.watcherMode ?? baseIndexing().watcherMode ?? "live",
-  )
-  const effectiveOpenRouterSpecificProvider = createMemo(
-    () => override()?.openrouterSpecificProvider ?? baseIndexing().openrouter?.specificProvider ?? "",
-  )
-  const effectiveLanceDbDir = createMemo(
-    () => override()?.lancedbDirectory ?? baseIndexing().lancedb?.directory ?? "",
-  )
-  const effectiveQdrantUrl = createMemo(() => override()?.qdrantUrl ?? baseIndexing().qdrant?.url ?? "")
+  const vectorStore = createMemo(() => {
+    const o = override()
+    if (o && "vectorStore" in o) return o.vectorStore ?? DEFAULT_VECTOR_STORE
+    return baseIndexing().vectorStore ?? DEFAULT_VECTOR_STORE
+  })
+  const effectiveWatcherMode = createMemo<IndexingWatcherMode>(() => {
+    const o = override()
+    if (o && "watcherMode" in o) return o.watcherMode ?? "live"
+    return baseIndexing().watcherMode ?? "live"
+  })
+  const effectiveOpenRouterSpecificProvider = createMemo(() => {
+    const o = override()
+    if (o && "openrouterSpecificProvider" in o) return o.openrouterSpecificProvider ?? ""
+    return baseIndexing().openrouter?.specificProvider ?? ""
+  })
+  const effectiveLanceDbDir = createMemo(() => {
+    const o = override()
+    if (o && "lancedbDirectory" in o) return o.lancedbDirectory ?? ""
+    return baseIndexing().lancedb?.directory ?? ""
+  })
+  const effectiveQdrantUrl = createMemo(() => {
+    const o = override()
+    if (o && "qdrantUrl" in o) return o.qdrantUrl ?? ""
+    return baseIndexing().qdrant?.url ?? ""
+  })
 
   const saveProvider = (next: ProviderId | undefined) => {
     setModelDraft(undefined)
@@ -328,14 +364,16 @@ const IndexingTab: Component = () => {
   const tuningValue = (key: TuningKey) => {
     const draft = tuningDrafts()[key]
     if (draft !== undefined) return draft
-    const value = override()?.[key] ?? baseIndexing()[key]
+    const o = override()
+    const value = o && key in o ? o[key] : baseIndexing()[key]
     return value === undefined || value === null ? "" : String(value)
   }
 
   const extensionValue = () => {
     const draft = extensionDraft()
     if (draft !== undefined) return draft
-    const list = override()?.fileExtensions ?? baseIndexing().fileExtensions
+    const o = override()
+    const list = o && "fileExtensions" in o ? o.fileExtensions : baseIndexing().fileExtensions
     return list?.join(", ") ?? ""
   }
 
@@ -365,14 +403,18 @@ const IndexingTab: Component = () => {
   }
 
   const saveSharedCredential = (group: ProviderId | "qdrant", key: string, value: string) => {
+    const draftKey = `${group}.${key}`
+    if (!(draftKey in credentialDrafts())) return
     const current = (baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined) ?? {}
+    const trimmed = value.trim()
+    const previous = (current[key] ?? "").trim()
+    setCredentialDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== draftKey)))
+    if (trimmed === previous) return
     tabConfig?.saveSharedGlobalConfig({
       indexing: {
-        [group]: { ...current, [key]: value.trim() || undefined },
+        [group]: { ...current, [key]: trimmed ? trimmed : null },
       },
-    })
-    const draftKey = `${group}.${key}`
-    setCredentialDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== draftKey)))
+    } as Partial<import("../../types/messages").Config>)
   }
 
   const sharedCredentialSaved = createMemo(() => {
@@ -443,8 +485,12 @@ const IndexingTab: Component = () => {
               size="small"
               variant="ghost"
               onClick={() => {
+                const id = scopeId()
                 setScopeGuardError(undefined)
-                session.setSessionIndexing(null, scopeId())
+                session.setSessionIndexing(null, id)
+                if (!isRemoteSessionID(id)) {
+                  indexing.requestStatus(undefined, null, id)
+                }
               }}
             >
               Reset
@@ -620,8 +666,13 @@ const IndexingTab: Component = () => {
               value={modelDraft() ?? effectiveModel()}
               placeholder="Enter model ID"
               onInput={(e: InputEvent) => setModelDraft((e.currentTarget as HTMLInputElement).value)}
-              onBlur={(e: FocusEvent) => saveModel((e.currentTarget as HTMLInputElement).value)}
-              onChange={saveModel}
+              onBlur={(e: FocusEvent) => {
+                if (modelDraft() === undefined) return
+                saveModel((e.currentTarget as HTMLInputElement).value)
+              }}
+              onChange={(val) => {
+                setModelDraft(val)
+              }}
             />
           </SettingsRow>
         </Show>
@@ -640,9 +691,10 @@ const IndexingTab: Component = () => {
             }
             disabled={selectedProvider() === "kilo"}
             onInput={(e: InputEvent) => setDimensionDraft((e.currentTarget as HTMLInputElement).value)}
-            onBlur={(e: FocusEvent) =>
+            onBlur={(e: FocusEvent) => {
+              if (dimensionDraft() === undefined) return
               saveNumber("dimension", (e.currentTarget as HTMLInputElement).value, { integer: true, min: 1 })
-            }
+            }}
           />
         </SettingsRow>
         <Show when={selectedProvider() === "openrouter"}>
@@ -656,6 +708,7 @@ const IndexingTab: Component = () => {
               placeholder="optional"
               onInput={(e: InputEvent) => setOpenrouterProviderDraft((e.currentTarget as HTMLInputElement).value)}
               onBlur={(e: FocusEvent) => {
+                if (openrouterProviderDraft() === undefined) return
                 const value = (e.currentTarget as HTMLInputElement).value.trim()
                 setOpenrouterProviderDraft(undefined)
                 commitOverride({ openrouterSpecificProvider: value || null })
@@ -708,6 +761,7 @@ const IndexingTab: Component = () => {
                   }))
                 }
                 onBlur={(e: FocusEvent) => {
+                  if (!("lancedb.directory" in storeDrafts())) return
                   const val = (e.currentTarget as HTMLInputElement).value.trim()
                   setStoreDrafts((prev) =>
                     Object.fromEntries(Object.entries(prev).filter(([k]) => k !== "lancedb.directory")),
@@ -732,6 +786,7 @@ const IndexingTab: Component = () => {
                 }))
               }
               onBlur={(e: FocusEvent) => {
+                if (!("qdrant.url" in storeDrafts())) return
                 const val = (e.currentTarget as HTMLInputElement).value.trim()
                 setStoreDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => k !== "qdrant.url")))
                 commitOverride({ qdrantUrl: val || null })
@@ -764,7 +819,10 @@ const IndexingTab: Component = () => {
             validationState={extensionError() ? "invalid" : "valid"}
             placeholder=".php, .js, .css"
             onInput={(e: InputEvent) => setExtensionDraft((e.currentTarget as HTMLInputElement).value)}
-            onBlur={(e: FocusEvent) => saveExtensions((e.currentTarget as HTMLInputElement).value)}
+            onBlur={(e: FocusEvent) => {
+              if (extensionDraft() === undefined) return
+              saveExtensions((e.currentTarget as HTMLInputElement).value)
+            }}
           />
         </SettingsRow>
         <For each={tuning}>
@@ -781,6 +839,7 @@ const IndexingTab: Component = () => {
                   setTuningDrafts((prev) => ({ ...prev, [item.key]: (e.currentTarget as HTMLInputElement).value }))
                 }
                 onBlur={(e: FocusEvent) => {
+                  if (!(item.key in tuningDrafts())) return
                   const integer = item.key !== "searchMinScore"
                   saveNumber(item.key, (e.currentTarget as HTMLInputElement).value, {
                     integer,

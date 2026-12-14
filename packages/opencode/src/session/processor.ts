@@ -97,6 +97,7 @@ interface ProcessorContext extends Input {
   snapshot: string | undefined
   blocked: boolean
   needsCompaction: boolean
+  justCompacted: boolean // kilocode_change - suppress economic threshold ping-pong right after a summary
   compactionError: ReturnType<typeof MessageV2.ContextOverflowError.prototype.toObject> | undefined // kilocode_change
   currentText: SessionV1.TextPart | undefined
   reasoningMap: Record<string, SessionV1.ReasoningPart>
@@ -150,6 +151,7 @@ const layer = Layer.effect(
         snapshot: initialSnapshot,
         blocked: false,
         needsCompaction: false,
+        justCompacted: false, // kilocode_change
         compactionError: undefined, // kilocode_change
         currentText: undefined,
         reasoningMap: {},
@@ -789,10 +791,12 @@ const layer = Layer.effect(
               model: ctx.model,
               outputTokenMax: flags.outputTokenMax,
             }
-            if (!ctx.assistantMessage.summary && isOverflow(overflowInput)) {
+            const hardOverflow = isHardOverflow(overflowInput)
+            const thresholdOverflow = !ctx.justCompacted && isOverflow(overflowInput)
+            if (!ctx.assistantMessage.summary && (hardOverflow || thresholdOverflow)) {
               ctx.needsCompaction = true
               // kilocode_change start - only attach ContextOverflowError when hitting the hard context limit
-              if (isHardOverflow(overflowInput)) {
+              if (hardOverflow) {
                 ctx.compactionError = new MessageV2.ContextOverflowError({
                   message: "Input exceeds context window of this model",
                 }).toObject()
@@ -995,6 +999,7 @@ const layer = Layer.effect(
         if (!exists) return "stop"
         // kilocode_change end
         ctx.needsCompaction = false
+        ctx.justCompacted = streamInput.justCompacted === true // kilocode_change
         ctx.compactionError = undefined // kilocode_change
         const procTab = yield* resolveSessionTabConfig(ctx.sessionID).pipe(
           Effect.provideService(Session.Service, session),

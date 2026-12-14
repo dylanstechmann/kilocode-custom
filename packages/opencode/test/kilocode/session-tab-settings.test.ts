@@ -8,11 +8,14 @@ import { IndexingWorker } from "../../src/kilocode/indexing-worker-client"
 import { SESSION_INDEXING_METADATA_KEY } from "../../src/kilocode/session-indexing"
 import {
   SESSION_TAB_SETTINGS_METADATA_KEY,
+  filterTabMcpTools,
+  mergeOpenRouterRouting,
   mergeSessionTabConfig,
   parseSessionTabConfig,
   resolveSessionTabConfig,
   sessionTabPermissionRuleset,
 } from "../../src/kilocode/session-config"
+import { KiloSessionPrompt } from "../../src/kilocode/session/prompt"
 import { Session } from "../../src/session/session"
 import { AppRuntime } from "../../src/effect/app-runtime"
 import { InstanceRef } from "../../src/effect/instance-ref"
@@ -263,7 +266,123 @@ describe("VS Code per-tab indexing isolation without whole-workspace indexing", 
         const tab2Status = await KiloIndexing.current(tab2.id)
         expect(tab2Status.state).toBe("Disabled")
         expect(created).toHaveLength(1)
+
+        // Calling setConsent(true) then setConsent(false) (e.g. from a second tab initializing
+        // or reconnecting) MUST NOT retire or restart Tab 1's active explicit per-tab worker!
+        await KiloIndexing.setConsent(true)
+        await KiloIndexing.setConsent(false)
+        const tab1AfterConsentReset = await KiloIndexing.current(tab1.id)
+        expect(tab1AfterConsentReset.state).toBe("Complete")
+        expect(created).toHaveLength(1)
+
+        // Changing a non-storage tuning parameter (e.g. watcherDebounceMs) on Tab 1 restarts
+        // the unit cleanly so the updated fingerprint takes effect immediately.
+        await AppRuntime.runPromise(
+          Session.Service.use((svc) =>
+            svc.setMetadata({
+              sessionID: tab1.id,
+              metadata: {
+                [SESSION_INDEXING_METADATA_KEY]: {
+                  enabled: true,
+                  includePaths: ["uniStemCourseSimulators"],
+                  watcherDebounceMs: 5000,
+                },
+              },
+            }),
+          ).pipe(Effect.provideService(InstanceRef, instance)),
+        )
+        const tab1AfterTuning = await waitComplete(tab1.id)
+        expect(tab1AfterTuning.state).toBe("Complete")
+        expect(created).toHaveLength(2)
+        expect(path.basename(created[1]!)).toBe("uniStemCourseSimulators")
       },
     })
+  })
+
+  test("mergeOpenRouterRouting merges base routing, strips null clears, and handles full reset", () => {
+    const base = { sort: "price", allow_fallbacks: false, order: ["anthropic"] }
+    expect(mergeOpenRouterRouting(base, { sort: "throughput" })).toEqual({
+      sort: "throughput",
+      allow_fallbacks: false,
+      order: ["anthropic"],
+    })
+    expect(mergeOpenRouterRouting(base, { sort: null })).toEqual({
+      allow_fallbacks: false,
+      order: ["anthropic"],
+    })
+    expect(mergeOpenRouterRouting(base, null)).toBeUndefined()
+    expect(mergeOpenRouterRouting({ sort: "price" }, { sort: null })).toBeUndefined()
+  })
+
+  test("filterTabMcpTools hides disabled MCP servers (including dotted/hyphenated names) for direct and Code Mode tools", () => {
+    const allTools = {
+      "brave-search_web": { name: "web" },
+      my_dotted_tool: { name: "dotted" },
+      blender_render: { name: "render" },
+      context7_query: { name: "query" },
+    }
+    const filtered = filterTabMcpTools(allTools, {
+      mcp: {
+        "brave-search": { enabled: false },
+        "my.dotted": { enabled: false },
+        blender: { enabled: false },
+        context7: { enabled: true },
+      },
+    } as Partial<Config.Info>)
+    expect(Object.keys(filtered)).toEqual(["context7_query"])
+  })
+
+  test("subagent askPermission inherits parent tab permission overrides", async () => {
+    const observedRulesets: Array<Array<{ permission: string; action: string }>> = []
+    const parent = {
+      id: "ses_parent" as any,
+      permission: [],
+      metadata: {
+        [SESSION_TAB_SETTINGS_METADATA_KEY]: {
+          config: {
+            permission: { bash: "deny" },
+          },
+        },
+      },
+    } as any
+    const child = {
+      id: "ses_child" as any,
+      parentID: "ses_parent" as any,
+      permission: [],
+      metadata: {},
+    } as any
+    const sessions = {
+      get: (id: string) => Effect.succeed(id === "ses_parent" ? parent : child),
+    } as any
+    const agents = {
+      get: () => Effect.succeed({ name: "code", permission: [{ permission: "bash", pattern: "*", action: "allow" }] }),
+    } as any
+    const permission = {
+      ask: (req: { ruleset: Array<{ permission: string; action: string }> }) => {
+        observedRulesets.push(req.ruleset)
+        return Effect.succeed({ source: "session" as const })
+      },
+    } as any
+
+    await Effect.runPromise(
+      KiloSessionPrompt.askPermission({
+        permission,
+        agents,
+        sessions,
+        agent: { name: "code", permission: [{ permission: "bash", pattern: "*", action: "allow" }] } as any,
+        session: child,
+        request: {
+          permission: "bash",
+          patterns: ["ls"],
+          always: [],
+          metadata: {},
+          sessionID: child.id,
+        } as any,
+      }),
+    )
+
+    expect(observedRulesets).toHaveLength(1)
+    const bashRules = observedRulesets[0]!.filter((r) => r.permission === "bash")
+    expect(bashRules.at(-1)?.action).toBe("deny")
   })
 })

@@ -10,6 +10,7 @@ import {
 import { sessionToWebview } from "../../src/kilo-provider-utils"
 import { fetchOpenAIModels } from "../../src/shared/fetch-models"
 import {
+  applyIndexingOverrideToConfig,
   compactIndexingOverride,
   mergeTabSettingsPatch,
   resolveTabConfig,
@@ -184,13 +185,53 @@ describe("tab-config-utils and session-tab-settings-state", () => {
     })
   })
 
-  it("compacts indexing overrides while preserving explicit empty includePaths and enabled booleans", () => {
+  it("compacts indexing overrides while preserving explicit null clears and stripping includePaths/provider nulls", () => {
     expect(compactIndexingOverride({ enabled: true, includePaths: ["uniStemCourseSimulators"] })).toEqual({
       enabled: true,
       includePaths: ["uniStemCourseSimulators"],
     })
     expect(compactIndexingOverride({ includePaths: [] })).toEqual({ includePaths: [] })
-    expect(compactIndexingOverride({ enabled: false })).toEqual({ enabled: false })
+    expect(compactIndexingOverride({ enabled: false, includePaths: null })).toEqual({ enabled: false })
+    expect(
+      compactIndexingOverride({
+        provider: "openai-compatible",
+        model: null,
+        dimension: null,
+        openrouterSpecificProvider: null,
+        watcherDebounceMs: null,
+      }),
+    ).toEqual({
+      provider: "openai-compatible",
+      model: null,
+      dimension: null,
+      openrouterSpecificProvider: null,
+      watcherDebounceMs: null,
+    })
+    expect(compactIndexingOverride({ provider: null })).toBeNull()
+
+    const cleared = applyIndexingOverrideToConfig(
+      {
+        enabled: true,
+        provider: "openrouter",
+        model: "qwen/qwen3-embedding-8b",
+        dimension: 4096,
+        watcherDebounceMs: 1500,
+        openrouter: { specificProvider: "deepinfra" },
+      },
+      {
+        enabled: true,
+        provider: "openai-compatible",
+        model: null,
+        dimension: null,
+        watcherDebounceMs: null,
+        openrouterSpecificProvider: null,
+      },
+    )
+    expect(cleared.provider).toBe("openai-compatible")
+    expect(cleared.model).toBeUndefined()
+    expect(cleared.dimension).toBeUndefined()
+    expect(cleared.watcherDebounceMs).toBeUndefined()
+    expect(cleared.openrouter?.specificProvider).toBeUndefined()
   })
 
   it("transfers draft tab settings on session promotion", () => {
@@ -447,5 +488,161 @@ describe("KiloProvider inline per-tab settings & scoped draft indexing", () => {
     await store.set("prj-explicit", true)
     await migrateLegacyWorkspaceIndexingConsent(context as never)
     expect(store.enabled("prj-explicit")).toBe(true)
+  })
+
+  it("tracks multiple concurrent draft tabs independently without race-canceling or calling /indexing/consent", async () => {
+    const context = { globalState: { get: () => undefined, update: async () => {} } }
+    const store = indexingConsentStore(context as never)
+    store.project = async () => ({ id: "prj-ws", root: "/workspace", label: "workspace" })
+    const service = {
+      getClient: () => ({}),
+      getServerConfig: () => ({ baseUrl: "http://127.0.0.1:9999", password: "secret" }),
+      getServerInfo: () => null,
+      getConnectionError: () => null,
+      resolveEventSessionId: () => undefined,
+      onSessionAcknowledged: () => () => {},
+    }
+    const provider = new KiloProvider({} as never, service as never, context as never)
+    const posted: Array<Record<string, unknown>> = []
+    provider.postMessage = (message) => void posted.push(message as Record<string, unknown>)
+
+    let listener: ((msg: unknown) => Promise<void> | void) | undefined
+    ;(provider as unknown as { setupWebviewMessageHandler: (wv: unknown) => void }).setupWebviewMessageHandler({
+      onDidReceiveMessage: (cb: (msg: unknown) => Promise<void> | void) => {
+        listener = cb
+        return { dispose: () => {} }
+      },
+    })
+
+    const fetchCalls: Array<{ url: string; method?: string }> = []
+    const original = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      fetchCalls.push({ url: String(input), method: init?.method })
+      const url = new URL(String(input))
+      const parsed = JSON.parse(url.searchParams.get("override") ?? "{}") as { includePaths?: string[] }
+      // Add small delay so both concurrent requests overlap in flight
+      await new Promise((r) => setTimeout(r, 10))
+      return Response.json({
+        state: "Complete",
+        message: `Indexed ${parsed.includePaths?.join(",") ?? ""}`,
+        processedFiles: 5,
+        totalFiles: 5,
+        percent: 100,
+      })
+    }) as typeof fetch
+
+    try {
+      await Promise.all([
+        listener!({
+          type: "requestIndexingStatus",
+          draftKey: "sidebar-pending:draft-a",
+          indexingOverride: { enabled: true, includePaths: ["uniStemCourseSimulators"] },
+        }),
+        listener!({
+          type: "requestIndexingStatus",
+          draftKey: "sidebar-pending:draft-b",
+          indexingOverride: { enabled: true, includePaths: ["kilocode"] },
+        }),
+      ])
+      await new Promise((r) => setTimeout(r, 40))
+
+      expect(fetchCalls.every((c) => c.method === "GET" && !c.url.includes("/indexing/consent"))).toBe(true)
+      expect(posted).toContainEqual(
+        expect.objectContaining({
+          type: "indexingStatusLoaded",
+          sessionID: "sidebar-pending:draft-a",
+          status: expect.objectContaining({ message: "Indexed uniStemCourseSimulators" }),
+        }),
+      )
+      expect(posted).toContainEqual(
+        expect.objectContaining({
+          type: "indexingStatusLoaded",
+          sessionID: "sidebar-pending:draft-b",
+          status: expect.objectContaining({ message: "Indexed kilocode" }),
+        }),
+      )
+
+      // Disabling draft-a removes only draft-a and posts Disabled without hitting /indexing/consent
+      await listener!({
+        type: "requestIndexingStatus",
+        draftKey: "sidebar-pending:draft-a",
+        indexingOverride: null,
+      })
+      expect(posted).toContainEqual(
+        expect.objectContaining({
+          type: "indexingStatusLoaded",
+          sessionID: "sidebar-pending:draft-a",
+          status: expect.objectContaining({ state: "Disabled" }),
+        }),
+      )
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+
+  it("resets a session's indexing to Disabled without pushing workspace-wide consent", async () => {
+    const context = { globalState: { get: () => undefined, update: async () => {} } }
+    let storedMetadata: Record<string, unknown> = {
+      "kilo.indexing": { enabled: true, includePaths: ["uniStemCourseSimulators"] },
+    }
+    const client = {
+      session: {
+        get: async () => ({
+          data: {
+            id: "ses_reset",
+            title: "Tab 1",
+            time: { created: 1, updated: 1 },
+            metadata: storedMetadata,
+          },
+        }),
+        update: async (args: { metadata: Record<string, unknown> }) => {
+          storedMetadata = args.metadata
+          return {
+            data: {
+              id: "ses_reset",
+              title: "Tab 1",
+              time: { created: 1, updated: 2 },
+              metadata: storedMetadata,
+            },
+          }
+        },
+      },
+    }
+    const service = {
+      getClient: () => client,
+      getServerConfig: () => ({ baseUrl: "http://127.0.0.1:9999", password: "secret" }),
+      getServerInfo: () => null,
+      getConnectionError: () => null,
+      resolveEventSessionId: () => undefined,
+    }
+    const provider = new KiloProvider({} as never, service as never, context as never)
+    const posted: Array<Record<string, unknown>> = []
+    provider.postMessage = (message) => void posted.push(message as Record<string, unknown>)
+
+    const fetchCalls: string[] = []
+    const original = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      fetchCalls.push(String(input))
+      return Response.json({})
+    }) as typeof fetch
+
+    try {
+      await (
+        provider as unknown as {
+          handleSetSessionIndexing: (sid: string, indexing: null) => Promise<void>
+        }
+      ).handleSetSessionIndexing("ses_reset", null)
+
+      expect(fetchCalls).toEqual([])
+      expect(posted).toContainEqual(
+        expect.objectContaining({
+          type: "indexingStatusLoaded",
+          clearSessionID: "ses_reset",
+          status: expect.objectContaining({ state: "Disabled" }),
+        }),
+      )
+    } finally {
+      globalThis.fetch = original
+    }
   })
 })

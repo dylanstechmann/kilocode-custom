@@ -163,6 +163,12 @@ export async function handleImportAndSend(
       { signal: AbortSignal.timeout(TIMEOUT) },
     )
     session = result.data as Session | undefined
+    if (session && tabSettings !== undefined) {
+      session = await updateSessionTabSettings({ client, sessionID: session.id, directory: dir, tabSettings })
+    }
+    if (session && subagentModel !== undefined) {
+      session = await updateSubagentModel({ client, sessionID: session.id, directory: dir, model: subagentModel })
+    }
     if (session && indexingOverride !== undefined) {
       session = await updateSessionIndexing({
         client,
@@ -170,12 +176,6 @@ export async function handleImportAndSend(
         directory: dir,
         indexing: indexingOverride,
       })
-    }
-    if (session && subagentModel !== undefined) {
-      session = await updateSubagentModel({ client, sessionID: session.id, directory: dir, model: subagentModel })
-    }
-    if (session && tabSettings !== undefined) {
-      session = await updateSessionTabSettings({ client, sessionID: session.id, directory: dir, tabSettings })
     }
   } catch (error) {
     console.error("[Kilo New] KiloProvider: ❌ Cloud session import failed:", error)

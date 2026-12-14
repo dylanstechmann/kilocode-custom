@@ -28,6 +28,7 @@ import { Icon } from "@kilocode/kilo-ui/icon"
 import { Tooltip } from "@kilocode/kilo-ui/tooltip"
 import { useProvider } from "../../context/provider"
 import type { EnrichedModel } from "../../context/provider"
+import { ConfigContext } from "../../context/config"
 import { useSession, SessionContext } from "../../context/session"
 import { useLanguage } from "../../context/language"
 import { useVSCode } from "../../context/vscode"
@@ -152,9 +153,11 @@ export const ModelSelectorBase: Component<ModelSelectorBaseProps> = (props) => {
   const { connected, models, findModel, kiloUnavailable, failures, loadFailed } = useProvider()
   const language = useLanguage()
   const vscode = useVSCode()
-  // Session context is optional — ModelSelectorBase is also used in Settings
-  // where SessionProvider may not be mounted.
+  // Session and Config contexts are optional — ModelSelectorBase may be used in
+  // isolated views where one of them is not mounted.
   const session = useContext(SessionContext)
+  const configCtx = useContext(ConfigContext)
+  const disabledProviders = createMemo(() => new Set(configCtx?.config().disabled_providers ?? []))
   const uid = createUniqueId()
   const listID = `${uid}-models`
   const previewID = `${uid}-preview`
@@ -231,23 +234,27 @@ export const ModelSelectorBase: Component<ModelSelectorBaseProps> = (props) => {
     window.addEventListener("mouseup", onUp)
   }
 
-  // Only show models from Kilo Gateway or connected providers.
+  // Only show models from Kilo Gateway or connected providers (excluding per-tab disabled providers).
   // kilo-auto/small is excluded unless includeAutoSmall is explicitly true.
-  const available = (m: EnrichedModel, c: string[]) =>
-    (props.includeAutoSmall || !isSmall(m)) && (m.providerID === KILO_GATEWAY_ID || c.includes(m.providerID))
+  const available = (m: EnrichedModel, c: string[], disabled: Set<string>) =>
+    !disabled.has(m.providerID) &&
+    (props.includeAutoSmall || !isSmall(m)) &&
+    (m.providerID === KILO_GATEWAY_ID || c.includes(m.providerID))
 
   const visibleModels = createMemo(() => {
     if (!open()) return []
     if (props.models) return props.models
     const c = connected()
-    return models().filter((m) => available(m, c))
+    const disabled = disabledProviders()
+    return models().filter((m) => available(m, c, disabled))
   })
 
   // Keep trigger availability live without constructing the closed popup's catalog.
   const hasProviders = createMemo(() => {
     if (props.models) return props.models.length > 0
     const c = connected()
-    return models().some((m) => available(m, c))
+    const disabled = disabledProviders()
+    return models().some((m) => available(m, c, disabled))
   })
   const canOpen = () => hasProviders() || ((props.allowClear ?? false) && !!props.value)
 

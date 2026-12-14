@@ -1,14 +1,15 @@
-import { createContext, createEffect, createMemo, createSignal, useContext } from "solid-js"
+import { createContext, createEffect, createMemo, createSignal, onCleanup, useContext } from "solid-js"
 import type { Accessor, ParentComponent } from "solid-js"
 import { ToolApprovalVisibilityProvider } from "@kilocode/kilo-ui/tool-approval"
 import { ConfigContext, useConfig } from "./config"
 import { DisplayContext, useDisplay } from "./display"
 import { useLocalTabs } from "./local-tabs"
 import { useSession } from "./session"
+import { useVSCode } from "./vscode"
 import { COMPOSER } from "./session-model-store"
 import { hasTabSettingsOverride } from "./session-tab-settings-state"
 import { mergeTabSettingsPatch, resolveTabConfig } from "./tab-config-utils"
-import type { Config, ReasoningDisplay } from "../types/messages"
+import type { Config, ExtensionMessage, ReasoningDisplay } from "../types/messages"
 import { deepMerge } from "../utils/config-utils"
 import { resolveReasoningDisplay } from "../utils/reasoning-display"
 import { applyFontSize, clampFontSize } from "../font-size"
@@ -33,10 +34,31 @@ export const TabConfigProvider: ParentComponent = (props) => {
   const outerDisplay = useDisplay()
   const session = useSession()
   const tabs = useLocalTabs()
+  const vscode = useVSCode()
 
   // Unsaved staged drafts are isolated per tab ID so switching tabs never leaks edits.
   const [configDrafts, setConfigDrafts] = createSignal<Record<string, Partial<Config>>>({})
   const [settingsDrafts, setSettingsDrafts] = createSignal<Record<string, Record<string, unknown>>>({})
+
+  // Carry any unsaved staged tab drafts across draft-to-session promotion.
+  const unsubSessionCreated = vscode.onMessage((message: ExtensionMessage) => {
+    if (message.type !== "sessionCreated" || !message.draftID) return
+    const from = message.draftID
+    const to = message.session.id
+    setConfigDrafts((prev) => {
+      if (!(from in prev)) return prev
+      const next = { ...prev, [to]: prev[from]! }
+      delete next[from]
+      return next
+    })
+    setSettingsDrafts((prev) => {
+      if (!(from in prev)) return prev
+      const next = { ...prev, [to]: prev[from]! }
+      delete next[from]
+      return next
+    })
+  })
+  onCleanup(unsubSessionCreated)
 
   const tabId = createMemo(() => session.currentSessionID() ?? tabs?.pending() ?? session.draftSessionID() ?? COMPOSER)
 

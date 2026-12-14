@@ -32,7 +32,7 @@ import { KiloSession } from "@/kilocode/session"
 import { KiloLLM } from "@/kilocode/session/llm"
 import { KiloWorkflowTools } from "@/kilocode/session/workflow-tools"
 import { KiloSessionOverflow } from "@/kilocode/session/overflow"
-import { mergeSessionTabConfig } from "@/kilocode/session-config"
+import { mergeOpenRouterRouting, mergeSessionTabConfig } from "@/kilocode/session-config"
 import { KiloToolSchema } from "@/kilocode/session/tool-schema"
 import { KiloMessageDiagnostics } from "@/kilocode/session/message-diagnostics"
 import { SessionExport } from "@/kilocode/session-export"
@@ -210,15 +210,20 @@ const live: Layer.Layer<
         baseItem.id === "openrouter" && input.tabConfig?.provider?.openrouter?.options
           ? (input.tabConfig.provider.openrouter.options as Record<string, unknown>).provider
           : undefined
+      const mergedOpenRouterRouting =
+        baseItem.id === "openrouter" && tabOpenRouterRouting !== undefined
+          ? mergeOpenRouterRouting(
+              (baseItem.options as Record<string, unknown> | undefined)?.provider,
+              tabOpenRouterRouting,
+            )
+          : undefined
       const item =
         baseItem.id === "openrouter" && tabOpenRouterRouting !== undefined
           ? {
               ...baseItem,
               options: {
                 ...baseItem.options,
-                ...(tabOpenRouterRouting === null
-                  ? { provider: undefined }
-                  : { provider: tabOpenRouterRouting }),
+                provider: mergedOpenRouterRouting,
               },
             }
           : baseItem
@@ -246,8 +251,13 @@ const live: Layer.Layer<
               ...base.messages,
             ]
           : base.messages
+      const contextLimit = KiloSessionOverflow.effectiveContext({ cfg, model: input.model })
       const preflight = input.preflight === true && KiloSessionOverflow.enabled({ cfg, model: input.model })
-      const cap = KiloLLM.needsEstimate({ model: input.model, configured: base.params.maxOutputTokens })
+      const cap = KiloLLM.needsEstimate({
+        model: input.model,
+        configured: base.params.maxOutputTokens,
+        contextLimit,
+      })
       const usage = cap || preflight ? KiloSessionOverflow.measure({ messages: estimated, tools }) : undefined
       const maxOutputTokens = KiloLLM.capOutputTokens({
         model: input.model,
@@ -256,6 +266,7 @@ const live: Layer.Layer<
         configured: base.params.maxOutputTokens,
         usage,
         reported: input.reportedContextTokens,
+        contextLimit,
       })
       if (
         preflight &&

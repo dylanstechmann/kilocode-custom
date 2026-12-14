@@ -76,7 +76,7 @@ export async function activate(context: vscode.ExtensionContext) {
     console.warn("[Kilo New] Integrated Browser Chrome preference migration failed:", error),
   )
 
-  void migrateLegacyWorkspaceIndexingConsent(context).catch((error) =>
+  await migrateLegacyWorkspaceIndexingConsent(context).catch((error) =>
     console.warn("[Kilo New] Legacy workspace indexing consent migration failed:", error),
   )
 

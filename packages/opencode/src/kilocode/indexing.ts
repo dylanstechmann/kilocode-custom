@@ -526,46 +526,72 @@ export namespace KiloIndexing {
         if (override.dimension === undefined) next.dimension = null
       }
     }
-    if (override.model !== undefined && override.model !== null) {
+    if (override.model === null) {
+      next.model = null
+    } else if (override.model !== undefined) {
       next.model = override.model
     }
-    if (override.dimension !== undefined && override.dimension !== null) {
+    if (override.dimension === null) {
+      next.dimension = null
+    } else if (override.dimension !== undefined) {
       next.dimension = override.dimension
     }
     if (override.includePaths !== undefined && override.includePaths !== null) {
       next.includePaths = override.includePaths.length > 0 ? override.includePaths : null
     }
-    if (override.watcherMode !== undefined && override.watcherMode !== null) {
+    if (override.watcherMode === null) {
+      delete next.watcherMode
+    } else if (override.watcherMode !== undefined) {
       next.watcherMode = override.watcherMode
     }
-    if (override.vectorStore !== undefined && override.vectorStore !== null) {
+    if (override.vectorStore === null) {
+      delete next.vectorStore
+    } else if (override.vectorStore !== undefined) {
       next.vectorStore = override.vectorStore
     }
-    if (override.lancedbDirectory !== undefined && override.lancedbDirectory !== null) {
+    if (override.lancedbDirectory === null) {
+      if (next.lancedb) next.lancedb = { ...next.lancedb, directory: undefined }
+    } else if (override.lancedbDirectory !== undefined) {
       next.lancedb = { ...next.lancedb, directory: override.lancedbDirectory }
     }
-    if (override.qdrantUrl !== undefined && override.qdrantUrl !== null) {
+    if (override.qdrantUrl === null) {
+      if (next.qdrant) next.qdrant = { ...next.qdrant, url: undefined }
+    } else if (override.qdrantUrl !== undefined) {
       next.qdrant = { ...next.qdrant, url: override.qdrantUrl }
     }
-    if (override.openrouterSpecificProvider !== undefined && override.openrouterSpecificProvider !== null) {
+    if (override.openrouterSpecificProvider === null) {
+      if (next.openrouter) next.openrouter = { ...next.openrouter, specificProvider: undefined }
+    } else if (override.openrouterSpecificProvider !== undefined) {
       next.openrouter = { ...next.openrouter, specificProvider: override.openrouterSpecificProvider }
     }
-    if (override.fileExtensions !== undefined && override.fileExtensions !== null) {
+    if (override.fileExtensions === null) {
+      delete next.fileExtensions
+    } else if (override.fileExtensions !== undefined) {
       next.fileExtensions = override.fileExtensions.length > 0 ? override.fileExtensions : undefined
     }
-    if (override.searchMinScore !== undefined && override.searchMinScore !== null) {
+    if (override.searchMinScore === null) {
+      delete next.searchMinScore
+    } else if (override.searchMinScore !== undefined) {
       next.searchMinScore = override.searchMinScore
     }
-    if (override.searchMaxResults !== undefined && override.searchMaxResults !== null) {
+    if (override.searchMaxResults === null) {
+      delete next.searchMaxResults
+    } else if (override.searchMaxResults !== undefined) {
       next.searchMaxResults = override.searchMaxResults
     }
-    if (override.embeddingBatchSize !== undefined && override.embeddingBatchSize !== null) {
+    if (override.embeddingBatchSize === null) {
+      delete next.embeddingBatchSize
+    } else if (override.embeddingBatchSize !== undefined) {
       next.embeddingBatchSize = override.embeddingBatchSize
     }
-    if (override.scannerMaxBatchRetries !== undefined && override.scannerMaxBatchRetries !== null) {
+    if (override.scannerMaxBatchRetries === null) {
+      delete next.scannerMaxBatchRetries
+    } else if (override.scannerMaxBatchRetries !== undefined) {
       next.scannerMaxBatchRetries = override.scannerMaxBatchRetries
     }
-    if (override.watcherDebounceMs !== undefined && override.watcherDebounceMs !== null) {
+    if (override.watcherDebounceMs === null) {
+      delete next.watcherDebounceMs
+    } else if (override.watcherDebounceMs !== undefined) {
       next.watcherDebounceMs = override.watcherDebounceMs
     }
     return next
@@ -1536,7 +1562,12 @@ export namespace KiloIndexing {
       })
 
       const existing = units.get(key)
-      if (existing && !existing.disposed && existing.watcherMode === effectiveWatcherMode) {
+      if (
+        existing &&
+        !existing.disposed &&
+        existing.watcherMode === effectiveWatcherMode &&
+        (!existing.fingerprint || existing.fingerprint === unitFingerprint)
+      ) {
         existing.instance = instance
         existing.lastUsedAt = Date.now()
         if (isDefaultScope) {
@@ -1697,17 +1728,19 @@ export namespace KiloIndexing {
     const dirs = [...workspaceUnits.keys()].filter((workspaceDir) => (projects.get(workspaceDir) ?? workspaceDir) === project)
     for (const workspaceDir of dirs) {
       const keys = [...(workspaceUnits.get(workspaceDir) ?? [])]
-      workspaceUnits.delete(workspaceDir)
-      defaultUnitKey.delete(workspaceDir)
-      projects.delete(workspaceDir)
-      clearWorkspaceScopes(workspaceDir)
       for (const key of keys) {
         const existing = units.get(key)
-        unitWatcherDemands.delete(key)
+        // Explicit per-tab indexing units manage their own consent and must survive
+        // workspace-wide consent resets from newly opened or reconnecting tabs.
+        if (existing?.sessionOverride?.enabled === true) continue
+        unlinkUnit(workspaceDir, key)
         if (existing) {
           units.delete(key)
           await retire(existing)
         }
+      }
+      if (!workspaceUnits.has(workspaceDir)) {
+        projects.delete(workspaceDir)
       }
     }
   }

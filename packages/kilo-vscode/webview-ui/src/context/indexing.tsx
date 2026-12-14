@@ -13,6 +13,7 @@ interface IndexingContextValue {
   label: Accessor<string>
   tone: Accessor<"muted" | "warning" | "success" | "error">
   subfolders: Accessor<string[]>
+  subfoldersLoaded: Accessor<boolean>
   workspaceRoot: Accessor<string>
   refreshSubfolders: () => void
   requestStatus: (
@@ -46,11 +47,13 @@ export const IndexingProvider: ParentComponent = (props) => {
   const [sessionStatuses, setSessionStatuses] = createStore<Record<string, IndexingStatus>>({})
   const [loading, setLoading] = createSignal(false)
   const [subfolders, setSubfolders] = createSignal<string[]>([])
+  const [subfoldersLoaded, setSubfoldersLoaded] = createSignal(false)
   const [workspaceRoot, setWorkspaceRoot] = createSignal("")
 
   const unsubscribe = vscode.onMessage((message: ExtensionMessage) => {
     if (message.type === "workspaceSubfoldersLoaded") {
       setSubfolders(message.folders)
+      setSubfoldersLoaded(true)
       setWorkspaceRoot(message.root)
       return
     }
@@ -126,6 +129,7 @@ export const IndexingProvider: ParentComponent = (props) => {
     label: createMemo(() => formatIndexingLabel(status())),
     tone: createMemo(() => indexingTone(status())),
     subfolders,
+    subfoldersLoaded,
     workspaceRoot,
     refreshSubfolders,
     requestStatus,

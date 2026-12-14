@@ -4,6 +4,7 @@ import type { ModelMessage } from "ai"
 import { Config } from "@/config/config"
 import type { Provider } from "@/provider/provider"
 import { KiloLLM } from "@/kilocode/session/llm"
+import { KiloCompactionChunks } from "@/kilocode/session/compaction-chunks"
 import { KiloSessionOverflow } from "@/kilocode/session/overflow"
 import type { MessageV2 } from "@/session/message-v2"
 import { isHardOverflow, isOverflow, usable } from "@/session/overflow"
@@ -823,5 +824,42 @@ describe("Kilo preflight compaction", () => {
         tools: {},
       }),
     ).toBe(true)
+  })
+
+  test("never reports hard overflow when custom model output limit >= context_window override", () => {
+    const conf = cfg({ threshold_percent: 30, context_window: 32_000 })
+    const mdl = model({ context: 0, output: 65_536 })
+
+    // Reserve falls back to 25% of effectiveContext (8_000) instead of collapsing usable to 0.
+    expect(usable({ cfg: conf, model: mdl })).toBe(24_000)
+    expect(isHardOverflow({ cfg: conf, model: mdl, tokens: tokens(1_000) })).toBe(false)
+    expect(isOverflow({ cfg: conf, model: mdl, tokens: tokens(9_599) })).toBe(false)
+    expect(isOverflow({ cfg: conf, model: mdl, tokens: tokens(9_600) })).toBe(true)
+    expect(isHardOverflow({ cfg: conf, model: mdl, tokens: tokens(9_600) })).toBe(false)
+    expect(isHardOverflow({ cfg: conf, model: mdl, tokens: tokens(24_000) })).toBe(true)
+  })
+
+  test("KiloCompactionChunks and KiloLLM honor compaction.context_window on custom models with context=0", () => {
+    const conf = cfg({ threshold_percent: 30, context_window: 100_000 })
+    const mdl = model({ context: 0, output: 0 })
+
+    expect(KiloCompactionChunks.needed({ cfg: conf, model: mdl, tokens: 10_000 })).toBe(false)
+    expect(KiloCompactionChunks.needed({ cfg: conf, model: mdl, tokens: 80_000 })).toBe(true)
+    // Without context_window it falls back to UNKNOWN (50_000); with context_window=100_000 it computes floor((100_000 - 2_048) * 0.6) = 58_771
+    expect(KiloCompactionChunks.budget({ cfg: cfg(), model: mdl })).toBe(50_000)
+    expect(KiloCompactionChunks.budget({ cfg: conf, model: mdl })).toBe(58_771)
+
+    const contextLimit = KiloSessionOverflow.effectiveContext({ cfg: conf, model: mdl })
+    expect(KiloLLM.needsEstimate({ model: mdl, configured: 32_000, contextLimit })).toBe(true)
+    expect(
+      KiloLLM.capOutputTokens({
+        model: mdl,
+        messages: [{ role: "user", content: "hello" }],
+        tools: {},
+        configured: 32_000,
+        reported: 90_000,
+        contextLimit,
+      }),
+    ).toBe(7_952)
   })
 })

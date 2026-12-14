@@ -42,15 +42,15 @@ export function getSessionIndexingRequest(
 export function hasSessionIndexingOverride(override: SessionIndexingOverride | null | undefined): boolean {
   if (!override) return false
   return Boolean(
-    override.enabled !== undefined && override.enabled !== null ||
+    (override.enabled !== undefined && override.enabled !== null) ||
       override.provider ||
-      override.model ||
-      override.dimension ||
-      override.vectorStore ||
-      override.lancedbDirectory ||
-      override.qdrantUrl ||
-      override.openrouterSpecificProvider ||
-      override.watcherMode ||
+      override.model !== undefined ||
+      override.dimension !== undefined ||
+      override.vectorStore !== undefined ||
+      override.lancedbDirectory !== undefined ||
+      override.qdrantUrl !== undefined ||
+      override.openrouterSpecificProvider !== undefined ||
+      override.watcherMode !== undefined ||
       override.includePaths !== undefined ||
       override.fileExtensions !== undefined ||
       override.searchMinScore !== undefined ||

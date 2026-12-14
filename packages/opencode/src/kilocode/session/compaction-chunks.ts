@@ -6,6 +6,7 @@ import { ProviderTransform } from "@/provider/transform"
 import type { LLM } from "@/session/llm"
 import { MessageV2 } from "@/session/message-v2"
 import { usable } from "@/session/overflow"
+import { KiloSessionOverflow } from "./overflow"
 import type { SessionProcessor } from "@/session/processor"
 import { MessageID, PartID, type SessionID } from "@/session/schema"
 import type { Session } from "@/session/session"
@@ -109,7 +110,7 @@ export namespace KiloCompactionChunks {
 
   export function needed(input: { cfg: Config.Info; model: Provider.Model; tokens: number; outputTokenMax?: number }) {
     // Unknown window: try one summary call and let a provider overflow decide.
-    if (!input.model.limit.context) return false
+    if (!KiloSessionOverflow.effectiveContext({ cfg: input.cfg, model: input.model })) return false
     const mdl = model(input.model, input.outputTokenMax)
     // Apply 1.3x multiplier to token estimate to compensate for Token.estimate
     // under-counting actual provider tokenizer counts by ~15-30%.
@@ -151,7 +152,7 @@ export namespace KiloCompactionChunks {
 
   export function budget(input: { cfg: Config.Info; model: Provider.Model; outputTokenMax?: number }) {
     // Unknown window: usable() is 0, which would put each message in its own chunk.
-    if (!input.model.limit.context) return UNKNOWN
+    if (!KiloSessionOverflow.effectiveContext({ cfg: input.cfg, model: input.model })) return UNKNOWN
     const mdl = model(input.model, input.outputTokenMax)
     return Math.max(
       1_000,

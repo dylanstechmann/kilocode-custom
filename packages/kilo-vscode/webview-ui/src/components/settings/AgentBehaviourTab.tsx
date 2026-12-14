@@ -11,6 +11,7 @@ import { Tooltip } from "@kilocode/kilo-ui/tooltip"
 import { Spinner } from "@kilocode/kilo-ui/spinner"
 
 import { useConfig } from "../../context/config"
+import { useTabConfig } from "../../context/tab-config"
 import { useSession } from "../../context/session"
 import { useLanguage } from "../../context/language"
 import { useVSCode } from "../../context/vscode"
@@ -70,6 +71,7 @@ const AgentBehaviourTab: Component<Props> = (props) => {
   const language = useLanguage()
   const { config, collections, settings, updateConfig, updateGlobalConfig, updateProjectConfig, updateSetting } =
     useConfig()
+  const tabConfig = useTabConfig()
   const session = useSession()
   const dialog = useDialog()
   const vscode = useVSCode()
@@ -80,6 +82,34 @@ const AgentBehaviourTab: Component<Props> = (props) => {
   const [newInstruction, setNewInstruction] = createSignal("")
   const [claudeCompat, setClaudeCompat] = createSignal(false)
   const browse = () => vscode.postMessage({ type: "openMarketplacePanel" })
+
+  const mcpSwitchChecked = (name: string, connected: boolean) => {
+    if (!tabConfig?.isPerTab) return connected
+    const entry = config().mcp?.[name]
+    if (entry?.enabled === false) return false
+    return connected || entry?.enabled === true
+  }
+
+  const toggleMcpServer = (name: string, enabled: boolean, connected: boolean) => {
+    if (tabConfig?.isPerTab) {
+      updateConfig(mcpEnabledPatch(name, enabled))
+      // Do not disconnect shared MCP servers globally when disabling for a single tab.
+      if (enabled && !connected) {
+        session.connectMcp(name)
+      }
+      return
+    }
+    const scope = mcpConfigScope(name, collections())
+    if (scope) {
+      const update = scope === "project" ? updateProjectConfig : updateGlobalConfig
+      update(mcpEnabledPatch(name, enabled))
+    }
+    if (!enabled) {
+      session.disconnectMcp(name)
+      return
+    }
+    session.connectMcp(name)
+  }
 
   const unsubscribeInvalidation = vscode.onMessage((message: ExtensionMessage) => {
     if (message.type !== "agentBehaviourInvalidated") return
@@ -868,20 +898,9 @@ const AgentBehaviourTab: Component<Props> = (props) => {
                         <Show when={!needsAuth(name) && !isRemoving(name)}>
                           <div onClick={(e: MouseEvent) => e.stopPropagation()}>
                             <Switch
-                              checked={isConnected(name)}
+                              checked={mcpSwitchChecked(name, isConnected(name))}
                               disabled={session.mcpLoading() === name}
-                              onChange={(enabled: boolean) => {
-                                const scope = mcpConfigScope(name, collections())
-                                if (scope) {
-                                  const update = scope === "project" ? updateProjectConfig : updateGlobalConfig
-                                  update(mcpEnabledPatch(name, enabled))
-                                }
-                                if (!enabled) {
-                                  session.disconnectMcp(name)
-                                  return
-                                }
-                                session.connectMcp(name)
-                              }}
+                              onChange={(enabled: boolean) => toggleMcpServer(name, enabled, isConnected(name))}
                               hideLabel
                             >
                               {name}

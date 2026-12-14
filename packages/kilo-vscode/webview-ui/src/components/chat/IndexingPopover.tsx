@@ -88,7 +88,10 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
     return effectivePaths().filter((p) => !top.has(p))
   })
   const needsFolderBeforeEnable = createMemo(
-    () => indexing.subfolders().length > 0 && effectivePaths().length === 0 && !explicitWholeWorkspace(),
+    () =>
+      (!indexing.subfoldersLoaded() || indexing.subfolders().length > 0) &&
+      effectivePaths().length === 0 &&
+      !explicitWholeWorkspace(),
   )
 
   const effectiveProvider = () => override()?.provider ?? undefined
@@ -131,13 +134,22 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
     const merged: SessionIndexingOverride = { ...(override() ?? {}), ...patch }
     const next = compactIndexingOverride(merged)
     session.setSessionIndexing(next, id)
-    if (!isRemoteSessionID(id) && next?.enabled === true) {
-      indexing.requestStatus(undefined, next, id)
+    if (!isRemoteSessionID(id)) {
+      if (next?.enabled === true) {
+        indexing.requestStatus(undefined, next, id)
+      } else {
+        indexing.requestStatus(undefined, null, id)
+      }
     }
   }
 
   const toggleEnabled = (nextEnabled: boolean) => {
     if (nextEnabled && needsFolderBeforeEnable()) {
+      if (!indexing.subfoldersLoaded()) {
+        indexing.refreshSubfolders()
+        setScopeGuardError("Loading workspace subfolders… select a folder (or click Whole Workspace) first.")
+        return
+      }
       setScopeGuardError("Select at least one subfolder below (or click Whole Workspace) first.")
       return
     }
@@ -197,7 +209,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
     updateOverride({ dimension: parsed })
   }
 
-  const setWatcherMode = (mode: IndexingWatcherMode | null) => {
+  const setWatcherMode = (mode: IndexingWatcherMode | undefined) => {
     updateOverride({ watcherMode: mode })
   }
 
@@ -346,7 +358,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
                 const value = e.currentTarget.value as IndexingProvider | ""
                 updateOverride({
                   provider: value || null,
-                  ...(value ? {} : { model: null, dimension: null }),
+                  ...(value ? { model: null, dimension: null } : { model: undefined, dimension: undefined }),
                 })
               }}
             >
@@ -405,7 +417,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
                 <button
                   type="button"
                   class={`indexing-popover-pill${effectiveWatcherMode() === undefined ? " indexing-popover-pill--active" : ""}`}
-                  onClick={() => setWatcherMode(null)}
+                  onClick={() => setWatcherMode(undefined)}
                 >
                   Default ({workspaceWatcherMode()})
                 </button>
@@ -437,8 +449,12 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
                   size="small"
                   variant="ghost"
                   onClick={() => {
+                    const id = sid()
                     setScopeGuardError(undefined)
-                    session.setSessionIndexing(null, sid())
+                    session.setSessionIndexing(null, id)
+                    if (!isRemoteSessionID(id)) {
+                      indexing.requestStatus(undefined, null, id)
+                    }
                   }}
                 >
                   Reset

@@ -1936,7 +1936,11 @@ export const layer = Layer.effect(
             // kilocode_change start - keep Ask/Plan tool filtering hardened against session allows
             user: lastUser,
             agent,
-            permission: KiloSessionPrompt.guardPermissions({ agent, session: currentSession }),
+            permission: KiloSessionPrompt.guardPermissions({
+              agent,
+              session: currentSession,
+              tabRules: tabConfig?.permission ? Permission.fromConfig(tabConfig.permission) : undefined,
+            }),
             // kilocode_change end
             sessionID,
             parentSessionID: currentSession.parentID,
@@ -2005,6 +2009,9 @@ export const layer = Layer.effect(
           if (result === "stop") {
             if (handle.message.error) closeReasons.set(sessionID, "error")
             return "break" as const
+          }
+          if (result === "continue" && lastFinished?.summary !== true) {
+            compactionAttempts = 0
           }
           // kilocode_change end
           if (result === "compact") {

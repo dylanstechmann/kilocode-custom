@@ -71,8 +71,16 @@ export namespace KiloLLM {
     return Math.max(base, input.model.limit.output)
   }
 
-  export function needsEstimate(input: { model: Provider.Model; configured: number | undefined }) {
-    return input.configured !== undefined && input.configured > 0 && input.model.limit.context > 0
+  export function needsEstimate(input: {
+    model: Provider.Model
+    configured: number | undefined
+    contextLimit?: number
+  }) {
+    const context =
+      typeof input.contextLimit === "number" && Number.isFinite(input.contextLimit) && input.contextLimit > 0
+        ? Math.floor(input.contextLimit)
+        : input.model.limit.context
+    return input.configured !== undefined && input.configured > 0 && context > 0
   }
 
   /**
@@ -100,10 +108,14 @@ export namespace KiloLLM {
     configured: number | undefined
     usage?: ReturnType<typeof KiloSessionOverflow.measure>
     reported?: number
+    contextLimit?: number
   }): number | undefined {
     if (input.configured == null) return input.configured
     if (input.configured <= 0) return undefined
-    const { context } = input.model.limit
+    const context =
+      typeof input.contextLimit === "number" && Number.isFinite(input.contextLimit) && input.contextLimit > 0
+        ? Math.floor(input.contextLimit)
+        : input.model.limit.context
     if (!context) return input.configured
 
     const estimated =

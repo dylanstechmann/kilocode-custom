@@ -75,7 +75,10 @@ export function applyIndexingOverrideToConfig(
   if (!override) return next as IndexingConfig
 
   for (const key of DIRECT_INDEXING_KEYS) {
-    if (override[key] !== undefined) next[key] = override[key]
+    const value = override[key]
+    if (value === undefined) continue
+    if (value === null) delete next[key]
+    else next[key] = value
   }
   for (const key of DELETABLE_INDEXING_KEYS) {
     const value = override[key]
@@ -169,14 +172,21 @@ const INT_OVERRIDE_KEYS = new Set([
 ])
 const ARRAY_OVERRIDE_KEYS = new Set(["includePaths", "fileExtensions"])
 
-function compactOverrideEntry(key: string, value: unknown): unknown {
-  if (key === "enabled") return typeof value === "boolean" ? value : undefined
-  if (value === null || value === undefined || isRecord(value)) return undefined
+const NULL_STRIPPED_OVERRIDE_KEYS = new Set(["enabled", "provider", "includePaths"])
+
+function compactTypedValue(key: string, value: unknown): unknown {
   if (TRIMMED_OVERRIDE_KEYS.has(key)) return typeof value === "string" && value.trim() ? value.trim() : undefined
   if (INT_OVERRIDE_KEYS.has(key)) return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined
   if (key === "searchMinScore") return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined
   if (ARRAY_OVERRIDE_KEYS.has(key)) return Array.isArray(value) ? value : undefined
   return value
+}
+
+function compactOverrideEntry(key: string, value: unknown): unknown {
+  if (key === "enabled") return typeof value === "boolean" ? value : undefined
+  if (value === undefined || isRecord(value)) return undefined
+  if (value === null) return NULL_STRIPPED_OVERRIDE_KEYS.has(key) ? undefined : null
+  return compactTypedValue(key, value)
 }
 
 /** Compact a SessionIndexingOverride by removing undefined keys while keeping explicit nulls and booleans. */

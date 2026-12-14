@@ -136,10 +136,15 @@ function preserveRecentBudget(input: { cfg: ConfigV1.Info; model: Provider.Model
     return input.cfg.compaction.preserve_recent_tokens
   }
   const usableBudget = usable(input)
+  const hasThreshold = typeof input.cfg.compaction?.threshold_percent === "number"
   const cap = KiloSessionOverflow.limit({ cfg: input.cfg, model: input.model, usable: usableBudget })
   const base = cap > 0 ? cap : usableBudget
   if (base <= 0) return MIN_PRESERVE_RECENT_TOKENS
-  return Math.min(MAX_PRESERVE_RECENT_TOKENS, Math.max(Math.min(MIN_PRESERVE_RECENT_TOKENS, Math.floor(base * 0.25)), Math.floor(base * 0.25)))
+  const scaled = Math.floor(base * 0.25)
+  if (hasThreshold) {
+    return Math.min(MAX_PRESERVE_RECENT_TOKENS, scaled)
+  }
+  return Math.min(MAX_PRESERVE_RECENT_TOKENS, Math.max(MIN_PRESERVE_RECENT_TOKENS, scaled))
 }
 // kilocode_change end
 

@@ -9,6 +9,7 @@ import { Session } from "@/session/session"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
 import * as SandboxPolicy from "@/kilocode/sandbox/policy" // kilocode_change
+import { filterTabMcpTools, resolveSessionTabConfig } from "@/kilocode/session-config" // kilocode_change
 import { EffectBridge } from "@/effect/bridge" // kilocode_change
 
 export const CODE_MODE_TOOL = "execute"
@@ -224,9 +225,18 @@ export const CodeModeTool = Tool.define(
         }
         const agent = yield* agents.get(ctx.agent)
         const session = yield* sessions.get(ctx.sessionID).pipe(Effect.orDie)
-        const ruleset = Permission.merge(agent.permission, session.permission ?? [])
-        const restricted = yield* bridge.run(SandboxPolicy.networkRestricted(ctx.sessionID)) // kilocode_change
-        const mcpTools = restricted ? {} : Permission.visibleTools(yield* mcp.tools(), ruleset) // kilocode_change
+        // kilocode_change start - honor per-tab MCP toggles and permissions in Code Mode
+        const tabCfg = yield* resolveSessionTabConfig(ctx.sessionID).pipe(
+          Effect.provideService(Session.Service, sessions),
+        )
+        const tabRules = tabCfg?.permission ? Permission.fromConfig(tabCfg.permission) : []
+        const sessionRules = tabRules.length > 0 ? Permission.merge(tabRules, session.permission ?? []) : (session.permission ?? [])
+        const ruleset = Permission.merge(agent.permission, sessionRules)
+        const restricted = yield* bridge.run(SandboxPolicy.networkRestricted(ctx.sessionID))
+        const mcpTools = restricted
+          ? {}
+          : Permission.visibleTools(filterTabMcpTools(yield* mcp.tools(), tabCfg), ruleset)
+        // kilocode_change end
         const servers = Object.keys(yield* mcp.clients()).map(McpCatalog.sanitize)
         const catalog = [...groupByServer(mcpTools, servers).values()].flat()
 

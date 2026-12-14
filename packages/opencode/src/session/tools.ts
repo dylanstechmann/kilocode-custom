@@ -35,9 +35,8 @@ import * as ToolNetwork from "@/kilocode/sandbox/network"
 import { McpApps } from "@/kilocode/mcp/apps"
 import { BoardEnabled } from "@/kilocode/board/enabled"
 import { KiloCodeMode } from "@/kilocode/tool/code-mode" // kilocode_change
-import { mergeSessionTabConfig, resolveSessionTabConfig } from "@/kilocode/session-config" // kilocode_change
+import { filterTabMcpTools, mergeSessionTabConfig, resolveSessionTabConfig } from "@/kilocode/session-config" // kilocode_change
 import { resolveSessionIndexing } from "@/kilocode/session-indexing" // kilocode_change
-import { sanitize as sanitizeMcpName } from "@/kilocode/mcp/tool-id" // kilocode_change
 // kilocode_change end
 import { isRecord } from "@/util/record"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -206,12 +205,15 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   }
   // kilocode_change end
 
+  const tabRules = tabCfg?.permission ? Permission.fromConfig(tabCfg.permission) : []
+  const mergedSessionPermission =
+    tabRules.length > 0 ? Permission.merge(tabRules, input.session.permission ?? []) : input.session.permission
   for (const item of yield* registry.tools({
     modelID: ModelV2.ID.make(input.model.api.id),
     providerID: input.model.providerID,
     family: input.model.family, // kilocode_change
     agent: input.agent,
-    permission: input.session.permission,
+    permission: mergedSessionPermission,
     networkRestricted: restricted, // kilocode_change - let the registry suppress code-mode in restricted sessions
     tabConfig: tabCfg, // kilocode_change - per-tab settings overlay
     tabIndexing, // kilocode_change - per-tab indexing enablement for semantic_search visibility
@@ -540,12 +542,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
 
   if (KiloCodeMode.wanted(flags, cfg)) return tools // kilocode_change
 
-  const disabledMcpPrefixes = Object.entries(tabCfg?.mcp ?? {})
-    .filter(([, entry]) => entry && typeof entry === "object" && "enabled" in entry && entry.enabled === false)
-    .map(([name]) => sanitizeMcpName(name) + "_")
-  const mcpTools = restricted ? {} : yield* mcp.tools() // kilocode_change
+  const mcpTools = restricted ? {} : filterTabMcpTools(yield* mcp.tools(), tabCfg) // kilocode_change
   for (const [key, entry] of Object.entries(mcpTools)) {
-    if (disabledMcpPrefixes.some((prefix) => key.startsWith(prefix))) continue
     const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
     const execute = item.execute
     if (!execute) continue

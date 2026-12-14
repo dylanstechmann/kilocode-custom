@@ -299,9 +299,11 @@ export namespace KiloSessionPrompt {
   export function guardPermissions(input: {
     agent: { name: string; permission: Permission.Ruleset }
     session: Pick<Session.Info, "permission"> & { metadata?: Record<string, unknown> }
+    tabRules?: Permission.Ruleset
   }) {
-    const tabRules = sessionTabPermissionRuleset(input.session.metadata)
-    const rules = tabRules.length > 0 ? Permission.merge(tabRules, input.session.permission ?? []) : (input.session.permission ?? [])
+    const tabRules = input.tabRules ?? sessionTabPermissionRuleset(input.session.metadata)
+    const rules =
+      tabRules.length > 0 ? Permission.merge(tabRules, input.session.permission ?? []) : (input.session.permission ?? [])
     if (!modes.includes(mode(input.agent.name))) return rules
     return Permission.merge(
       rules,
@@ -347,6 +349,7 @@ export namespace KiloSessionPrompt {
     agent: Pick<Agent.Info, "name" | "permission">
     session: Pick<Session.Info, "permission"> & { metadata?: Record<string, unknown> }
     origins?: PermissionProvenance.Origins
+    tabRules?: Permission.Ruleset
   }): { ruleset: Permission.Ruleset; hardRuleset?: Permission.Ruleset } {
     // Tag every rule with its true origin before merging, so the winning rule (chosen by
     // findLast) reports the correct source instead of classify() having to guess.
@@ -360,12 +363,31 @@ export namespace KiloSessionPrompt {
         guardPermissions({
           agent: { name: input.agent.name, permission: taggedAgent },
           session: { permission: taggedSession, metadata: input.session.metadata },
+          tabRules: input.tabRules,
         }),
       ),
     )
     const hardRuleset = hardPermissions({ agent: { name: input.agent.name, permission: input.agent.permission } })
     return { ruleset, hardRuleset: hardRuleset ? dedupeRuleset(hardRuleset) : undefined }
   }
+
+  const resolveInheritedTabPermissionRuleset = (
+    sessions: Pick<Session.Interface, "get">,
+    start: Session.Info,
+  ): Effect.Effect<Permission.Ruleset> =>
+    Effect.gen(function* () {
+      const visited = new Set<string>()
+      let cursor: Session.Info | undefined = start
+      for (let depth = 0; cursor && depth < 16; depth += 1) {
+        if (visited.has(cursor.id)) break
+        visited.add(cursor.id)
+        const rules = sessionTabPermissionRuleset(cursor.metadata)
+        if (rules.length > 0) return rules
+        if (!cursor.parentID) break
+        cursor = yield* sessions.get(cursor.parentID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+      }
+      return []
+    })
 
   export const askPermission = Effect.fn("KiloSessionPrompt.askPermission")(function* (input: {
     permission: Pick<Permission.Interface, "ask">
@@ -384,10 +406,12 @@ export namespace KiloSessionPrompt {
       .pipe(Effect.catchCause(() => Effect.succeed(input.session)))
 
     const origins = input.currentOrigins ? yield* input.currentOrigins : input.origins
+    const tabRules = yield* resolveInheritedTabPermissionRuleset(input.sessions, session)
     const { ruleset, hardRuleset } = buildAskRuleset({
       agent,
       session,
       origins,
+      tabRules,
     })
     const reload = () =>
       Effect.gen(function* () {
