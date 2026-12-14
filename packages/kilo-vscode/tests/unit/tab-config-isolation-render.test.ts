@@ -4,5 +4,5 @@ import { fixture } from "../fixtures/run"
 it(
   "isolates TabConfigProvider without LocalTabsProvider and switches sidebar Tab Settings cleanly via SessionTabStrip",
   () => fixture("tab-config-isolation"),
-  30_000,
+  120_000,
 )

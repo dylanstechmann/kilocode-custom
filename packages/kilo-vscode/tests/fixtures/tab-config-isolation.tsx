@@ -30,9 +30,12 @@ Object.assign(globalThis, {
 })
 
 let savedState: Record<string, unknown> | undefined = undefined
+const postedMessages: Array<Record<string, unknown>> = []
 Object.defineProperty(globalThis, "acquireVsCodeApi", {
   value: () => ({
-    postMessage: () => {},
+    postMessage: (msg: Record<string, unknown>) => {
+      postedMessages.push(msg)
+    },
     getState: () => savedState,
     setState: (next: Record<string, unknown>) => {
       savedState = next
@@ -42,15 +45,22 @@ Object.defineProperty(globalThis, "acquireVsCodeApi", {
 
 const { render } = await import("solid-js/web")
 const { Show, createSignal } = await import("solid-js")
+const { DialogProvider } = await import("@kilocode/kilo-ui/context/dialog")
 const { VSCodeProvider } = await import("../../webview-ui/src/context/vscode")
 const { LanguageProvider } = await import("../../webview-ui/src/context/language")
 const { ServerContext } = await import("../../webview-ui/src/context/server")
+const { ProviderContext } = await import("../../webview-ui/src/context/provider")
 const { ConfigContext, useConfig } = await import("../../webview-ui/src/context/config")
 const { DisplayContext, useDisplay } = await import("../../webview-ui/src/context/display")
 const { SessionContext } = await import("../../webview-ui/src/context/session")
-const { LocalTabsProvider } = await import("../../webview-ui/src/context/local-tabs")
+const { IndexingProvider, useIndexing } = await import("../../webview-ui/src/context/indexing")
+const { KiloEmbeddingModelsContext } = await import("../../webview-ui/src/context/kilo-embedding-models")
+const { MemoryContext } = await import("../../webview-ui/src/context/memory")
+const { SpeechToTextModelsContext } = await import("../../webview-ui/src/context/speech-to-text-models")
+const { LocalTabsProvider, useLocalTabs } = await import("../../webview-ui/src/context/local-tabs")
 const { TabConfigProvider, useTabConfig } = await import("../../webview-ui/src/context/tab-config")
 const { SessionTabStrip } = await import("../../webview-ui/src/components/chat/SessionTabStrip")
+const { default: Settings } = await import("../../webview-ui/src/components/settings/Settings")
 const { COMPOSER } = await import("../../webview-ui/src/context/session-model-store")
 const { post } = await import("../../webview-ui/src/utils/webview-message")
 
@@ -62,7 +72,8 @@ function makeOuterMocks(opts: {
   const [draftSessionID, setDraftSessionID] = createSignal<string | undefined>(undefined)
   const [sessions] = createSignal(opts.initialSessions)
   const [tabSettingsMap, setTabSettingsMap] = createSignal<Record<string, any>>({})
-  const [indexingMap] = createSignal<Record<string, any>>({})
+  const [indexingMap, setIndexingMap] = createSignal<Record<string, any>>({})
+  const [workspaceDir, setWorkspaceDir] = createSignal("/workspace")
   const [baseConfig] = createSignal({
     disabled_providers: [] as string[],
     compaction: { auto: true, threshold_percent: 80 },
@@ -130,12 +141,65 @@ function makeOuterMocks(opts: {
       })
     },
     sessionIndexing: (id?: string) => indexingMap()[id ?? currentSessionID() ?? COMPOSER] ?? null,
+    setSessionIndexing: (next: any, id?: string) => {
+      const key = id ?? currentSessionID() ?? COMPOSER
+      setIndexingMap((prev) => {
+        const copy = { ...prev }
+        if (next === null) delete copy[key]
+        else copy[key] = next
+        return copy
+      })
+    },
+    agents: () => [],
+    allStatusMap: () => ({}),
+    selected: () => null,
+    favoriteModels: () => [],
+    recentModels: () => [],
+    modelUsageHistory: () => ({}),
     selectModel: () => {},
     selectSubagentModel: () => {},
   }
 
   const serverValue: any = {
     isConnected: () => true,
+    serverInfo: () => ({ port: 4096 }),
+    connectionState: () => "connected",
+    extensionVersion: () => "7.8.44-test",
+    workspaceDirectory: workspaceDir,
+    profileData: () => null,
+  }
+
+  const providerValue: any = {
+    providers: () => ({}),
+    connected: () => [],
+    defaults: () => ({}),
+    models: () => [],
+    authStates: () => ({}),
+    failures: () => [],
+    loadFailed: () => false,
+    kiloUnavailable: () => false,
+    findModel: () => undefined,
+  }
+
+  const memoryValue: any = {
+    status: () => null,
+    enabled: () => false,
+    loading: () => false,
+    pending: () => false,
+    error: () => null,
+    totalTokens: () => 0,
+    enable: () => {},
+    disable: () => {},
+    auto: () => {},
+    inspect: () => {},
+  }
+
+  const sttValue: any = {
+    models: () => [],
+  }
+
+  const embeddingValue: any = {
+    catalog: () => ({ defaultModel: "", models: [] }),
   }
 
   return {
@@ -143,8 +207,13 @@ function makeOuterMocks(opts: {
     displayValue,
     sessionValue,
     serverValue,
+    providerValue,
+    memoryValue,
+    sttValue,
+    embeddingValue,
     setCurrentSessionID,
     setDraftSessionID,
+    setWorkspaceDir,
   }
 }
 
@@ -262,6 +331,24 @@ function makeOuterMocks(opts: {
     await window.happyDOM.waitUntilComplete()
     assert.deepEqual(api.config.config().disabled_providers, ["openai"])
     assert.equal(api.display.fontSize(), 16)
+
+    // COMPOSER draft promotes when sessionCreated carries a freshly minted non-pending UUID draftID
+    mocks.setCurrentSessionID(undefined)
+    setPendingTabId(undefined)
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(api.tabConfig?.tabId(), COMPOSER)
+    api.config.updateConfig({ compaction: { threshold_percent: 33 } })
+    assert.equal(api.config.isDirty(), true)
+    post({ type: "sessionCreated", draftID: "minted-uuid-1234", session: { id: "ses_from_composer" } })
+    mocks.setCurrentSessionID("ses_from_composer")
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(api.config.isDirty(), true)
+    assert.equal(api.config.config().compaction?.threshold_percent, 33)
+    // COMPOSER itself is clean afterwards so the next fresh tab does not inherit the old draft
+    mocks.setCurrentSessionID(undefined)
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(api.config.isDirty(), false)
+    assert.equal(api.config.config().compaction?.threshold_percent, 80)
   } finally {
     dispose()
     root.remove()
@@ -382,6 +469,176 @@ function makeOuterMocks(opts: {
     await window.happyDOM.waitUntilComplete()
     assert.equal(root.querySelector('[data-testid="threshold"]')?.textContent, "80")
     assert.equal(root.querySelector('[data-testid="dirty"]')?.textContent, "false")
+  } finally {
+    dispose()
+    root.remove()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: Real <Settings /> + <SessionTabStrip /> focus stability, save bar,
+//             pending tab close cleanup, and IndexingProvider workspace switch
+// ---------------------------------------------------------------------------
+{
+  postedMessages.length = 0
+  savedState = {
+    sidebarSessionTabIDs: ["ses_alpha", "ses_beta"],
+    sidebarActiveSessionTabID: "ses_alpha",
+  }
+  const mocks = makeOuterMocks({
+    initialSessions: [
+      { id: "ses_alpha", title: "Alpha Tab" },
+      { id: "ses_beta", title: "Beta Tab" },
+    ],
+    initialCurrent: "ses_alpha",
+  })
+
+  const [searchReq, setSearchReq] = createSignal(0)
+  let configApi!: ReturnType<typeof useConfig>
+  let tabsApi!: ReturnType<typeof useLocalTabs>
+  let indexingApi!: ReturnType<typeof useIndexing>
+
+  const RealSettingsHost = () => {
+    configApi = useConfig()
+    tabsApi = useLocalTabs()
+    indexingApi = useIndexing()
+    return (
+      <div style={{ display: "flex", "flex-direction": "column", height: "600px" }}>
+        <SessionTabStrip />
+        <div style={{ display: "flex", "flex-direction": "column", flex: 1, "min-height": 0 }}>
+          <Settings tab="models" searchRequest={searchReq()} />
+        </div>
+      </div>
+    )
+  }
+
+  const root = document.createElement("div")
+  document.body.append(root)
+  const dispose = render(
+    () => (
+      <DialogProvider>
+        <VSCodeProvider>
+          <LanguageProvider>
+            <ServerContext.Provider value={mocks.serverValue}>
+              <ProviderContext.Provider value={mocks.providerValue}>
+                <ConfigContext.Provider value={mocks.configValue}>
+                  <DisplayContext.Provider value={mocks.displayValue}>
+                    <IndexingProvider>
+                      <KiloEmbeddingModelsContext.Provider value={mocks.embeddingValue}>
+                        <SpeechToTextModelsContext.Provider value={mocks.sttValue}>
+                          <SessionContext.Provider value={mocks.sessionValue}>
+                            <MemoryContext.Provider value={mocks.memoryValue}>
+                              <LocalTabsProvider>
+                                <TabConfigProvider>
+                                  <RealSettingsHost />
+                                </TabConfigProvider>
+                              </LocalTabsProvider>
+                            </MemoryContext.Provider>
+                          </SessionContext.Provider>
+                        </SpeechToTextModelsContext.Provider>
+                      </KiloEmbeddingModelsContext.Provider>
+                    </IndexingProvider>
+                  </DisplayContext.Provider>
+                </ConfigContext.Provider>
+              </ProviderContext.Provider>
+            </ServerContext.Provider>
+          </LanguageProvider>
+        </VSCodeProvider>
+      </DialogProvider>
+    ),
+    root,
+  )
+
+  try {
+    await window.happyDOM.waitUntilComplete()
+
+    // Real Settings renders Tab Settings header + Alpha Tab badge
+    assert.ok(root.textContent?.includes("Tab Settings"))
+    assert.ok(root.textContent?.includes("Alpha Tab"))
+
+    // Trigger Settings Search once (focusTick becomes 1), flush both Happy-DOM rAFs and the 50ms retry timer
+    const searchInputBefore = root.querySelector<HTMLInputElement>('[data-component="settings-search"] input')
+    assert.ok(searchInputBefore, "SettingsSearch input should mount inside Settings")
+    setSearchReq(1)
+    await window.happyDOM.waitUntilComplete()
+    await new Promise((r) => setTimeout(r, 80))
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(document.activeElement, searchInputBefore, "initial searchRequest focuses SettingsSearch")
+
+    // Stage an unsaved edit on Alpha Tab and verify per-tab save bar appears
+    configApi.updateConfig({ compaction: { threshold_percent: 35 } })
+    await window.happyDOM.waitUntilComplete()
+    assert.ok(
+      root.querySelector(".settings-save-bar-label")?.textContent?.includes("Alpha Tab"),
+      "save bar names the active tab",
+    )
+
+    // Blur search box, focus Beta tab button and click it — SettingsSearch must NOT remount or steal focus back!
+    const tabButtons = Array.from(root.querySelectorAll<HTMLElement>('[data-component="session-tabs"] [role="tab"]'))
+    assert.equal(tabButtons.length, 2)
+    searchInputBefore.blur()
+    tabButtons[1]!.focus()
+    assert.notEqual(document.activeElement, searchInputBefore, "focus moved off SettingsSearch before switching tabs")
+    const origFocus = searchInputBefore.focus.bind(searchInputBefore)
+    let searchFocusCalls = 0
+    searchInputBefore.focus = (...args: Parameters<HTMLElement["focus"]>) => {
+      searchFocusCalls += 1
+      return origFocus(...args)
+    }
+    tabButtons[1]!.click()
+    await window.happyDOM.waitUntilComplete()
+    await new Promise((r) => setTimeout(r, 80))
+    await window.happyDOM.waitUntilComplete()
+
+    const searchInputAfter = root.querySelector<HTMLInputElement>('[data-component="settings-search"] input')
+    assert.equal(searchInputAfter, searchInputBefore, "switching tabs keeps SettingsSearch mounted")
+    assert.equal(searchFocusCalls, 0, "switching tabs must not re-invoke SettingsSearch input.focus()")
+    assert.notEqual(
+      document.activeElement,
+      searchInputAfter,
+      "switching tabs after a prior search must not steal focus back into SettingsSearch",
+    )
+    assert.equal(root.querySelector(".settings-save-bar"), null, "Beta Tab has clean save bar")
+    assert.ok(root.textContent?.includes("Beta Tab"))
+
+    // Switch back to Alpha Tab — Alpha's staged save bar reappears cleanly
+    tabButtons[0]!.click()
+    await window.happyDOM.waitUntilComplete()
+    assert.ok(
+      root.querySelector(".settings-save-bar-label")?.textContent?.includes("Alpha Tab"),
+      "returning to Alpha Tab restores Alpha's unsaved changes save bar",
+    )
+
+    // Add a pending tab, configure draft indexing + unsaved config draft, then close it
+    const pendingId = tabsApi!.add()
+    await window.happyDOM.waitUntilComplete()
+    mocks.sessionValue.setSessionIndexing({ enabled: true, includePaths: ["uniStemCourseSimulators"] }, pendingId)
+    configApi.updateConfig({ compaction: { threshold_percent: 22 } })
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(configApi.isDirty(), true)
+
+    postedMessages.length = 0
+    tabsApi!.close(pendingId)
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(mocks.sessionValue.sessionIndexing(pendingId), null, "closing pending tab clears indexing override")
+    assert.ok(
+      postedMessages.some(
+        (m) => m.type === "requestIndexingStatus" && m.draftKey === pendingId && m.indexingOverride === null,
+      ),
+      "closing pending tab cancels backend activeDraftIndexing tracking",
+    )
+
+    // IndexingProvider clears stale subfolders on workspaceDirectoryChanged
+    post({ type: "workspaceSubfoldersLoaded", root: "/workspace-a", folders: ["uniStemCourseSimulators"] })
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(indexingApi.subfoldersLoaded(), true)
+    assert.deepEqual(indexingApi.subfolders(), ["uniStemCourseSimulators"])
+
+    post({ type: "workspaceDirectoryChanged", directory: "/workspace-b" })
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(indexingApi.subfoldersLoaded(), false)
+    assert.deepEqual(indexingApi.subfolders(), [])
+    assert.equal(indexingApi.workspaceRoot(), "/workspace-b")
   } finally {
     dispose()
     root.remove()

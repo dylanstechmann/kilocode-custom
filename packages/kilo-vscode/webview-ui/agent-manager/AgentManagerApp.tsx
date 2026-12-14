@@ -4,6 +4,7 @@ import {
   batch,
   For,
   Show,
+  createComputed,
   createSignal,
   createMemo,
   createEffect,
@@ -319,6 +320,7 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
     setHistorySwitches([])
   }
   const settingsView = createAgentManagerSettingsState({
+    canOpen: () => !restricted(),
     onOpen: () => {
       comments.cancel()
       closeHistory()
@@ -328,6 +330,10 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
     onClose: () => requestChatFocus(),
     onTabChanged: (tab) => vscode.postMessage({ type: "settingsTabChanged", tab }),
   })
+  const setReview = (active: boolean) => {
+    if (active) settingsView.hideSettings()
+    setReviewActive(active)
+  }
   const overlayOpen = () => history() || settingsView.open()
   const closeOverlays = () => {
     closeHistory()
@@ -481,7 +487,7 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
   })
   const closedDrafts = new Set<string>()
   const [activePendingId, setActivePendingId] = createSignal<string | undefined>()
-  createEffect(() => {
+  createComputed(() => {
     props.onPendingTabIdChange?.(selection() === LOCAL ? activePendingId() : undefined)
   })
   const [terminalFont, setTerminalFont] = createSignal<TerminalFont>({
@@ -1012,7 +1018,7 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
 
   const selectionDeps = {
     saveTabMemory,
-    setReviewActive,
+    setReviewActive: setReview,
     setSelection,
     post: (msg: unknown) => vscode.postMessage(msg as never),
     tabMemory,
@@ -1119,7 +1125,10 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
   const preserveSidebarScroll = createSidebarScrollPreserver(() => selection() ?? session.currentSessionID())
   const applyActiveState = createProjectHydration({
     switch: (state) => applyProjectSwitch(state),
-    restricted: setRestricted,
+    restricted: (value) => {
+      if (value) settingsView.hideSettings()
+      setRestricted(value)
+    },
     repo: setIsGitRepo,
     loaded: () => setWorktreesLoaded(true),
     sessionsLoaded: () => setSessionsLoaded(true),
@@ -1210,7 +1219,7 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
       else if (msg.action === "advancedWorktree") showNewWorktreeDialog()
       else if (msg.action === "closeWorktree") closeSelectedWorktree("arm")
       else if (msg.action === "showShortcuts") handleShowKeyboardShortcuts()
-      else if (msg.action === "focusInput") focusCtl.focus()
+      else if (msg.action === "focusInput" && !settingsView.open()) focusCtl.focus()
       else if (msg.action === "focusSearch") {
         settingsView.hideSettings()
         focusChatSearch({ history: setHistory, review: setReviewActive, terminal: () => terms.setActiveId(undefined) })
@@ -1882,6 +1891,14 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
     }
     if (pending) {
       closedDrafts.add(sessionId)
+      if (session.sessionIndexing(sessionId)) {
+        session.setSessionIndexing(null, sessionId)
+        vscode.postMessage({ type: "requestIndexingStatus", draftKey: sessionId, indexingOverride: null })
+      }
+      if (session.tabSettings(sessionId)) {
+        session.setTabSettings(null, sessionId)
+      }
+      window.dispatchEvent(new CustomEvent("kilo:tab-closed", { detail: { id: sessionId } }))
       if (session.isSubmitting(sessionId) || isPendingSend(sessionId)) discardPendingDraft(sessionId)
       queueMicrotask(() => deletePendingDraft(sessionId))
     }
@@ -1942,6 +1959,7 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
     selectSessionTab,
     clearSession: () => session.clearCurrentSession(),
     resetOthers: () => {
+      settingsView.hideSettings()
       tabs.remember()
       setReviewActive(false)
       setActivePendingId(undefined)
@@ -2017,7 +2035,7 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
       reviewId: REVIEW_TAB_ID,
       reviewOpen,
       setReviewOpen: setReviewOpenForSelection,
-      setReviewActive,
+      setReviewActive: setReview,
       tabLookup,
       setActivePendingId,
       clearSession: session.clearCurrentSession,
@@ -2244,6 +2262,7 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
           }}
           onTerminalDestinationChoose={sideCtl.choose}
           settingsOpen={settingsView.open}
+          showSettings={() => !restricted()}
           onToggleSettings={settingsView.toggleSettings}
           track={metrics.click}
         />

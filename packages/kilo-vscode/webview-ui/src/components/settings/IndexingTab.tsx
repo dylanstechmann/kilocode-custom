@@ -1,4 +1,4 @@
-import { Component, For, Show, createEffect, createMemo, createSignal, onMount } from "solid-js"
+import { Component, For, Show, createEffect, createMemo, createSignal, on, onMount } from "solid-js"
 import { Button } from "@kilocode/kilo-ui/button"
 import { Card } from "@kilocode/kilo-ui/card"
 import { Collapsible } from "@kilocode/kilo-ui/collapsible"
@@ -163,9 +163,22 @@ const IndexingTab: Component = () => {
   const effectiveTone = createMemo(() => indexingTone(effectiveStatus()))
   const effectiveLabel = createMemo(() => formatIndexingLabel(effectiveStatus()))
 
+  const refreshSubfoldersForTab = () => {
+    const id = scopeId()
+    indexing.refreshSubfolders(isRemoteSessionID(id) ? id : null)
+  }
+
   onMount(() => {
-    indexing.refreshSubfolders()
+    refreshSubfoldersForTab()
   })
+
+  createEffect(
+    on(
+      () => server.workspaceDirectory(),
+      () => refreshSubfoldersForTab(),
+      { defer: true },
+    ),
+  )
 
   createEffect(() => {
     const id = scopeId()
@@ -195,7 +208,7 @@ const IndexingTab: Component = () => {
   const setEnabled = (nextEnabled: boolean) => {
     if (nextEnabled && needsFolderBeforeEnable()) {
       if (!indexing.subfoldersLoaded()) {
-        indexing.refreshSubfolders()
+        refreshSubfoldersForTab()
         setScopeGuardError(
           "Loading workspace subfolders… select a project subfolder below (or explicitly click 'Whole Workspace') first.",
         )
@@ -517,7 +530,7 @@ const IndexingTab: Component = () => {
               </span>
             </div>
             <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
-              <Button size="small" variant="ghost" onClick={() => indexing.refreshSubfolders()}>
+              <Button size="small" variant="ghost" onClick={refreshSubfoldersForTab}>
                 Refresh
               </Button>
               <Button

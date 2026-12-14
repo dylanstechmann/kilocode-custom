@@ -136,12 +136,24 @@ export const LocalTabsProvider: ParentComponent = (props) => {
     return id
   }
 
+  const cleanupPendingTab = (id: string) => {
+    if (session.sessionIndexing?.(id)) {
+      session.setSessionIndexing?.(null, id)
+      vscode.postMessage({ type: "requestIndexingStatus", draftKey: id, indexingOverride: null })
+    }
+    if (session.tabSettings?.(id)) {
+      session.setTabSettings?.(null, id)
+    }
+    window.dispatchEvent(new CustomEvent("kilo:tab-closed", { detail: { id } }))
+  }
+
   const close = (id: string) => {
     const before = active()
     const next = closeTab(current(), id, pending)
     apply(next)
     if (before === id || before !== next.active) focus(next.active)
     if (isPendingTab(id)) {
+      cleanupPendingTab(id)
       if (session.isSubmitting(id) || isPendingSend(id)) discardPendingDraft(id)
       queueMicrotask(() => deletePendingDraft(id))
     }
@@ -155,6 +167,7 @@ export const LocalTabsProvider: ParentComponent = (props) => {
     focus(next.active)
     const drafts = removed.filter(isPendingTab)
     for (const id of drafts) {
+      cleanupPendingTab(id)
       if (session.isSubmitting(id) || isPendingSend(id)) discardPendingDraft(id)
     }
     if (drafts.length > 0) queueMicrotask(() => drafts.forEach(deletePendingDraft))
@@ -175,6 +188,7 @@ export const LocalTabsProvider: ParentComponent = (props) => {
     apply(next)
     focus(next.active)
     for (const pending of removed) {
+      cleanupPendingTab(pending)
       if (session.isSubmitting(pending) || isPendingSend(pending)) discardPendingDraft(pending)
     }
     queueMicrotask(() => removed.forEach(deletePendingDraft))

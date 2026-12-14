@@ -653,6 +653,8 @@ export interface SetSessionIndexingMessage {
 
 export interface ListWorkspaceSubfoldersMessage {
   type: "listWorkspaceSubfolders"
+  /** Optional explicit remote session ID (or `null` for project root / local draft) to avoid tab-switch races. */
+  sessionID?: string | null
 }
 
 export interface RescanSessionIndexingMessage {

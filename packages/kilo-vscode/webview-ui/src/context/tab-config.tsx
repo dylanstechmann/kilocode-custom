@@ -6,6 +6,7 @@ import { DisplayContext, useDisplay } from "./display"
 import { useLocalTabs } from "./local-tabs"
 import { useSession } from "./session"
 import { useVSCode } from "./vscode"
+import { COMPOSER } from "./session-model-store"
 import { hasTabSettingsOverride } from "./session-tab-settings-state"
 import { mergeTabSettingsPatch, resolveActiveTabId, resolveTabConfig, resolveTabTitle } from "./tab-config-utils"
 import type { Config, ExtensionMessage, ReasoningDisplay } from "../types/messages"
@@ -44,42 +45,57 @@ export const TabConfigProvider: ParentComponent<TabConfigProviderProps> = (props
   const [configDrafts, setConfigDrafts] = createSignal<Record<string, Partial<Config>>>({})
   const [settingsDrafts, setSettingsDrafts] = createSignal<Record<string, Record<string, unknown>>>({})
 
-  // Carry any unsaved staged tab drafts across draft-to-session promotion and drop deleted sessions.
+  const dropDrafts = (id: string) => {
+    setConfigDrafts((prev) => {
+      if (!(id in prev)) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+    setSettingsDrafts((prev) => {
+      if (!(id in prev)) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }
+
+  // Carry any unsaved staged tab drafts across draft-to-session promotion (including COMPOSER drafts)
+  // and drop drafts when sessions are deleted or pending tabs are closed.
   const unsubSessionMessages = vscode.onMessage((message: ExtensionMessage) => {
     if (message.type === "sessionCreated" && message.draftID) {
       const from = message.draftID
       const to = message.session.id
+      const allowComposerFallback = !/^(?:sidebar-)?pending:/.test(from)
       setConfigDrafts((prev) => {
-        if (!(from in prev)) return prev
-        const next = { ...prev, [to]: prev[from]! }
-        delete next[from]
+        const source = from in prev ? from : allowComposerFallback && COMPOSER in prev ? COMPOSER : undefined
+        if (!source) return prev
+        const next = { ...prev, [to]: prev[source]! }
+        delete next[source]
         return next
       })
       setSettingsDrafts((prev) => {
-        if (!(from in prev)) return prev
-        const next = { ...prev, [to]: prev[from]! }
-        delete next[from]
+        const source = from in prev ? from : allowComposerFallback && COMPOSER in prev ? COMPOSER : undefined
+        if (!source) return prev
+        const next = { ...prev, [to]: prev[source]! }
+        delete next[source]
         return next
       })
       return
     }
     if (message.type === "sessionDeleted") {
-      const id = message.sessionID
-      setConfigDrafts((prev) => {
-        if (!(id in prev)) return prev
-        const next = { ...prev }
-        delete next[id]
-        return next
-      })
-      setSettingsDrafts((prev) => {
-        if (!(id in prev)) return prev
-        const next = { ...prev }
-        delete next[id]
-        return next
-      })
+      dropDrafts(message.sessionID)
     }
   })
-  onCleanup(unsubSessionMessages)
+  const onTabClosed = (event: Event) => {
+    const id = (event as CustomEvent<{ id?: unknown }>).detail?.id
+    if (typeof id === "string" && id) dropDrafts(id)
+  }
+  window.addEventListener("kilo:tab-closed", onTabClosed)
+  onCleanup(() => {
+    unsubSessionMessages()
+    window.removeEventListener("kilo:tab-closed", onTabClosed)
+  })
 
   const tabId = createMemo(() =>
     resolveActiveTabId({

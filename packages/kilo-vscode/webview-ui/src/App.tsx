@@ -511,7 +511,9 @@ const AppContent: Component = () => {
                 <Show when={tabs && showTabStrip(tabs.ids())}>
                   <SessionTabStrip />
                 </Show>
-                <div style={{ flex: 1, "min-height": 0, overflow: "hidden" }}>
+                <div
+                  style={{ display: "flex", "flex-direction": "column", flex: 1, "min-height": 0, overflow: "hidden" }}
+                >
                   <Settings
                     tab={settingsTab()}
                     subtab={settingsSubtab()}

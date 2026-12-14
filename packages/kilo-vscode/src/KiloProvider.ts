@@ -1840,7 +1840,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           await this.handleSetSessionTabSettings(message.sessionID, message.tabSettings)
           break
         case "listWorkspaceSubfolders":
-          await this.handleListWorkspaceSubfolders()
+          await this.handleListWorkspaceSubfolders(message.sessionID)
           break
         case "rescanSessionIndexing":
           await this.handleRescanSessionIndexing(message.sessionID, message.indexingOverride, message.draftKey)
@@ -3274,8 +3274,9 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     }
   }
 
-  private async handleListWorkspaceSubfolders(): Promise<void> {
-    const root = this.getWorkspaceDirectory(this.currentSession?.id)
+  private async handleListWorkspaceSubfolders(sessionID?: string | null): Promise<void> {
+    const sid = sessionID === null ? undefined : (sessionID ?? this.contextSessionID ?? this.currentSession?.id)
+    const root = this.getWorkspaceDirectory(sid)
     const folders = await listWorkspaceSubfolders(root)
     this.postMessage({ type: "workspaceSubfoldersLoaded", folders, root })
   }

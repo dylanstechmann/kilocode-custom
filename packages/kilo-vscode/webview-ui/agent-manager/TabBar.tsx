@@ -70,6 +70,7 @@ export interface TabBarProps {
   onTerminalDestinationOpen: () => void
   onTerminalDestinationChoose: (destination: TerminalDestination) => void
   settingsOpen: () => boolean
+  showSettings?: () => boolean
   onToggleSettings: () => void
   track: ReturnType<typeof tracker>["click"]
 }
@@ -83,19 +84,21 @@ export const TabBar: Component<TabBarProps> = (props) => (
         <div class="am-tab-leading">
           <SidebarToggleButton collapsed={props.collapsed} onClick={props.onToggleSidebar} />
         </div>
-        <div class="am-tab-actions">
-          <Tooltip value="Tab Settings" placement="bottom" openDelay={0}>
-            <IconButton
-              icon="settings-gear"
-              size="small"
-              variant="ghost"
-              aria-label="Tab Settings"
-              aria-pressed={props.settingsOpen()}
-              data-active={props.settingsOpen() ? "" : undefined}
-              onClick={props.onToggleSettings}
-            />
-          </Tooltip>
-        </div>
+        <Show when={props.showSettings?.() !== false}>
+          <div class="am-tab-actions">
+            <Tooltip value="Tab Settings" placement="bottom" openDelay={0}>
+              <IconButton
+                icon="settings-gear"
+                size="small"
+                variant="ghost"
+                aria-label="Tab Settings"
+                aria-pressed={props.settingsOpen()}
+                data-active={props.settingsOpen() ? "" : undefined}
+                onClick={props.onToggleSettings}
+              />
+            </Tooltip>
+          </div>
+        </Show>
       </div>
     }
   >

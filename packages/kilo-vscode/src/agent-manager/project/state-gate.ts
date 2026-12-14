@@ -48,3 +48,31 @@ export const STATE_GATED = new Set<string>([
   "agentManager.browser.input",
   "agentManager.browser.devtools",
 ])
+
+/**
+ * Whether an inbound Agent Manager webview message requires a resolved
+ * `ProjectContext` before dispatch. Messages that carry an explicit `projectId`
+ * (unknown project) or belong to the Agent Manager project/worktree protocol
+ * must fail closed when no context is available; generic KiloProvider messages
+ * (settings, config, indexing, providers, etc.) pass through even in a
+ * zero-project window.
+ */
+export function requiresProjectContext(m: { type?: unknown; projectId?: unknown }): boolean {
+  if (typeof m.projectId === "string") return true
+  if (typeof m.type !== "string") return true
+  return m.type.startsWith("agentManager.") || m.type === "continueInWorktree"
+}
+
+/**
+ * Fallback handler for `AgentManagerProvider.onMessage` when `messageProject`
+ * resolves no context (unknown `projectId` or zero active projects).
+ */
+export function fallbackWithoutProject(
+  m: { type?: unknown; projectId?: unknown },
+  msg: Record<string, unknown>,
+  log: (...args: unknown[]) => void,
+): Record<string, unknown> | null {
+  if (!requiresProjectContext(m)) return msg
+  log(`dropping ${String(m.type)}: message targets an unknown project`)
+  return null
+}

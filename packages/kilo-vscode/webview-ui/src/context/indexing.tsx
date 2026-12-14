@@ -15,7 +15,7 @@ interface IndexingContextValue {
   subfolders: Accessor<string[]>
   subfoldersLoaded: Accessor<boolean>
   workspaceRoot: Accessor<string>
-  refreshSubfolders: () => void
+  refreshSubfolders: (sessionID?: string | null) => void
   requestStatus: (
     sessionID?: string,
     indexingOverride?: SessionIndexingOverride | null,
@@ -51,6 +51,14 @@ export const IndexingProvider: ParentComponent = (props) => {
   const [workspaceRoot, setWorkspaceRoot] = createSignal("")
 
   const unsubscribe = vscode.onMessage((message: ExtensionMessage) => {
+    if (message.type === "workspaceDirectoryChanged") {
+      if (message.directory !== workspaceRoot()) {
+        setSubfolders([])
+        setSubfoldersLoaded(false)
+        setWorkspaceRoot(message.directory)
+      }
+      return
+    }
     if (message.type === "workspaceSubfoldersLoaded") {
       setSubfolders(message.folders)
       setSubfoldersLoaded(true)
@@ -86,8 +94,11 @@ export const IndexingProvider: ParentComponent = (props) => {
     }
   })
 
-  const refreshSubfolders = () => {
-    vscode.postMessage({ type: "listWorkspaceSubfolders" })
+  const refreshSubfolders = (sessionID?: string | null) => {
+    vscode.postMessage({
+      type: "listWorkspaceSubfolders",
+      ...(sessionID !== undefined ? { sessionID } : {}),
+    })
   }
 
   const requestStatus = (

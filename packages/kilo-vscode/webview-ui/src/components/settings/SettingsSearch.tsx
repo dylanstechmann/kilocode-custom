@@ -1,4 +1,4 @@
-import { Component, Show, createEffect } from "solid-js"
+import { Component, Show, createEffect, on, onCleanup } from "solid-js"
 import { Icon } from "@kilocode/kilo-ui/icon"
 import { IconButton } from "@kilocode/kilo-ui/icon-button"
 import { useLanguage } from "../../context/language"
@@ -31,20 +31,39 @@ const SettingsSearch: Component<SettingsSearchProps> = (props) => {
   // fall back to the default when the host has not forwarded it yet.
   const binding = () => shortcuts().bindings.settingsSearch ?? (macHost() ? "⌘F" : "Ctrl+F")
 
-  createEffect(() => {
-    if (!props.focusRequest) return
-    // Kobalte focus handling and the VS Code panel reveal can steal focus
-    // shortly after the shortcut fires, so retry like the chat search does.
-    const focus = () => inputRef?.focus({ preventScroll: true })
-    focus()
-    queueMicrotask(focus)
-    requestAnimationFrame(() => {
-      focus()
-      requestAnimationFrame(focus)
-      setTimeout(focus, 0)
-      setTimeout(focus, 50)
-    })
-  })
+  createEffect(
+    on(
+      () => props.focusRequest,
+      (request) => {
+        if (!request) return
+        // Kobalte focus handling and the VS Code panel reveal can steal focus
+        // shortly after the shortcut fires, so retry like the chat search does.
+        let cancelled = false
+        let raf1: number | undefined
+        let raf2: number | undefined
+        let t0: ReturnType<typeof setTimeout> | undefined
+        let t50: ReturnType<typeof setTimeout> | undefined
+        const focus = () => {
+          if (!cancelled) inputRef?.focus({ preventScroll: true })
+        }
+        focus()
+        queueMicrotask(focus)
+        raf1 = requestAnimationFrame(() => {
+          focus()
+          raf2 = requestAnimationFrame(focus)
+          t0 = setTimeout(focus, 0)
+          t50 = setTimeout(focus, 50)
+        })
+        onCleanup(() => {
+          cancelled = true
+          if (raf1 !== undefined) cancelAnimationFrame(raf1)
+          if (raf2 !== undefined) cancelAnimationFrame(raf2)
+          if (t0 !== undefined) clearTimeout(t0)
+          if (t50 !== undefined) clearTimeout(t50)
+        })
+      },
+    ),
+  )
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "ArrowDown") {

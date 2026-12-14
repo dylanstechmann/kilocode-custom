@@ -10,7 +10,7 @@ import { WorktreeManager, type CreateWorktreeResult } from "./WorktreeManager"
 import { remoteRef, WorktreeStateManager, type Worktree } from "./WorktreeStateManager"
 import { composeDiffId, normalizeScope } from "./diff-scope"
 import { handleSection } from "./section-handler"
-import { STATE_GATED } from "./project/state-gate"
+import { fallbackWithoutProject, STATE_GATED } from "./project/state-gate"
 import {
   addSessionToLifecycleWorktree,
   closeLifecycleSession,
@@ -576,10 +576,7 @@ export class AgentManagerProvider implements Disposable {
     const m = msg as unknown as AgentManagerInMessage
     if (await handleProjectMessage(m, this.projects)) return null
     const ctx = this.messageProject(m)
-    if (!ctx) {
-      this.log(`dropping ${m.type}: message targets an unknown project`)
-      return null
-    }
+    if (!ctx) return fallbackWithoutProject(m, msg, (...args) => this.log(...args))
     return this.projectScope.run(ctx, () => this.dispatchMessage(m, msg, ctx))
   }
 

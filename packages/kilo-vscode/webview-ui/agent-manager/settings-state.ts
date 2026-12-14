@@ -9,6 +9,7 @@ export interface AgentManagerSettingsOpenOptions {
 }
 
 export interface AgentManagerSettingsStateDeps {
+  canOpen?: () => boolean
   onOpen?: () => void
   onClose?: () => void
   onTabChanged?: (tab: string) => void
@@ -29,6 +30,7 @@ export function createAgentManagerSettingsState(deps: AgentManagerSettingsStateD
   const [search, setSearch] = createSignal(0)
 
   const openSettings = (opts?: AgentManagerSettingsOpenOptions) => {
+    if (deps.canOpen && !deps.canOpen()) return
     deps.onOpen?.()
     if (opts?.tab) setTab(opts.tab)
     setSubtab(opts?.subtab)

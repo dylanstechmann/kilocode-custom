@@ -1,4 +1,4 @@
-import { Component, createSignal, createEffect, createMemo, lazy, on, onCleanup, Show } from "solid-js"
+import { Component, ParentComponent, createSignal, createEffect, createMemo, lazy, on, onCleanup, Show } from "solid-js"
 import { Icon } from "@kilocode/kilo-ui/icon"
 import { Tabs } from "@kilocode/kilo-ui/tabs"
 import { Button } from "@kilocode/kilo-ui/button"
@@ -361,6 +361,14 @@ const Settings: Component<SettingsProps> = (props) => {
 
   const tabScopeKey = () => tabConfig?.tabId() ?? "default"
 
+  // Key only the active panel's inner component by tab ID so switching tabs resets transient
+  // local field drafts without remounting Tabs.List or SettingsSearch (which would steal focus).
+  const TabScoped: ParentComponent = (scoped) => (
+    <Show when={tabScopeKey()} keyed>
+      {(_scope) => scoped.children}
+    </Show>
+  )
+
   createEffect(
     on(
       tabScopeKey,
@@ -437,19 +445,17 @@ const Settings: Component<SettingsProps> = (props) => {
         </Tooltip>
       </div>
 
-      {/* Settings tabs — keyed by active tab ID so switching tabs resets transient local field drafts */}
-      <Show when={tabScopeKey()} keyed>
-        {(_scope) => (
-          <Tabs
-            orientation="vertical"
-            variant="settings"
-            value={active()}
-            onChange={(tab) => {
-              if (search.searching()) search.clear()
-              onTabChange(tab)
-            }}
-            style={{ flex: 1, overflow: "hidden" }}
-          >
+      {/* Settings tabs */}
+      <Tabs
+        orientation="vertical"
+        variant="settings"
+        value={active()}
+        onChange={(tab) => {
+          if (search.searching()) search.clear()
+          onTabChange(tab)
+        }}
+        style={{ flex: 1, overflow: "hidden" }}
+      >
         <Tabs.List>
           <div data-slot="settings-search-slot">
             <SettingsSearch
@@ -539,74 +545,104 @@ const Settings: Component<SettingsProps> = (props) => {
 
         <Tabs.Content value="models">
           <h3>{language.t("settings.models.title")}</h3>
-          <ModelsTab />
+          <TabScoped>
+            <ModelsTab />
+          </TabScoped>
         </Tabs.Content>
         <Tabs.Content value="providers">
           <h3>{language.t("settings.providers.title")}</h3>
-          <ProvidersTab />
+          <TabScoped>
+            <ProvidersTab />
+          </TabScoped>
         </Tabs.Content>
         <Tabs.Content value="agentBehaviour">
           <h3>{language.t("settings.agentBehaviour.title")}</h3>
-          <AgentBehaviourTab
-            subtab={props.subtab}
-            focus={props.focus}
-            onNavigationConsumed={props.onAgentBehaviourNavigationConsumed}
-          />
+          <TabScoped>
+            <AgentBehaviourTab
+              subtab={props.subtab}
+              focus={props.focus}
+              onNavigationConsumed={props.onAgentBehaviourNavigationConsumed}
+            />
+          </TabScoped>
         </Tabs.Content>
         <Tabs.Content value="autoApprove">
           <h3>{language.t("settings.autoApprove.title")}</h3>
-          <AutoApproveTab />
+          <TabScoped>
+            <AutoApproveTab />
+          </TabScoped>
         </Tabs.Content>
         <Show when={props.agentManagerSettings}>
           <Tabs.Content value="agentManager">
             <h3>{language.t("agentManager.settings.title")}</h3>
-            <AgentManagerTab projectId={props.agentManagerProjectId} />
+            <TabScoped>
+              <AgentManagerTab projectId={props.agentManagerProjectId} />
+            </TabScoped>
           </Tabs.Content>
         </Show>
         <Tabs.Content value="browser">
           <h3>{language.t("settings.webTools.title")}</h3>
-          <BrowserTab />
+          <TabScoped>
+            <BrowserTab />
+          </TabScoped>
         </Tabs.Content>
         <Tabs.Content value="checkpoints">
           <h3>{language.t("settings.checkpoints.title")}</h3>
-          <CheckpointsTab />
+          <TabScoped>
+            <CheckpointsTab />
+          </TabScoped>
         </Tabs.Content>
         <Tabs.Content value="display">
           <h3>{language.t("settings.display.title")}</h3>
-          <DisplayTab />
+          <TabScoped>
+            <DisplayTab />
+          </TabScoped>
         </Tabs.Content>
         <Tabs.Content value="notifications">
           <h3>{language.t("settings.notifications.title")}</h3>
-          <NotificationsTab />
+          <TabScoped>
+            <NotificationsTab />
+          </TabScoped>
         </Tabs.Content>
         <Tabs.Content value="context">
           <h3>{language.t("settings.context.title")}</h3>
-          <ContextTab onNavigateToModels={() => onTabChange("models")} />
+          <TabScoped>
+            <ContextTab onNavigateToModels={() => onTabChange("models")} />
+          </TabScoped>
         </Tabs.Content>
 
         <Tabs.Content value="commitMessage">
           <h3>{language.t("settings.commitMessage.title")}</h3>
-          <CommitMessageTab />
+          <TabScoped>
+            <CommitMessageTab />
+          </TabScoped>
         </Tabs.Content>
         <Show when={indexing()}>
           <Tabs.Content value="indexing">
             <h3>{language.t("settings.indexing.title")}</h3>
-            <IndexingTab />
+            <TabScoped>
+              <IndexingTab />
+            </TabScoped>
           </Tabs.Content>
         </Show>
         <Tabs.Content value="experimental">
           <h3>{language.t("settings.experimental.title")}</h3>
-          <ExperimentalTab />
+          <TabScoped>
+            <ExperimentalTab />
+          </TabScoped>
         </Tabs.Content>
         <Show when={sandboxing()}>
           <Tabs.Content value="sandboxing">
             <h3>{language.t("settings.sandboxing.title")}</h3>
-            <SandboxingTab />
+            <TabScoped>
+              <SandboxingTab />
+            </TabScoped>
           </Tabs.Content>
         </Show>
         <Tabs.Content value="language">
           <h3>{language.t("settings.language.title")}</h3>
-          <LanguageTab />
+          <TabScoped>
+            <LanguageTab />
+          </TabScoped>
         </Tabs.Content>
         <Tabs.Content value="aboutKiloCode">
           <h3>{language.t("settings.aboutKiloCode.title")}</h3>
@@ -618,20 +654,18 @@ const Settings: Component<SettingsProps> = (props) => {
           />
         </Tabs.Content>
 
-            <Show when={search.searching()}>
-              <SettingsSearchResults
-                query={search.query()}
-                results={search.results()}
-                active={search.active()}
-                listId={search.listId}
-                tabs={searchTabs()}
-                onHover={search.setActive}
-                onSelect={search.select}
-              />
-            </Show>
-          </Tabs>
-        )}
-      </Show>
+        <Show when={search.searching()}>
+          <SettingsSearchResults
+            query={search.query()}
+            results={search.results()}
+            active={search.active()}
+            listId={search.listId}
+            tabs={searchTabs()}
+            onHover={search.setActive}
+            onSelect={search.select}
+          />
+        </Show>
+      </Tabs>
 
       {/* Save bar — the error stays visible even when nothing is dirty */}
       <Show when={saveError() || isDirty()}>

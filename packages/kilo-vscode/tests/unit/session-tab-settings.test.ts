@@ -23,6 +23,7 @@ import {
 import { createAgentManagerSettingsState } from "../../webview-ui/agent-manager/settings-state"
 import { createProjectWiring } from "../../src/agent-manager/project/wiring"
 import { handleProjectMessage } from "../../src/agent-manager/project/messages"
+import { fallbackWithoutProject, requiresProjectContext } from "../../src/agent-manager/project/state-gate"
 import type { GitOps } from "../../src/agent-manager/GitOps"
 import type { Host } from "../../src/agent-manager/host"
 import { COMPOSER } from "../../webview-ui/src/context/session-model-store"
@@ -809,5 +810,108 @@ describe("Agent Manager per-tab isolation and sidebar settings tab strip", () =>
     // Extension routes settings commands to Agent Manager when active
     expect(ext).toContain("agentManagerProvider.isActive() ? agentManagerProvider : (activeTabProvider() ?? provider)")
     expect(ext).toContain("agentManagerHost.setAgentManagerSettings(agentManagerProvider.settings)")
+  })
+
+  it("blocks Agent Manager settings open when canOpen returns false (restricted workspace)", () => {
+    let restricted = true
+    const state = createAgentManagerSettingsState({ canOpen: () => !restricted })
+
+    expect(state.handleMessage({ type: "action", action: "settingsButtonClicked" })).toBe(true)
+    expect(state.open()).toBe(false)
+    expect(state.handleMessage({ type: "navigate", view: "settings", tab: "indexing" })).toBe(true)
+    expect(state.open()).toBe(false)
+    expect(state.handleMessage({ type: "action", action: "focusSettingsSearch" })).toBe(true)
+    expect(state.open()).toBe(false)
+
+    restricted = false
+    expect(state.handleMessage({ type: "navigate", view: "settings", tab: "indexing" })).toBe(true)
+    expect(state.open()).toBe(true)
+    expect(state.tab()).toBe("indexing")
+  })
+
+  it("passes generic KiloProvider settings/indexing messages through when no project is active while failing closed on unknown projectId and agentManager.* messages", () => {
+    const logs: string[] = []
+    const log = (...args: unknown[]) => logs.push(args.map(String).join(" "))
+
+    for (const msg of [
+      { type: "requestConfig" },
+      { type: "setSessionTabSettings", sessionID: "ses_1", tabSettings: { config: { compaction: { threshold_percent: 30 } } } },
+      { type: "setSessionIndexing", sessionID: "ses_1", indexing: { enabled: true, includePaths: ["app"] } },
+      { type: "requestIndexingStatus", draftKey: "pending:1", indexingOverride: null },
+      { type: "listWorkspaceSubfolders", sessionID: null },
+      { type: "updateConfig", config: { indexing: { openai: { apiKey: "sk-test" } } } },
+      { type: "updateSetting", key: "fontSize", value: 15 },
+      { type: "openConfigFile", scope: "global" },
+    ]) {
+      expect(requiresProjectContext(msg)).toBe(false)
+      expect(fallbackWithoutProject(msg, msg, log)).toBe(msg)
+    }
+
+    for (const msg of [
+      { type: "agentManager.createWorktree" },
+      { type: "agentManager.requestState" },
+      { type: "continueInWorktree", sessionId: "ses_1" },
+      { type: "setSessionTabSettings", projectId: "prj-unknown", sessionID: "ses_1" },
+    ]) {
+      expect(requiresProjectContext(msg)).toBe(true)
+      expect(fallbackWithoutProject(msg, msg, log)).toBeNull()
+    }
+    expect(logs.length).toBe(4)
+  })
+
+  it("resolves listWorkspaceSubfolders for an explicit remote sessionID or explicit null project root without racing currentSession", async () => {
+    const os = await import("node:os")
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "kilo-subfolders-root-"))
+    const wtDir = fs.mkdtempSync(path.join(os.tmpdir(), "kilo-subfolders-wt-"))
+    fs.mkdirSync(path.join(rootDir, "uniStemCourseSimulators"))
+    fs.mkdirSync(path.join(wtDir, "worktree-only-dir"))
+
+    try {
+      let listener: ((msg: Record<string, unknown>) => Promise<void>) | undefined
+      const service = {
+        getClient: () => null,
+        getServerConfig: () => null,
+        onSessionAcknowledged: () => () => {},
+      }
+      const provider = new KiloProvider({} as never, service as never, undefined, {
+        rootDirectory: () => rootDir,
+      })
+      provider.setSessionDirectory("ses_wt1", wtDir)
+      ;(provider as unknown as { currentSession: { id: string } | null }).currentSession = { id: "ses_wt1" }
+      const posted: Array<Record<string, unknown>> = []
+      provider.postMessage = (msg) => void posted.push(msg as Record<string, unknown>)
+      ;(
+        provider as unknown as {
+          setupWebviewMessageHandler: (webview: {
+            onDidReceiveMessage: (cb: (msg: Record<string, unknown>) => Promise<void>) => { dispose: () => void }
+          }) => void
+        }
+      ).setupWebviewMessageHandler({
+        onDidReceiveMessage: (cb) => {
+          listener = cb
+          return { dispose: () => {} }
+        },
+      })
+
+      // Explicit null forces project root even while currentSession still points to the worktree
+      await listener!({ type: "listWorkspaceSubfolders", sessionID: null })
+      expect(posted.at(-1)).toEqual({
+        type: "workspaceSubfoldersLoaded",
+        root: rootDir,
+        folders: ["uniStemCourseSimulators"],
+      })
+
+      // Explicit remote sessionID resolves that worktree directly
+      ;(provider as unknown as { currentSession: { id: string } | null }).currentSession = null
+      await listener!({ type: "listWorkspaceSubfolders", sessionID: "ses_wt1" })
+      expect(posted.at(-1)).toEqual({
+        type: "workspaceSubfoldersLoaded",
+        root: wtDir,
+        folders: ["worktree-only-dir"],
+      })
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true })
+      fs.rmSync(wtDir, { recursive: true, force: true })
+    }
   })
 })

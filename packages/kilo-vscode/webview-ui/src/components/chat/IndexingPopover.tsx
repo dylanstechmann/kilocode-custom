@@ -119,8 +119,8 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
     setDimensionDraft(undefined)
     setScopeGuardError(undefined)
     if (next) {
-      indexing.refreshSubfolders()
       const id = sid()
+      indexing.refreshSubfolders(isRemoteSessionID(id) ? id : null)
       const current = override()
       if (current?.enabled === true) {
         if (isRemoteSessionID(id)) indexing.requestStatus(id)
@@ -146,7 +146,8 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
   const toggleEnabled = (nextEnabled: boolean) => {
     if (nextEnabled && needsFolderBeforeEnable()) {
       if (!indexing.subfoldersLoaded()) {
-        indexing.refreshSubfolders()
+        const id = sid()
+        indexing.refreshSubfolders(isRemoteSessionID(id) ? id : null)
         setScopeGuardError("Loading workspace subfolders… select a folder (or click Whole Workspace) first.")
         return
       }
