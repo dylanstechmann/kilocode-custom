@@ -7,6 +7,12 @@ import { getEmbeddingProfileKey, type EmbeddingProfile } from "./embedding-profi
 
 const log = Log.create({ service: "indexing-cache" })
 
+export function computeCacheFilename(workspacePath: string, profile?: EmbeddingProfile): string {
+  const hash = createHash("sha256").update(workspacePath).digest("hex")
+  const key = profile ? `-${getEmbeddingProfileKey(profile)}` : ""
+  return `roo-index-cache-${hash}${key}.json`
+}
+
 /**
  * Manages the file-hash cache for code indexing.
  *
@@ -24,9 +30,7 @@ export class CacheManager implements ICacheManager {
     private readonly workspacePath: string,
     profile?: EmbeddingProfile,
   ) {
-    const hash = createHash("sha256").update(workspacePath).digest("hex")
-    const key = profile ? `-${getEmbeddingProfileKey(profile)}` : ""
-    this.cachePath = path.join(cacheDirectory, `roo-index-cache-${hash}${key}.json`)
+    this.cachePath = path.join(cacheDirectory, computeCacheFilename(workspacePath, profile))
   }
 
   async initialize(): Promise<void> {

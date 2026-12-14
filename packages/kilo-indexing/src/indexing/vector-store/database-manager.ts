@@ -1,0 +1,1121 @@
+import { createHash } from "crypto"
+import { existsSync } from "fs"
+import fs from "fs/promises"
+import path from "path"
+import { v5 as uuidv5 } from "uuid"
+import { normalizeIncludePaths, type IndexingWatcherMode } from "../../config"
+import { FileIgnore } from "../../file/ignore"
+import { Log } from "../../util/log"
+import { QDRANT_CODE_BLOCK_NAMESPACE } from "../constants"
+import { computeCacheFilename } from "../cache-manager"
+import { getEmbeddingProfileKey, type EmbeddingProfile } from "../embedding-profile"
+import type { EmbedderProvider } from "../interfaces/manager"
+import { loadIgnore } from "../shared/load-ignore"
+import { loadLanceDB } from "./lancedb-loader"
+import { computeLanceDBName } from "./lancedb-vector-store"
+
+const log = Log.create({ service: "vector-db-manager" })
+const COLLECTIONS_FILE = "collections.json"
+const STREAM_WRITE_BATCH_SIZE = 1_000
+const DELETE_PATH_CHUNK_SIZE = 200
+
+export type VectorDatabaseKind = "unit" | "virtual" | "physical"
+
+export interface VectorDatabaseCollection {
+  id: string
+  name: string
+  workspacePath: string
+  kind: "virtual" | "physical"
+  /** Workspace-relative subfolder paths ([] = whole workspace). */
+  includePaths: string[]
+  /** Directory name inside lancedb/ when kind === "physical". */
+  dbName?: string
+  /** Source database IDs when created by merging existing databases (sources remain untouched). */
+  sourceIds?: string[]
+  provider: EmbedderProvider
+  modelId: string
+  dimension: number
+  watcherMode?: IndexingWatcherMode
+  createdAt: number
+  updatedAt: number
+}
+
+export interface VectorDatabaseInfo {
+  id: string
+  name: string
+  kind: VectorDatabaseKind
+  workspacePath: string
+  /** Workspace-relative subfolders ([] = whole workspace). */
+  includePaths: string[]
+  /** True when the database maps to the entire workspace root. */
+  isWholeWorkspace: boolean
+  dbName?: string
+  dbPath?: string
+  cachePath?: string
+  provider: EmbedderProvider
+  modelId: string
+  dimension: number
+  complete: boolean
+  chunkCount: number
+  fileCount: number
+  diskBytes: number
+  updatedAt: number
+  watcherMode?: IndexingWatcherMode
+  sourceIds?: string[]
+  /** True when this database belongs to the requested workspacePath (or matches its subfolders). */
+  inWorkspace: boolean
+}
+
+export interface CompactDatabaseResult {
+  beforeBytes: number
+  afterBytes: number
+  reclaimedBytes: number
+}
+
+export interface PruneDatabaseResult {
+  removedFiles: number
+  removedChunks: number
+  beforeBytes: number
+  afterBytes: number
+  reclaimedBytes: number
+}
+
+export interface ExtractSubfolderResult {
+  targetDbName: string
+  targetDbPath: string
+  targetCachePath: string
+  extractedFiles: number
+  extractedChunks: number
+  skippedIgnoredFiles: number
+  diskBytes: number
+}
+
+export interface MergeSourceDescriptor {
+  id: string
+  kind: VectorDatabaseKind
+  workspacePath: string
+  includePaths: string[]
+  dbPath?: string
+  cachePath?: string
+  provider: EmbedderProvider
+  modelId: string
+  dimension: number
+  /** For physical sources: unitDir root that stored filePath values are relative to. */
+  unitDir?: string
+}
+
+export interface MergeDatabaseResult {
+  collection: VectorDatabaseCollection
+  mergedChunks: number
+  mergedFiles: number
+  diskBytes: number
+}
+
+function escapeSql(value: string): string {
+  return value.replace(/'/g, "''")
+}
+
+function toPosix(value: string): string {
+  return value.replaceAll("\\", "/")
+}
+
+function slugify(value: string): string {
+  const cleaned = value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+  return cleaned || "merged"
+}
+
+function isValidProvider(value: unknown): value is EmbedderProvider {
+  return (
+    value === "kilo" ||
+    value === "openai" ||
+    value === "ollama" ||
+    value === "openai-compatible" ||
+    value === "gemini" ||
+    value === "mistral" ||
+    value === "vercel-ai-gateway" ||
+    value === "bedrock" ||
+    value === "openrouter" ||
+    value === "voyage"
+  )
+}
+
+export async function getDirectorySize(dir: string): Promise<{ bytes: number; mtimeMs: number }> {
+  let bytes = 0
+  let mtimeMs = 0
+  try {
+    const rootStat = await fs.stat(dir)
+    mtimeMs = rootStat.mtimeMs
+    if (!rootStat.isDirectory()) return { bytes: rootStat.size, mtimeMs }
+  } catch {
+    return { bytes: 0, mtimeMs: 0 }
+  }
+
+  const stack = [dir]
+  while (stack.length > 0) {
+    const current = stack.pop()!
+    let entries
+    try {
+      entries = await fs.readdir(current, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name)
+      if (entry.isDirectory()) {
+        stack.push(full)
+      } else if (entry.isFile()) {
+        try {
+          const st = await fs.stat(full)
+          bytes += st.size
+          if (st.mtimeMs > mtimeMs) mtimeMs = st.mtimeMs
+        } catch {
+          // ignore concurrent unlink
+        }
+      }
+    }
+  }
+  return { bytes, mtimeMs }
+}
+
+export function collectionsManifestPath(cacheDirectory: string): string {
+  return path.join(cacheDirectory, COLLECTIONS_FILE)
+}
+
+export async function readCollections(cacheDirectory: string): Promise<VectorDatabaseCollection[]> {
+  const file = collectionsManifestPath(cacheDirectory)
+  try {
+    const raw = await fs.readFile(file, "utf-8")
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const valid: VectorDatabaseCollection[] = []
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue
+      const rec = item as Record<string, unknown>
+      if (typeof rec.id !== "string" || !rec.id.trim()) continue
+      if (typeof rec.name !== "string" || !rec.name.trim()) continue
+      if (typeof rec.workspacePath !== "string" || !rec.workspacePath.trim()) continue
+      if (rec.kind !== "virtual" && rec.kind !== "physical") continue
+      if (!isValidProvider(rec.provider)) continue
+      if (typeof rec.modelId !== "string") continue
+      if (typeof rec.dimension !== "number" || !Number.isInteger(rec.dimension) || rec.dimension <= 0) continue
+      const includePaths = Array.isArray(rec.includePaths)
+        ? (normalizeIncludePaths(rec.includePaths.filter((p): p is string => typeof p === "string")) ?? [])
+        : []
+      valid.push({
+        id: rec.id.trim(),
+        name: rec.name.trim(),
+        workspacePath: rec.workspacePath,
+        kind: rec.kind,
+        includePaths,
+        ...(typeof rec.dbName === "string" && rec.dbName.trim() ? { dbName: rec.dbName.trim() } : {}),
+        ...(Array.isArray(rec.sourceIds)
+          ? { sourceIds: rec.sourceIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0) }
+          : {}),
+        provider: rec.provider,
+        modelId: rec.modelId,
+        dimension: rec.dimension,
+        ...(rec.watcherMode === "live" || rec.watcherMode === "manual" ? { watcherMode: rec.watcherMode } : {}),
+        createdAt: typeof rec.createdAt === "number" ? rec.createdAt : Date.now(),
+        updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : Date.now(),
+      })
+    }
+    return valid
+  } catch {
+    return []
+  }
+}
+
+export async function writeCollections(
+  cacheDirectory: string,
+  collections: readonly VectorDatabaseCollection[],
+): Promise<void> {
+  const file = collectionsManifestPath(cacheDirectory)
+  await fs.mkdir(cacheDirectory, { recursive: true })
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  await fs.writeFile(tmp, JSON.stringify(collections, null, 2), "utf-8")
+  await fs.rename(tmp, file)
+}
+
+export async function upsertCollection(
+  cacheDirectory: string,
+  collection: VectorDatabaseCollection,
+): Promise<VectorDatabaseCollection[]> {
+  const list = await readCollections(cacheDirectory)
+  const idx = list.findIndex((item) => item.id === collection.id)
+  const next = [...list]
+  if (idx >= 0) next[idx] = collection
+  else next.push(collection)
+  await writeCollections(cacheDirectory, next)
+  return next
+}
+
+export async function removeCollection(cacheDirectory: string, id: string): Promise<VectorDatabaseCollection[]> {
+  const list = await readCollections(cacheDirectory)
+  const next = list.filter((item) => item.id !== id)
+  await writeCollections(cacheDirectory, next)
+  return next
+}
+
+async function readLanceMetadataAndCounts(dbPath: string): Promise<{
+  provider: EmbedderProvider
+  modelId: string
+  dimension: number
+  complete: boolean
+  workspacePath?: string
+  chunkCount: number
+} | null> {
+  const lancedb = await loadLanceDB()
+  const db = await lancedb.connect(dbPath)
+  try {
+    const tables = await db.tableNames()
+    if (!tables.includes("vector") && !tables.includes("metadata")) return null
+
+    const meta: Record<string, string> = {}
+    if (tables.includes("metadata")) {
+      try {
+        const metaTable = await db.openTable("metadata")
+        const rows = await metaTable.query().toArray()
+        for (const row of rows as Array<{ key?: unknown; value?: unknown }>) {
+          if (typeof row.key === "string" && row.value !== undefined) {
+            meta[row.key] = String(row.value)
+          }
+        }
+      } catch (err) {
+        log.warn("failed to read LanceDB metadata table", { dbPath, err })
+      }
+    }
+
+    let chunkCount = 0
+    if (tables.includes("vector")) {
+      try {
+        const vecTable = await db.openTable("vector")
+        chunkCount = await vecTable.countRows()
+      } catch (err) {
+        log.warn("failed to count LanceDB vector rows", { dbPath, err })
+      }
+    }
+
+    const provider: EmbedderProvider = isValidProvider(meta.embedding_provider) ? meta.embedding_provider : "openai"
+    const modelId = meta.embedding_model_id ?? ""
+    const dimRaw = Number(meta.embedding_dimension ?? meta.vector_size ?? 0)
+    const dimension = Number.isFinite(dimRaw) && dimRaw > 0 ? Math.round(dimRaw) : 0
+    const complete = meta.indexing_complete === "true"
+    const workspacePath = meta.workspace_path?.trim() || undefined
+
+    return { provider, modelId, dimension, complete, workspacePath, chunkCount }
+  } finally {
+    await Promise.resolve(db.close()).catch(() => undefined)
+  }
+}
+
+async function countCacheFiles(cachePath: string | undefined): Promise<number> {
+  if (!cachePath) return 0
+  try {
+    const raw = await fs.readFile(cachePath, "utf-8")
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === "object" ? Object.keys(parsed).length : 0
+  } catch {
+    return 0
+  }
+}
+
+async function buildKnownDirectoryLookup(
+  workspacePath: string,
+  extraKnownPaths: readonly string[] = [],
+): Promise<Map<string, string>> {
+  const byShortHash = new Map<string, string>()
+  const addPath = (candidate: string) => {
+    const resolved = path.resolve(candidate)
+    const hash = createHash("sha256").update(resolved).digest("hex").slice(0, 16)
+    byShortHash.set(hash, resolved)
+  }
+
+  addPath(workspacePath)
+  for (const extra of extraKnownPaths) addPath(extra)
+
+  try {
+    const entries = await fs.readdir(workspacePath, { withFileTypes: true })
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      addPath(path.join(workspacePath, entry.name))
+    }
+  } catch {
+    // workspace root may not exist in synthetic tests
+  }
+  return byShortHash
+}
+
+function extractDirHashFromDbName(dbName: string, profile?: EmbeddingProfile): string | undefined {
+  let stem = dbName
+  if (profile && profile.dimension > 0) {
+    const suffix = `-${getEmbeddingProfileKey(profile)}`
+    if (stem.endsWith(suffix)) {
+      stem = stem.slice(0, -suffix.length)
+    }
+  }
+  const match = /-([0-9a-f]{16})$/.exec(stem)
+  return match?.[1]
+}
+
+function relativeSubfolder(workspacePath: string, targetPath: string): { inWorkspace: boolean; includePaths: string[] } {
+  const root = path.resolve(workspacePath)
+  const target = path.resolve(targetPath)
+  if (root === target) return { inWorkspace: true, includePaths: [] }
+  const rel = toPosix(path.relative(root, target))
+  if (!rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
+    return { inWorkspace: false, includePaths: [] }
+  }
+  return { inWorkspace: true, includePaths: [rel] }
+}
+
+export async function discoverVectorDatabases(input: {
+  cacheDirectory: string
+  lancedbDirectory: string
+  workspacePath: string
+  extraKnownPaths?: readonly string[]
+}): Promise<VectorDatabaseInfo[]> {
+  const { cacheDirectory, lancedbDirectory, workspacePath } = input
+  const collections = await readCollections(cacheDirectory)
+  const physicalByDbName = new Map<string, VectorDatabaseCollection>()
+  const extraPaths: string[] = [...(input.extraKnownPaths ?? [])]
+
+  for (const col of collections) {
+    if (col.kind === "physical" && col.dbName) {
+      physicalByDbName.set(col.dbName, col)
+    }
+    for (const sub of col.includePaths) {
+      extraPaths.push(path.join(col.workspacePath, sub))
+    }
+  }
+
+  const hashLookup = await buildKnownDirectoryLookup(workspacePath, extraPaths)
+  const results: VectorDatabaseInfo[] = []
+  const unitsByKey = new Map<string, VectorDatabaseInfo>()
+
+  let dirEntries: Array<{ name: string; isDirectory: () => boolean }> = []
+  try {
+    dirEntries = await fs.readdir(lancedbDirectory, { withFileTypes: true })
+  } catch {
+    dirEntries = []
+  }
+
+  for (const entry of dirEntries) {
+    if (!entry.isDirectory()) continue
+    const dbName = entry.name
+    const dbPath = path.join(lancedbDirectory, dbName)
+    const hasLance = existsSync(path.join(dbPath, "vector.lance")) || existsSync(path.join(dbPath, "metadata.lance"))
+    if (!hasLance) continue
+
+    const meta = await readLanceMetadataAndCounts(dbPath).catch(() => null)
+    const sizeInfo = await getDirectorySize(dbPath)
+    const provider: EmbedderProvider = meta?.provider ?? "openai"
+    const modelId = meta?.modelId ?? ""
+    const dimension = meta?.dimension ?? 0
+    const profile: EmbeddingProfile | undefined = dimension > 0 ? { provider, modelId, dimension } : undefined
+
+    const physicalCol = physicalByDbName.get(dbName)
+    if (physicalCol) {
+      const cachePath = path.join(cacheDirectory, `merged-cache-${physicalCol.id}.json`)
+      const fileCount = await countCacheFiles(cachePath)
+      const inWorkspace = path.resolve(physicalCol.workspacePath) === path.resolve(workspacePath)
+      results.push({
+        id: physicalCol.id,
+        name: physicalCol.name,
+        kind: "physical",
+        workspacePath: physicalCol.workspacePath,
+        includePaths: physicalCol.includePaths,
+        isWholeWorkspace: physicalCol.includePaths.length === 0,
+        dbName,
+        dbPath,
+        cachePath: existsSync(cachePath) ? cachePath : undefined,
+        provider: physicalCol.provider,
+        modelId: physicalCol.modelId,
+        dimension: physicalCol.dimension,
+        complete: meta?.complete ?? true,
+        chunkCount: meta?.chunkCount ?? 0,
+        fileCount,
+        diskBytes: sizeInfo.bytes,
+        updatedAt: Math.max(physicalCol.updatedAt, sizeInfo.mtimeMs),
+        watcherMode: physicalCol.watcherMode,
+        sourceIds: physicalCol.sourceIds,
+        inWorkspace,
+      })
+      continue
+    }
+
+    const dirHash = extractDirHashFromDbName(dbName, profile)
+    const resolvedUnitDir = meta?.workspacePath ?? (dirHash ? hashLookup.get(dirHash) : undefined)
+    const rel = resolvedUnitDir ? relativeSubfolder(workspacePath, resolvedUnitDir) : { inWorkspace: false, includePaths: [] }
+    const candidateCachePath = resolvedUnitDir
+      ? path.join(cacheDirectory, computeCacheFilename(resolvedUnitDir, profile))
+      : undefined
+    const legacyCachePath = resolvedUnitDir
+      ? path.join(cacheDirectory, computeCacheFilename(resolvedUnitDir))
+      : undefined
+    const cachePath =
+      candidateCachePath && existsSync(candidateCachePath)
+        ? candidateCachePath
+        : legacyCachePath && existsSync(legacyCachePath)
+          ? legacyCachePath
+          : undefined
+    const fileCount = await countCacheFiles(cachePath)
+
+    const displayName = resolvedUnitDir
+      ? rel.inWorkspace
+        ? rel.includePaths.length === 0
+          ? `Whole Workspace (${path.basename(workspacePath)})`
+          : rel.includePaths[0]!
+        : path.basename(resolvedUnitDir)
+      : dbName
+
+    const info: VectorDatabaseInfo = {
+      id: `unit:${dbName}`,
+      name: displayName,
+      kind: "unit",
+      workspacePath: resolvedUnitDir ?? workspacePath,
+      includePaths: rel.includePaths,
+      isWholeWorkspace: rel.inWorkspace && rel.includePaths.length === 0,
+      dbName,
+      dbPath,
+      cachePath,
+      provider,
+      modelId,
+      dimension,
+      complete: meta?.complete ?? false,
+      chunkCount: meta?.chunkCount ?? 0,
+      fileCount,
+      diskBytes: sizeInfo.bytes,
+      updatedAt: sizeInfo.mtimeMs,
+      inWorkspace: rel.inWorkspace,
+    }
+    results.push(info)
+
+    if (resolvedUnitDir && profile) {
+      unitsByKey.set(`${path.resolve(resolvedUnitDir)}\0${getEmbeddingProfileKey(profile)}`, info)
+    }
+  }
+
+  for (const col of collections) {
+    if (col.kind === "physical") {
+      // If a physical collection's on-disk directory was deleted externally, still surface it cleanly.
+      if (!results.some((r) => r.id === col.id)) {
+        results.push({
+          id: col.id,
+          name: col.name,
+          kind: "physical",
+          workspacePath: col.workspacePath,
+          includePaths: col.includePaths,
+          isWholeWorkspace: col.includePaths.length === 0,
+          dbName: col.dbName,
+          dbPath: col.dbName ? path.join(lancedbDirectory, col.dbName) : undefined,
+          provider: col.provider,
+          modelId: col.modelId,
+          dimension: col.dimension,
+          complete: false,
+          chunkCount: 0,
+          fileCount: 0,
+          diskBytes: 0,
+          updatedAt: col.updatedAt,
+          watcherMode: col.watcherMode,
+          sourceIds: col.sourceIds,
+          inWorkspace: path.resolve(col.workspacePath) === path.resolve(workspacePath),
+        })
+      }
+      continue
+    }
+
+    // Virtual collection: aggregate metrics from constituent unit stores (zero duplicate disk space).
+    const profileKey = getEmbeddingProfileKey({
+      provider: col.provider,
+      modelId: col.modelId,
+      dimension: col.dimension,
+    })
+    const unitDirs =
+      col.includePaths.length === 0
+        ? [path.resolve(col.workspacePath)]
+        : col.includePaths.map((sub) => path.resolve(col.workspacePath, sub))
+    let chunkCount = 0
+    let fileCount = 0
+    let diskBytes = 0
+    let allComplete = unitDirs.length > 0
+    let latestUpdate = col.updatedAt
+    for (const uDir of unitDirs) {
+      const unit = unitsByKey.get(`${uDir}\0${profileKey}`)
+      if (!unit) {
+        allComplete = false
+        continue
+      }
+      chunkCount += unit.chunkCount
+      fileCount += unit.fileCount
+      diskBytes += unit.diskBytes
+      if (!unit.complete) allComplete = false
+      if (unit.updatedAt > latestUpdate) latestUpdate = unit.updatedAt
+    }
+
+    results.push({
+      id: col.id,
+      name: col.name,
+      kind: "virtual",
+      workspacePath: col.workspacePath,
+      includePaths: col.includePaths,
+      isWholeWorkspace: col.includePaths.length === 0,
+      provider: col.provider,
+      modelId: col.modelId,
+      dimension: col.dimension,
+      complete: allComplete,
+      chunkCount,
+      fileCount,
+      diskBytes,
+      updatedAt: latestUpdate,
+      watcherMode: col.watcherMode,
+      sourceIds: col.sourceIds,
+      inWorkspace: path.resolve(col.workspacePath) === path.resolve(workspacePath),
+    })
+  }
+
+  return results.sort((a, b) => {
+    if (a.inWorkspace !== b.inWorkspace) return a.inWorkspace ? -1 : 1
+    if (a.kind !== b.kind) {
+      const order: Record<VectorDatabaseKind, number> = { virtual: 0, physical: 1, unit: 2 }
+      return order[a.kind] - order[b.kind]
+    }
+    return a.name.localeCompare(b.name)
+  })
+}
+
+export async function compactVectorDatabase(dbPath: string): Promise<CompactDatabaseResult> {
+  const before = (await getDirectorySize(dbPath)).bytes
+  if (!existsSync(dbPath)) {
+    return { beforeBytes: 0, afterBytes: 0, reclaimedBytes: 0 }
+  }
+  const lancedb = await loadLanceDB()
+  const db = await lancedb.connect(dbPath)
+  try {
+    const tables = await db.tableNames()
+    const now = new Date()
+    for (const tableName of ["vector", "metadata"]) {
+      if (!tables.includes(tableName)) continue
+      const table = await db.openTable(tableName)
+      await table.optimize({ cleanupOlderThan: now, deleteUnverified: false })
+    }
+  } finally {
+    await Promise.resolve(db.close()).catch(() => undefined)
+  }
+  const after = (await getDirectorySize(dbPath)).bytes
+  return {
+    beforeBytes: before,
+    afterBytes: after,
+    reclaimedBytes: Math.max(0, before - after),
+  }
+}
+
+export async function pruneVectorDatabase(input: {
+  dbPath: string
+  cachePath?: string
+  unitDir: string
+  ancestorRoot?: string
+}): Promise<PruneDatabaseResult> {
+  const { dbPath, cachePath, unitDir, ancestorRoot } = input
+  const before = (await getDirectorySize(dbPath)).bytes
+  if (!existsSync(dbPath)) {
+    return { removedFiles: 0, removedChunks: 0, beforeBytes: 0, afterBytes: 0, reclaimedBytes: 0 }
+  }
+
+  const ignore = await loadIgnore(unitDir, ancestorRoot)
+  const lancedb = await loadLanceDB()
+  const db = await lancedb.connect(dbPath)
+  let removedFiles = 0
+  let removedChunks = 0
+
+  try {
+    const tables = await db.tableNames()
+    if (tables.includes("vector")) {
+      const table = await db.openTable("vector")
+      const totalBefore = await table.countRows()
+      const fileSet = new Set<string>()
+      for await (const batch of table.query().select(["filePath"])) {
+        const rows = batch.toArray() as Array<{ filePath?: unknown }>
+        for (const row of rows) {
+          if (typeof row.filePath === "string" && row.filePath.length > 0) {
+            fileSet.add(row.filePath)
+          }
+        }
+      }
+
+      const stalePaths: string[] = []
+      for (const relRaw of fileSet) {
+        const posixRel = toPosix(relRaw).replace(/^\.\//, "")
+        const absPath = path.resolve(unitDir, posixRel)
+        const missing = !existsSync(absPath)
+        const ignored = FileIgnore.match(posixRel) || ignore.ignores(posixRel)
+        if (missing || ignored) {
+          stalePaths.push(relRaw)
+        }
+      }
+
+      removedFiles = stalePaths.length
+      for (let i = 0; i < stalePaths.length; i += DELETE_PATH_CHUNK_SIZE) {
+        const chunk = stalePaths.slice(i, i + DELETE_PATH_CHUNK_SIZE)
+        const escaped = chunk.map((fp) => `'${escapeSql(fp)}'`).join(", ")
+        await table.delete(`\`filePath\` IN (${escaped})`)
+      }
+
+      const totalAfter = await table.countRows()
+      removedChunks = Math.max(0, totalBefore - totalAfter)
+
+      const now = new Date()
+      await table.optimize({ cleanupOlderThan: now, deleteUnverified: false })
+      if (tables.includes("metadata")) {
+        const metaTable = await db.openTable("metadata")
+        await metaTable.optimize({ cleanupOlderThan: now, deleteUnverified: false })
+      }
+
+      if (cachePath && existsSync(cachePath)) {
+        try {
+          const raw = await fs.readFile(cachePath, "utf-8")
+          const cache = JSON.parse(raw) as Record<string, string>
+          let changed = false
+          for (const key of Object.keys(cache)) {
+            const rel = toPosix(path.relative(unitDir, key))
+            const outside = rel.startsWith("../") || path.isAbsolute(rel)
+            if (outside || !existsSync(key) || FileIgnore.match(rel) || ignore.ignores(rel)) {
+              delete cache[key]
+              changed = true
+            }
+          }
+          if (changed) {
+            const tmp = `${cachePath}.${process.pid}.${Date.now()}.tmp`
+            await fs.writeFile(tmp, JSON.stringify(cache), "utf-8")
+            await fs.rename(tmp, cachePath)
+          }
+        } catch (err) {
+          log.warn("failed to prune hash cache JSON", { cachePath, err })
+        }
+      }
+    }
+  } finally {
+    await Promise.resolve(db.close()).catch(() => undefined)
+  }
+
+  const after = (await getDirectorySize(dbPath)).bytes
+  return {
+    removedFiles,
+    removedChunks,
+    beforeBytes: before,
+    afterBytes: after,
+    reclaimedBytes: Math.max(0, before - after),
+  }
+}
+
+export async function deleteVectorDatabaseFiles(input: { dbPath?: string; cachePath?: string }): Promise<void> {
+  if (input.dbPath && existsSync(input.dbPath)) {
+    await fs.rm(input.dbPath, { recursive: true, force: true })
+  }
+  if (input.cachePath && existsSync(input.cachePath)) {
+    await fs.rm(input.cachePath, { force: true })
+  }
+}
+
+function toPlainVector(raw: unknown): number[] {
+  if (Array.isArray(raw)) return raw as number[]
+  if (ArrayBuffer.isView(raw)) return Array.from(raw as Float32Array)
+  if (raw && typeof (raw as { toArray?: () => unknown }).toArray === "function") {
+    return Array.from((raw as { toArray: () => ArrayLike<number> }).toArray())
+  }
+  return []
+}
+
+export async function extractSubfolderDatabase(input: {
+  sourceDbPath: string
+  sourceCachePath?: string
+  workspacePath: string
+  subfolder: string
+  targetCacheDirectory: string
+  targetLancedbDirectory: string
+  profile: EmbeddingProfile
+  applyIgnore?: boolean
+  markComplete?: boolean
+}): Promise<ExtractSubfolderResult> {
+  const {
+    sourceDbPath,
+    sourceCachePath,
+    workspacePath,
+    targetCacheDirectory,
+    targetLancedbDirectory,
+    profile,
+    applyIgnore = true,
+    markComplete = false,
+  } = input
+  const normalizedSub = normalizeIncludePaths([input.subfolder])?.[0]
+  if (!normalizedSub) {
+    throw new Error(`Invalid subfolder path: ${input.subfolder}`)
+  }
+
+  const unitDir = path.resolve(workspacePath, normalizedSub)
+  const targetDbName = computeLanceDBName(unitDir, profile)
+  const targetDbPath = path.join(targetLancedbDirectory, targetDbName)
+  const targetCachePath = path.join(targetCacheDirectory, computeCacheFilename(unitDir, profile))
+  const ignore = applyIgnore ? await loadIgnore(unitDir, workspacePath) : undefined
+
+  await fs.mkdir(targetLancedbDirectory, { recursive: true })
+  await fs.mkdir(targetCacheDirectory, { recursive: true })
+  if (existsSync(targetDbPath)) {
+    await fs.rm(targetDbPath, { recursive: true, force: true })
+  }
+
+  const lancedb = await loadLanceDB()
+  const srcDb = await lancedb.connect(sourceDbPath)
+  const dstDb = await lancedb.connect(targetDbPath)
+
+  const prefixPosix = `${normalizedSub}/`
+  const prefixLike = `${escapeSql(prefixPosix.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_"))}%`
+  let extractedChunks = 0
+  const extractedFileSet = new Set<string>()
+  const skippedIgnoredSet = new Set<string>()
+
+  try {
+    const srcTable = await srcDb.openTable("vector")
+    let dstTable: any = null
+    let pending: Array<{
+      id: string
+      vector: number[]
+      filePath: string
+      fileHash: string
+      codeChunk: string
+      startLine: number
+      endLine: number
+    }> = []
+
+    const flush = async () => {
+      if (pending.length === 0) return
+      if (!dstTable) {
+        dstTable = await dstDb.createTable("vector", pending)
+      } else {
+        await dstTable.add(pending)
+      }
+      extractedChunks += pending.length
+      pending = []
+    }
+
+    for await (const batch of srcTable.query().where(`\`filePath\` LIKE '${prefixLike}'`)) {
+      const rows = batch.toArray() as Array<Record<string, unknown>>
+      for (const row of rows) {
+        const rawPath = typeof row.filePath === "string" ? toPosix(row.filePath) : ""
+        if (!rawPath.startsWith(prefixPosix)) continue
+        const stripped = rawPath.slice(prefixPosix.length)
+        if (!stripped) continue
+
+        if (applyIgnore) {
+          const abs = path.resolve(unitDir, stripped)
+          if (!existsSync(abs) || FileIgnore.match(stripped) || ignore?.ignores(stripped)) {
+            skippedIgnoredSet.add(stripped)
+            continue
+          }
+        }
+
+        const vector = toPlainVector(row.vector)
+        if (vector.length !== profile.dimension) continue
+
+        extractedFileSet.add(stripped)
+        pending.push({
+          id: String(row.id),
+          vector,
+          filePath: stripped,
+          fileHash: String(row.fileHash ?? ""),
+          codeChunk: String(row.codeChunk ?? ""),
+          startLine: Number(row.startLine ?? 0),
+          endLine: Number(row.endLine ?? 0),
+        })
+
+        if (pending.length >= STREAM_WRITE_BATCH_SIZE) {
+          await flush()
+        }
+      }
+    }
+    await flush()
+
+    if (!dstTable) {
+      dstTable = await dstDb.createTable("vector", [
+        {
+          id: "sample",
+          vector: new Array(profile.dimension).fill(0),
+          filePath: "sample",
+          fileHash: "sample",
+          codeChunk: "sample",
+          startLine: 0,
+          endLine: 0,
+        },
+      ])
+      await dstTable.delete("id = 'sample'")
+    }
+
+    await dstDb.createTable("metadata", [
+      { key: "index_schema", value: "2" },
+      { key: "vector_size", value: String(profile.dimension) },
+      { key: "embedding_provider", value: profile.provider },
+      { key: "embedding_model_id", value: profile.modelId },
+      { key: "embedding_dimension", value: String(profile.dimension) },
+      { key: "workspace_path", value: unitDir },
+      { key: "indexing_complete", value: markComplete ? "true" : "false" },
+    ])
+
+    const now = new Date()
+    await dstTable.optimize({ cleanupOlderThan: now, deleteUnverified: false })
+  } finally {
+    await Promise.resolve(srcDb.close()).catch(() => undefined)
+    await Promise.resolve(dstDb.close()).catch(() => undefined)
+  }
+
+  // Extract matching file hashes into the unit store's cache file so incremental scans skip unchanged files.
+  const extractedCache: Record<string, string> = {}
+  if (sourceCachePath && existsSync(sourceCachePath)) {
+    try {
+      const raw = await fs.readFile(sourceCachePath, "utf-8")
+      const srcCache = JSON.parse(raw) as Record<string, string>
+      const unitPrefix = `${toPosix(unitDir)}/`
+      for (const [key, hash] of Object.entries(srcCache)) {
+        const posixKey = toPosix(key)
+        if (!posixKey.startsWith(unitPrefix)) continue
+        const rel = posixKey.slice(unitPrefix.length)
+        if (!extractedFileSet.has(rel)) continue
+        extractedCache[key] = hash
+      }
+    } catch (err) {
+      log.warn("failed to extract cache hashes for subfolder", { sourceCachePath, subfolder: normalizedSub, err })
+    }
+  }
+  const tmpCache = `${targetCachePath}.${process.pid}.${Date.now()}.tmp`
+  await fs.writeFile(tmpCache, JSON.stringify(extractedCache), "utf-8")
+  await fs.rename(tmpCache, targetCachePath)
+
+  const diskBytes = (await getDirectorySize(targetDbPath)).bytes
+  return {
+    targetDbName,
+    targetDbPath,
+    targetCachePath,
+    extractedFiles: extractedFileSet.size,
+    extractedChunks,
+    skippedIgnoredFiles: skippedIgnoredSet.size,
+    diskBytes,
+  }
+}
+
+export async function mergeVectorDatabases(input: {
+  cacheDirectory: string
+  lancedbDirectory: string
+  workspacePath: string
+  name: string
+  sources: readonly MergeSourceDescriptor[]
+  mode: "virtual" | "physical"
+}): Promise<MergeDatabaseResult> {
+  const { cacheDirectory, lancedbDirectory, workspacePath, sources, mode } = input
+  const trimmedName = input.name.trim()
+  if (!trimmedName) throw new Error("Merged database name is required.")
+  if (sources.length < 2) throw new Error("Select at least 2 databases to merge.")
+
+  const first = sources[0]!
+  for (const src of sources.slice(1)) {
+    if (src.provider !== first.provider || src.modelId !== first.modelId || src.dimension !== first.dimension) {
+      throw new Error(
+        `Cannot merge incompatible embedding models: "${first.provider}/${first.modelId} (${first.dimension}d)" vs "${src.provider}/${src.modelId} (${src.dimension}d)".`,
+      )
+    }
+  }
+
+  const profile: EmbeddingProfile = {
+    provider: first.provider,
+    modelId: first.modelId,
+    dimension: first.dimension,
+  }
+
+  const hasWholeWorkspace = sources.some((src) => src.includePaths.length === 0)
+  const mergedIncludePaths = hasWholeWorkspace
+    ? []
+    : (normalizeIncludePaths(sources.flatMap((src) => src.includePaths)) ?? [])
+
+  const now = Date.now()
+  const uniqueSeed = JSON.stringify([mode, trimmedName, sources.map((s) => s.id), now])
+  const shortId = createHash("sha256").update(uniqueSeed).digest("hex").slice(0, 12)
+  const id = `col-${shortId}`
+
+  if (mode === "virtual") {
+    const collection: VectorDatabaseCollection = {
+      id,
+      name: trimmedName,
+      workspacePath: path.resolve(workspacePath),
+      kind: "virtual",
+      includePaths: mergedIncludePaths,
+      sourceIds: sources.map((s) => s.id),
+      provider: profile.provider,
+      modelId: profile.modelId,
+      dimension: profile.dimension,
+      createdAt: now,
+      updatedAt: now,
+    }
+    await upsertCollection(cacheDirectory, collection)
+    return { collection, mergedChunks: 0, mergedFiles: 0, diskBytes: 0 }
+  }
+
+  // Physical merged copy: materialize all source vectors into a new standalone LanceDB directory,
+  // keeping every source database completely untouched.
+  const dbName = `merged-${slugify(trimmedName)}-${shortId}-${getEmbeddingProfileKey(profile)}`
+  const targetDbPath = path.join(lancedbDirectory, dbName)
+  const targetCachePath = path.join(cacheDirectory, `merged-cache-${id}.json`)
+  await fs.mkdir(lancedbDirectory, { recursive: true })
+  await fs.mkdir(cacheDirectory, { recursive: true })
+  if (existsSync(targetDbPath)) {
+    await fs.rm(targetDbPath, { recursive: true, force: true })
+  }
+
+  const lancedb = await loadLanceDB()
+  const dstDb = await lancedb.connect(targetDbPath)
+  const seenFiles = new Set<string>()
+  const mergedCache: Record<string, string> = {}
+  let mergedChunks = 0
+
+  try {
+    let dstTable: any = null
+    let pending: Array<{
+      id: string
+      vector: number[]
+      filePath: string
+      fileHash: string
+      codeChunk: string
+      startLine: number
+      endLine: number
+    }> = []
+
+    const flush = async () => {
+      if (pending.length === 0) return
+      if (!dstTable) {
+        dstTable = await dstDb.createTable("vector", pending)
+      } else {
+        await dstTable.add(pending)
+      }
+      mergedChunks += pending.length
+      pending = []
+    }
+
+    for (const src of sources) {
+      if (!src.dbPath || !existsSync(src.dbPath)) {
+        throw new Error(`Source database "${src.id}" has no on-disk LanceDB store to materialize.`)
+      }
+
+      const relPrefix =
+        src.kind === "unit" && src.includePaths.length === 1 ? `${src.includePaths[0]}/` : ""
+
+      const srcDb = await lancedb.connect(src.dbPath)
+      const filesFromThisSource = new Set<string>()
+      try {
+        const tables = await srcDb.tableNames()
+        if (tables.includes("vector")) {
+          const srcTable = await srcDb.openTable("vector")
+          for await (const batch of srcTable.query()) {
+            const rows = batch.toArray() as Array<Record<string, unknown>>
+            for (const row of rows) {
+              const rawPath = typeof row.filePath === "string" ? toPosix(row.filePath) : ""
+              if (!rawPath) continue
+              const wsRelPath = relPrefix && !rawPath.startsWith(relPrefix) ? `${relPrefix}${rawPath}` : rawPath
+              if (seenFiles.has(wsRelPath)) continue
+              const vector = toPlainVector(row.vector)
+              if (vector.length !== profile.dimension) continue
+              filesFromThisSource.add(wsRelPath)
+              const pointId = uuidv5(`${src.id}:${wsRelPath}:${String(row.id)}`, QDRANT_CODE_BLOCK_NAMESPACE)
+              pending.push({
+                id: pointId,
+                vector,
+                filePath: wsRelPath,
+                fileHash: String(row.fileHash ?? ""),
+                codeChunk: String(row.codeChunk ?? ""),
+                startLine: Number(row.startLine ?? 0),
+                endLine: Number(row.endLine ?? 0),
+              })
+              if (pending.length >= STREAM_WRITE_BATCH_SIZE) {
+                await flush()
+              }
+            }
+          }
+        }
+      } finally {
+        await Promise.resolve(srcDb.close()).catch(() => undefined)
+      }
+
+      for (const f of filesFromThisSource) seenFiles.add(f)
+
+      if (src.cachePath && existsSync(src.cachePath)) {
+        try {
+          const parsed = JSON.parse(await fs.readFile(src.cachePath, "utf-8")) as Record<string, string>
+          for (const [k, v] of Object.entries(parsed)) {
+            if (!(k in mergedCache)) mergedCache[k] = v
+          }
+        } catch {
+          // ignore unreadable cache
+        }
+      }
+    }
+
+    await flush()
+
+    if (!dstTable) {
+      dstTable = await dstDb.createTable("vector", [
+        {
+          id: "sample",
+          vector: new Array(profile.dimension).fill(0),
+          filePath: "sample",
+          fileHash: "sample",
+          codeChunk: "sample",
+          startLine: 0,
+          endLine: 0,
+        },
+      ])
+      await dstTable.delete("id = 'sample'")
+    }
+
+    await dstDb.createTable("metadata", [
+      { key: "index_schema", value: "2" },
+      { key: "vector_size", value: String(profile.dimension) },
+      { key: "embedding_provider", value: profile.provider },
+      { key: "embedding_model_id", value: profile.modelId },
+      { key: "embedding_dimension", value: String(profile.dimension) },
+      { key: "workspace_path", value: path.resolve(workspacePath) },
+      { key: "indexing_complete", value: "true" },
+    ])
+
+    await dstTable.optimize({ cleanupOlderThan: new Date(), deleteUnverified: false })
+  } finally {
+    await Promise.resolve(dstDb.close()).catch(() => undefined)
+  }
+
+  const tmpCache = `${targetCachePath}.${process.pid}.${Date.now()}.tmp`
+  await fs.writeFile(tmpCache, JSON.stringify(mergedCache), "utf-8")
+  await fs.rename(tmpCache, targetCachePath)
+
+  const collection: VectorDatabaseCollection = {
+    id,
+    name: trimmedName,
+    workspacePath: path.resolve(workspacePath),
+    kind: "physical",
+    includePaths: mergedIncludePaths,
+    dbName,
+    sourceIds: sources.map((s) => s.id),
+    provider: profile.provider,
+    modelId: profile.modelId,
+    dimension: profile.dimension,
+    watcherMode: "manual",
+    createdAt: now,
+    updatedAt: now,
+  }
+  await upsertCollection(cacheDirectory, collection)
+  const diskBytes = (await getDirectorySize(targetDbPath)).bytes
+
+  return {
+    collection,
+    mergedChunks,
+    mergedFiles: seenFiles.size,
+    diskBytes,
+  }
+}

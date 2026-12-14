@@ -23,8 +23,9 @@ export interface SidebarTopBarProps {
 
 interface Action {
   key: string
-  icon: "plus" | "history" | "organization" | "extensions" | "user" | "settings-gear"
+  icon: "plus" | "history" | "organization" | "extensions" | "user" | "globe" | "settings-gear"
   button: string
+  label?: string
   run: () => void
 }
 
@@ -40,8 +41,14 @@ export const SidebarTopBar: Component<SidebarTopBarProps> = (props) => {
       properties: { button, surface: props.surface },
     })
 
-  const open = (type: "openAgentManager" | "openMarketplacePanel" | "openProfilePanel" | "openSettingsPanel") =>
-    vscode.postMessage({ type })
+  const open = (
+    type:
+      | "openAgentManager"
+      | "openMarketplacePanel"
+      | "openProfilePanel"
+      | "openGlobePanel"
+      | "openSettingsPanel",
+  ) => vscode.postMessage({ type })
 
   const actions: Action[] = [
     { key: "newTask", icon: "plus", button: "new_task", run: () => props.onNewTask() },
@@ -49,6 +56,13 @@ export const SidebarTopBar: Component<SidebarTopBarProps> = (props) => {
     { key: "agentManager", icon: "organization", button: "agent_manager", run: () => open("openAgentManager") },
     { key: "marketplace", icon: "extensions", button: "marketplace", run: () => open("openMarketplacePanel") },
     { key: "profile", icon: "user", button: "profile", run: () => open("openProfilePanel") },
+    {
+      key: "globe",
+      icon: "globe",
+      button: "globe",
+      label: "Globe — Vector Databases",
+      run: () => open("openGlobePanel"),
+    },
     { key: "settings", icon: "settings-gear", button: "settings", run: () => open("openSettingsPanel") },
   ]
 
@@ -56,7 +70,7 @@ export const SidebarTopBar: Component<SidebarTopBarProps> = (props) => {
     <div class="sidebar-top-bar" role="toolbar" aria-label={language.t("sidebar.topBar.label")}>
       <For each={actions}>
         {(action) => {
-          const label = language.t(`sidebar.topBar.${action.key}`)
+          const label = action.label ?? language.t(`sidebar.topBar.${action.key}`)
           return (
             <Tooltip value={label} placement="bottom">
               <IconButton

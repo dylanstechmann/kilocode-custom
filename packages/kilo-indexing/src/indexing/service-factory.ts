@@ -271,6 +271,7 @@ export class CodeIndexServiceFactory {
       this.onTelemetry,
       meta,
       config.fileExtensions,
+      config.scannerBatchConcurrency,
     )
   }
 

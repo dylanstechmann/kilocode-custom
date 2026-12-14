@@ -3,10 +3,27 @@ import path from "path"
 import { existsSync, realpathSync, statSync } from "node:fs"
 import { Effect, Schema } from "effect"
 import {
+  CacheManager,
+  CodeIndexConfigManager,
+  CodeIndexServiceFactory,
   KILO_INDEXING_FEATURE,
+  LanceDBVectorStore,
+  compactVectorDatabase,
+  deleteVectorDatabaseFiles,
+  discoverVectorDatabases,
+  mergeVectorDatabases,
+  pruneVectorDatabase,
+  readCollections,
+  removeCollection,
+  resolveEmbeddingProfile,
+  upsertCollection,
+  type EmbedderProvider,
   type IndexingConfigInput,
   type IndexingTelemetryEvent,
+  type MergeSourceDescriptor,
   type OpenRouterProviderSort,
+  type VectorDatabaseCollection,
+  type VectorDatabaseInfo,
   type VectorStoreSearchResult,
 } from "@kilocode/kilo-indexing/engine"
 import { EmbeddingProblem } from "@kilocode/kilo-indexing/embedding-problem"
@@ -589,6 +606,11 @@ export namespace KiloIndexing {
     } else if (override.scannerMaxBatchRetries !== undefined) {
       next.scannerMaxBatchRetries = override.scannerMaxBatchRetries
     }
+    if (override.scannerBatchConcurrency === null) {
+      delete next.scannerBatchConcurrency
+    } else if (override.scannerBatchConcurrency !== undefined) {
+      next.scannerBatchConcurrency = override.scannerBatchConcurrency
+    }
     if (override.watcherDebounceMs === null) {
       delete next.watcherDebounceMs
     } else if (override.watcherDebounceMs !== undefined) {
@@ -703,6 +725,7 @@ export namespace KiloIndexing {
       searchMaxResults: r.searchMaxResults ?? null,
       embeddingBatchSize: r.embeddingBatchSize ?? null,
       scannerMaxBatchRetries: r.scannerMaxBatchRetries ?? null,
+      scannerBatchConcurrency: r.scannerBatchConcurrency ?? null,
       openRouterProviderSort: r.openRouterProviderSort ?? null,
       providerAuth: providerFingerprint(r, input.managed),
     })
@@ -753,7 +776,7 @@ export namespace KiloIndexing {
     )
     const inheritedSort =
       indexingConfig.embedderProvider === "openrouter" && !indexingConfig.openRouterSpecificProvider
-        ? (openRouterSortOverride ?? extractOpenRouterProviderSort(startup.cfg, startup.globalConfig))
+        ? (openRouterSortOverride ?? extractOpenRouterProviderSort(startup.cfg, startup.globalConfig) ?? "throughput")
         : undefined
     const resolved = enrichKilo(
       inheritedSort ? { ...indexingConfig, openRouterProviderSort: inheritedSort } : indexingConfig,
@@ -1752,10 +1775,50 @@ export namespace KiloIndexing {
     return consent.get(project) === true
   }
 
+  async function resolvePhysicalCollectionOverride(
+    instance: InstanceContext,
+    sessionID?: string,
+    inlineOverride?: SessionIndexingOverride | null,
+  ): Promise<{ collection: VectorDatabaseCollection; override: SessionIndexingOverride } | null> {
+    const override =
+      inlineOverride !== undefined
+        ? parseSessionIndexing(inlineOverride)
+        : sessionID
+          ? await AppRuntime.runPromise(
+              resolveSessionIndexing(sessionID).pipe(Effect.provideService(InstanceRef, instance)),
+            ).catch(() => null)
+          : null
+    if (!override?.collectionId || override.enabled === false) return null
+    const root = path.join(Global.Path.state, "indexing")
+    const collections = await readCollections(root)
+    const found = collections.find((c) => c.id === override.collectionId && c.kind === "physical" && c.dbName)
+    if (!found) return null
+    return { collection: found, override }
+  }
+
   export async function current(
     sessionID?: string,
     inlineOverride?: SessionIndexingOverride | null,
   ): Promise<Status> {
+    const instance = Instance.current
+    const physical = await resolvePhysicalCollectionOverride(instance, sessionID, inlineOverride)
+    if (physical) {
+      const root = path.join(Global.Path.state, "indexing")
+      const effective = await resolveEffectiveConfig(instance, physical.override, instance.directory, undefined, "", sessionID)
+      const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+      const dbPath = path.join(lancedbDir, physical.collection.dbName!)
+      if (!existsSync(dbPath)) {
+        return failed(new Error(`Merged snapshot "${physical.collection.name}" is missing from disk.`))
+      }
+      return {
+        state: "Complete",
+        message: `Merged snapshot ready (${physical.collection.name})`,
+        processedFiles: 1,
+        totalFiles: 1,
+        percent: 100,
+      }
+    }
+
     const { caches, missing } = await resolveTargets(sessionID, inlineOverride)
     if (caches.length === 0) {
       if (missing.length > 0) {
@@ -1775,6 +1838,11 @@ export namespace KiloIndexing {
     sessionID?: string,
     inlineOverride?: SessionIndexingOverride | null,
   ): Promise<Status> {
+    const instance = Instance.current
+    const physical = await resolvePhysicalCollectionOverride(instance, sessionID, inlineOverride)
+    if (physical) {
+      return current(sessionID, inlineOverride)
+    }
     const { caches, missing } = await resolveTargets(sessionID, inlineOverride)
     if (caches.length === 0) {
       if (missing.length > 0) {
@@ -1819,6 +1887,14 @@ export namespace KiloIndexing {
   }
 
   export async function available(sessionID?: string): Promise<boolean> {
+    const instance = Instance.current
+    const physical = await resolvePhysicalCollectionOverride(instance, sessionID)
+    if (physical) {
+      const root = path.join(Global.Path.state, "indexing")
+      const effective = await resolveEffectiveConfig(instance, physical.override, instance.directory, undefined, "", sessionID)
+      const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+      return existsSync(path.join(lancedbDir, physical.collection.dbName!))
+    }
     const { caches } = await resolveTargets(sessionID)
     if (caches.length === 0) return false
     const entries = await Promise.all(caches.map((item) => item.ready))
@@ -1831,6 +1907,54 @@ export namespace KiloIndexing {
     directoryPrefix?: string,
     sessionID?: string,
   ): Promise<VectorStoreSearchResult[]> {
+    const instance = Instance.current
+    const physical = await resolvePhysicalCollectionOverride(instance, sessionID)
+    if (physical) {
+      const root = path.join(Global.Path.state, "indexing")
+      const effective = await resolveEffectiveConfig(
+        instance,
+        {
+          ...physical.override,
+          enabled: true,
+          provider: physical.collection.provider,
+          model: physical.collection.modelId,
+          dimension: physical.collection.dimension,
+        },
+        instance.directory,
+        undefined,
+        "",
+        sessionID,
+      )
+      const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+      await LanceDBRuntime.ensure("lancedb")
+      const configManager = new CodeIndexConfigManager(effective.resolved, effective.managed)
+      const profile = {
+        provider: physical.collection.provider,
+        modelId: physical.collection.modelId,
+        dimension: physical.collection.dimension,
+      }
+      const cache = new CacheManager(root, instance.directory, profile)
+      const factory = new CodeIndexServiceFactory(configManager, instance.directory, cache, root)
+      const embedder = factory.createEmbedder()
+      const store = new LanceDBVectorStore(
+        instance.directory,
+        profile.dimension,
+        lancedbDir,
+        profile,
+        physical.collection.dbName,
+      )
+      try {
+        await store.openExisting()
+        const response = await embedder.createEmbeddings([query])
+        const vector = response.embeddings[0]
+        if (!vector) return []
+        const cfg = configManager.getConfig()
+        return await store.search(vector, directoryPrefix, cfg.searchMinScore, cfg.searchMaxResults)
+      } finally {
+        await store.close().catch(() => undefined)
+      }
+    }
+
     const { caches, maxResults } = await resolveTargets(sessionID)
     if (caches.length === 0) return []
 
@@ -1889,5 +2013,510 @@ export namespace KiloIndexing {
     }
 
     return [...merged.values()].sort((a, b) => b.score - a.score).slice(0, maxResults)
+  }
+
+  export type DatabaseEntry = VectorDatabaseInfo & {
+    running: boolean
+    status: Status
+  }
+
+  export type DatabaseActionType = "start" | "pause" | "rescan" | "compact" | "prune" | "clear" | "delete"
+
+  async function resolveStorageDirs(instance: InstanceContext) {
+    const root = path.join(Global.Path.state, "indexing")
+    const effective = await resolveEffectiveConfig(instance, null)
+    const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+    await LanceDBRuntime.ensure("lancedb").catch(() => undefined)
+    return { root, lancedbDir, effective }
+  }
+
+  function findLiveUnitsForTarget(workspaceDir: string, includePaths: string[]): Cache[] {
+    const targetDirs = new Set(
+      includePaths.length === 0
+        ? [path.resolve(workspaceDir)]
+        : includePaths.map((sub) => path.resolve(workspaceDir, sub)),
+    )
+    const found: Cache[] = []
+    for (const item of units.values()) {
+      if (item.disposed) continue
+      if (targetDirs.has(path.resolve(item.unitDir))) found.push(item)
+    }
+    return found
+  }
+
+  async function retireUnitsForDirs(targetDirs: Set<string>) {
+    const toRetire: Array<[string, Cache]> = []
+    for (const [key, item] of units.entries()) {
+      if (targetDirs.has(path.resolve(item.unitDir))) {
+        toRetire.push([key, item])
+      }
+    }
+    for (const [key, item] of toRetire) {
+      units.delete(key)
+      unlinkUnit(item.workspaceDir, key)
+      unitWatcherDemands.delete(key)
+      await retire(item)
+    }
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  }
+
+  export async function listDatabases(): Promise<{
+    workspacePath: string
+    lancedbDirectory: string
+    totalDiskBytes: number
+    databases: DatabaseEntry[]
+  }> {
+    const instance = Instance.current
+    const workspaceDir = path.resolve(instance.directory)
+    const { root, lancedbDir } = await resolveStorageDirs(instance)
+    const discovered = await discoverVectorDatabases({
+      cacheDirectory: root,
+      lancedbDirectory: lancedbDir,
+      workspacePath: workspaceDir,
+    })
+
+    const databases: DatabaseEntry[] = discovered.map((db) => {
+      if (db.kind === "physical") {
+        const ready = Boolean(db.dbPath && existsSync(db.dbPath))
+        const status: Status = ready
+          ? {
+              state: "Complete",
+              message: `Physical snapshot (${db.chunkCount.toLocaleString()} chunks)`,
+              processedFiles: db.fileCount,
+              totalFiles: db.fileCount,
+              percent: 100,
+            }
+          : disabledIndexingStatus("Snapshot files missing.")
+        return { ...db, running: false, status }
+      }
+
+      const targetDirs = new Set(
+        db.kind === "unit"
+          ? [path.resolve(db.workspacePath)]
+          : db.includePaths.length === 0
+            ? [path.resolve(db.workspacePath)]
+            : db.includePaths.map((sub) => path.resolve(db.workspacePath, sub)),
+      )
+      const live = [...units.values()].filter((u) => {
+        if (u.disposed || !targetDirs.has(path.resolve(u.unitDir))) return false
+        const curState = u.entry?.current().state
+        return curState !== "Disabled"
+      })
+      if (live.length > 0) {
+        const statuses = live.map((u) => u.entry?.current() ?? pending())
+        return {
+          ...db,
+          running: true,
+          status: aggregateStatuses(statuses, targetDirs.size),
+        }
+      }
+      const status: Status = db.complete
+        ? {
+            state: "Complete",
+            message: `Indexed (${db.chunkCount.toLocaleString()} chunks)`,
+            processedFiles: db.fileCount,
+            totalFiles: db.fileCount,
+            percent: 100,
+          }
+        : db.chunkCount > 0
+          ? {
+              state: "Standby",
+              message: `Partial index (${db.chunkCount.toLocaleString()} chunks, resumable)`,
+              processedFiles: db.fileCount,
+              totalFiles: db.fileCount,
+              percent: 0,
+            }
+          : disabledIndexingStatus("Not indexed yet.")
+      return { ...db, running: false, status }
+    })
+
+    // Avoid double-counting virtual collection sizes in totalDiskBytes.
+    const totalDiskBytes = databases
+      .filter((d) => d.kind !== "virtual")
+      .reduce((sum, d) => sum + d.diskBytes, 0)
+
+    return {
+      workspacePath: workspaceDir,
+      lancedbDirectory: lancedbDir,
+      totalDiskBytes,
+      databases,
+    }
+  }
+
+  export async function createDatabase(input: {
+    name?: string
+    includePaths: string[]
+    provider?: EmbedderProvider
+    model?: string | null
+    dimension?: number | null
+    watcherMode?: IndexingWatcherMode
+    startNow?: boolean
+  }): Promise<{ collection: VectorDatabaseCollection; databases: DatabaseEntry[]; message: string }> {
+    const instance = Instance.current
+    const workspaceDir = path.resolve(instance.directory)
+    const { root, effective } = await resolveStorageDirs(instance)
+    const normalizedPaths = normalizeIncludePaths(input.includePaths) ?? []
+    const provider: EmbedderProvider = input.provider ?? effective.resolved.embedderProvider
+    const modelId = (input.model ?? effective.resolved.modelId ?? "").trim()
+    const profile = resolveEmbeddingProfile(
+      provider,
+      modelId || undefined,
+      input.dimension ?? effective.resolved.modelDimension,
+    )
+    if (!profile || profile.dimension <= 0) {
+      throw new Error(
+        `Cannot resolve embedding dimension for "${provider}/${modelId || "default"}". Set an explicit dimension.`,
+      )
+    }
+
+    const defaultName =
+      normalizedPaths.length === 0
+        ? `Whole Workspace (${path.basename(workspaceDir)})`
+        : normalizedPaths.length === 1
+          ? normalizedPaths[0]!
+          : normalizedPaths.slice(0, 2).join(" + ") + (normalizedPaths.length > 2 ? ` (+${normalizedPaths.length - 2})` : "")
+    const name = input.name?.trim() || defaultName
+    const now = Date.now()
+    const idSeed = JSON.stringify([workspaceDir, normalizedPaths, profile.provider, profile.modelId, profile.dimension, now])
+    const id = `col-${zeroID(idSeed, root).slice(0, 12)}`
+    const collection: VectorDatabaseCollection = {
+      id,
+      name,
+      workspacePath: workspaceDir,
+      kind: "virtual",
+      includePaths: normalizedPaths,
+      provider: profile.provider,
+      modelId: profile.modelId,
+      dimension: profile.dimension,
+      watcherMode: input.watcherMode ?? "live",
+      createdAt: now,
+      updatedAt: now,
+    }
+    await upsertCollection(root, collection)
+
+    if (input.startNow !== false) {
+      const override: SessionIndexingOverride = {
+        enabled: true,
+        provider: profile.provider,
+        model: profile.modelId,
+        dimension: profile.dimension,
+        includePaths: normalizedPaths,
+        watcherMode: collection.watcherMode ?? "live",
+      }
+      const { caches, missing } = await resolveTargets(`__globe__:${id}`, override)
+      if (missing.length > 0) {
+        throw new Error(`Folder(s) not found: ${missing.join(", ")}`)
+      }
+      for (const item of caches) {
+        void item.promise.catch((err) => log.error("failed to start database indexing", { err, id }))
+      }
+    }
+
+    const listed = await listDatabases()
+    return {
+      collection,
+      databases: listed.databases,
+      message: input.startNow !== false ? `Created "${name}" and started indexing.` : `Created "${name}".`,
+    }
+  }
+
+  export async function runDatabaseAction(input: {
+    id: string
+    action: DatabaseActionType
+  }): Promise<{ ok: boolean; message: string; databases: DatabaseEntry[] }> {
+    const instance = Instance.current
+    const workspaceDir = path.resolve(instance.directory)
+    const { root, lancedbDir } = await resolveStorageDirs(instance)
+    const discovered = await discoverVectorDatabases({
+      cacheDirectory: root,
+      lancedbDirectory: lancedbDir,
+      workspacePath: workspaceDir,
+    })
+    const target = discovered.find((d) => d.id === input.id)
+    if (!target) {
+      throw new Error(`Vector database "${input.id}" was not found.`)
+    }
+
+    const targetUnitDirs = new Set(
+      target.kind === "unit"
+        ? [path.resolve(target.workspacePath)]
+        : target.includePaths.length === 0
+          ? [path.resolve(target.workspacePath)]
+          : target.includePaths.map((sub) => path.resolve(target.workspacePath, sub)),
+    )
+
+    const matchesTargetProfile = (u: VectorDatabaseInfo) =>
+      u.provider === target.provider &&
+      (!target.modelId || !u.modelId || u.modelId === target.modelId) &&
+      (!target.dimension || !u.dimension || u.dimension === target.dimension)
+
+    let message = ""
+    switch (input.action) {
+      case "start":
+      case "rescan": {
+        if (target.kind === "physical") {
+          message = `"${target.name}" is a physical snapshot copy and does not run background scans.`
+          break
+        }
+        const override: SessionIndexingOverride = {
+          enabled: true,
+          provider: target.provider,
+          model: target.modelId || undefined,
+          dimension: target.dimension > 0 ? target.dimension : undefined,
+          includePaths: target.includePaths,
+          watcherMode: target.watcherMode ?? "live",
+        }
+        const { caches, missing } = await resolveTargets(`__globe__:${target.id}`, override)
+        if (missing.length > 0) {
+          throw new Error(`Folder(s) not found: ${missing.join(", ")}`)
+        }
+        if (input.action === "rescan") {
+          const entries = await Promise.all(caches.map((item) => item.promise))
+          await Promise.all(entries.map((entry) => (entry.rescan ? entry.rescan() : Promise.resolve(entry.current()))))
+          message = `Started rescan for "${target.name}".`
+        } else {
+          for (const item of caches) {
+            void item.promise.catch((err) => log.error("failed to start database indexing", { err, id: target.id }))
+          }
+          message = `Started indexing "${target.name}".`
+        }
+        break
+      }
+      case "pause": {
+        const live = findLiveUnitsForTarget(workspaceDir, target.includePaths)
+        for (const item of live) {
+          units.delete(item.key)
+          unlinkUnit(item.workspaceDir, item.key)
+          unitWatcherDemands.delete(item.key)
+          await retire(item)
+        }
+        message = live.length > 0 ? `Paused indexing for "${target.name}".` : `"${target.name}" is already paused.`
+        break
+      }
+      case "compact": {
+        if (target.kind === "virtual") {
+          const unitDbs = discovered.filter(
+            (d) =>
+              d.kind === "unit" && d.dbPath && targetUnitDirs.has(path.resolve(d.workspacePath)) && matchesTargetProfile(d),
+          )
+          await retireUnitsForDirs(targetUnitDirs)
+          let reclaimed = 0
+          for (const u of unitDbs) {
+            const res = await compactVectorDatabase(u.dbPath!)
+            reclaimed += res.reclaimedBytes
+          }
+          message = `Compacted "${target.name}" (${unitDbs.length} unit store${unitDbs.length === 1 ? "" : "s"}, reclaimed ${formatBytes(reclaimed)}).`
+        } else if (target.dbPath) {
+          await retireUnitsForDirs(targetUnitDirs)
+          const res = await compactVectorDatabase(target.dbPath)
+          message = `Compacted "${target.name}" (${formatBytes(res.beforeBytes)} → ${formatBytes(res.afterBytes)}, reclaimed ${formatBytes(res.reclaimedBytes)}).`
+        }
+        break
+      }
+      case "prune": {
+        if (target.kind === "physical") {
+          if (!target.dbPath) throw new Error(`Snapshot "${target.name}" has no on-disk store.`)
+          const res = await pruneVectorDatabase({
+            dbPath: target.dbPath,
+            cachePath: target.cachePath,
+            unitDir: target.workspacePath,
+          })
+          message = `Pruned "${target.name}": removed ${res.removedFiles} files (${res.removedChunks.toLocaleString()} chunks), reclaimed ${formatBytes(res.reclaimedBytes)}.`
+        } else if (target.kind === "virtual") {
+          const unitDbs = discovered.filter(
+            (d) =>
+              d.kind === "unit" && d.dbPath && targetUnitDirs.has(path.resolve(d.workspacePath)) && matchesTargetProfile(d),
+          )
+          await retireUnitsForDirs(targetUnitDirs)
+          let files = 0
+          let chunks = 0
+          let reclaimed = 0
+          for (const u of unitDbs) {
+            const ancestorRoot = path.resolve(u.workspacePath) === workspaceDir ? undefined : workspaceDir
+            const res = await pruneVectorDatabase({
+              dbPath: u.dbPath!,
+              cachePath: u.cachePath,
+              unitDir: u.workspacePath,
+              ancestorRoot,
+            })
+            files += res.removedFiles
+            chunks += res.removedChunks
+            reclaimed += res.reclaimedBytes
+          }
+          message = `Pruned "${target.name}": removed ${files} stale/ignored files (${chunks.toLocaleString()} chunks), reclaimed ${formatBytes(reclaimed)}.`
+        } else if (target.dbPath) {
+          await retireUnitsForDirs(targetUnitDirs)
+          const ancestorRoot = path.resolve(target.workspacePath) === workspaceDir ? undefined : workspaceDir
+          const res = await pruneVectorDatabase({
+            dbPath: target.dbPath,
+            cachePath: target.cachePath,
+            unitDir: target.workspacePath,
+            ancestorRoot,
+          })
+          message = `Pruned "${target.name}": removed ${res.removedFiles} stale/ignored files (${res.removedChunks.toLocaleString()} chunks), reclaimed ${formatBytes(res.reclaimedBytes)}.`
+        }
+        break
+      }
+      case "clear": {
+        if (target.kind === "virtual") {
+          const unitDbs = discovered.filter(
+            (d) => d.kind === "unit" && targetUnitDirs.has(path.resolve(d.workspacePath)) && matchesTargetProfile(d),
+          )
+          await retireUnitsForDirs(targetUnitDirs)
+          for (const u of unitDbs) {
+            await deleteVectorDatabaseFiles({ dbPath: u.dbPath, cachePath: u.cachePath })
+          }
+          message = `Cleared on-disk vectors for "${target.name}".`
+        } else {
+          await retireUnitsForDirs(targetUnitDirs)
+          await deleteVectorDatabaseFiles({ dbPath: target.dbPath, cachePath: target.cachePath })
+          message = `Cleared "${target.name}".`
+        }
+        break
+      }
+      case "delete": {
+        if (target.kind === "virtual") {
+          await removeCollection(root, target.id)
+          message = `Removed virtual collection "${target.name}" (underlying folder databases kept intact).`
+        } else if (target.kind === "physical") {
+          await deleteVectorDatabaseFiles({ dbPath: target.dbPath, cachePath: target.cachePath })
+          await removeCollection(root, target.id)
+          message = `Deleted physical snapshot "${target.name}".`
+        } else {
+          await retireUnitsForDirs(targetUnitDirs)
+          await deleteVectorDatabaseFiles({ dbPath: target.dbPath, cachePath: target.cachePath })
+          message = `Deleted vector database "${target.name}".`
+        }
+        break
+      }
+    }
+
+    const listed = await listDatabases()
+    return { ok: true, message, databases: listed.databases }
+  }
+
+  export async function mergeDatabases(input: {
+    name: string
+    sourceIds: string[]
+    mode: "virtual" | "physical"
+  }): Promise<{ collection: VectorDatabaseCollection; message: string; databases: DatabaseEntry[] }> {
+    const instance = Instance.current
+    const workspaceDir = path.resolve(instance.directory)
+    const { root, lancedbDir } = await resolveStorageDirs(instance)
+    const discovered = await discoverVectorDatabases({
+      cacheDirectory: root,
+      lancedbDirectory: lancedbDir,
+      workspacePath: workspaceDir,
+    })
+
+    const selected = input.sourceIds
+      .map((id) => discovered.find((d) => d.id === id))
+      .filter((d): d is VectorDatabaseInfo => Boolean(d))
+    if (selected.length < 2) {
+      throw new Error("Select at least 2 existing databases to merge.")
+    }
+
+    const sources: MergeSourceDescriptor[] = []
+    if (input.mode === "virtual") {
+      for (const item of selected) {
+        sources.push({
+          id: item.id,
+          kind: item.kind,
+          workspacePath: item.workspacePath,
+          includePaths: item.includePaths,
+          dbPath: item.dbPath,
+          cachePath: item.cachePath,
+          provider: item.provider,
+          modelId: item.modelId,
+          dimension: item.dimension,
+        })
+      }
+    } else {
+      // Expand any virtual source into its constituent physical/unit stores while keeping every source intact.
+      const seenDbPaths = new Set<string>()
+      for (const item of selected) {
+        if (item.kind === "virtual") {
+          const dirs = new Set(
+            item.includePaths.length === 0
+              ? [path.resolve(item.workspacePath)]
+              : item.includePaths.map((sub) => path.resolve(item.workspacePath, sub)),
+          )
+          const matchingUnits = discovered.filter(
+            (d) =>
+              d.kind === "unit" &&
+              d.dbPath &&
+              dirs.has(path.resolve(d.workspacePath)) &&
+              d.provider === item.provider &&
+              d.modelId === item.modelId &&
+              d.dimension === item.dimension,
+          )
+          if (matchingUnits.length === 0) {
+            throw new Error(`Virtual collection "${item.name}" has no indexed unit stores on disk yet.`)
+          }
+          for (const u of matchingUnits) {
+            if (seenDbPaths.has(u.dbPath!)) continue
+            seenDbPaths.add(u.dbPath!)
+            sources.push({
+              id: u.id,
+              kind: u.kind,
+              workspacePath: u.workspacePath,
+              includePaths: u.includePaths,
+              dbPath: u.dbPath,
+              cachePath: u.cachePath,
+              provider: u.provider,
+              modelId: u.modelId,
+              dimension: u.dimension,
+            })
+          }
+        } else {
+          if (!item.dbPath || !existsSync(item.dbPath)) {
+            throw new Error(`Database "${item.name}" has no on-disk vectors yet.`)
+          }
+          if (seenDbPaths.has(item.dbPath)) continue
+          seenDbPaths.add(item.dbPath)
+          sources.push({
+            id: item.id,
+            kind: item.kind,
+            workspacePath: item.workspacePath,
+            includePaths: item.includePaths,
+            dbPath: item.dbPath,
+            cachePath: item.cachePath,
+            provider: item.provider,
+            modelId: item.modelId,
+            dimension: item.dimension,
+          })
+        }
+      }
+      // Pause active writers on source directories briefly during snapshot read to avoid mid-write races.
+      const retireDirs = new Set(sources.map((s) => path.resolve(s.workspacePath)))
+      await retireUnitsForDirs(retireDirs)
+    }
+
+    const result = await mergeVectorDatabases({
+      cacheDirectory: root,
+      lancedbDirectory: lancedbDir,
+      workspacePath: workspaceDir,
+      name: input.name,
+      sources,
+      mode: input.mode,
+    })
+
+    const listed = await listDatabases()
+    const message =
+      input.mode === "virtual"
+        ? `Created virtual merged collection "${result.collection.name}" (sources kept intact, 0 extra disk).`
+        : `Created physical merged snapshot "${result.collection.name}" (${result.mergedChunks.toLocaleString()} chunks, ${formatBytes(result.diskBytes)}; sources kept intact).`
+
+    return {
+      collection: result.collection,
+      message,
+      databases: listed.databases,
+    }
   }
 }

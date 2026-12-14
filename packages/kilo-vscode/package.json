@@ -148,6 +148,12 @@
         "icon": "$(account)"
       },
       {
+        "command": "kilo-code.new.globeButtonClicked",
+        "title": "Globe — Vector Databases",
+        "category": "Kilo Code",
+        "icon": "$(globe)"
+      },
+      {
         "command": "kilo-code.new.settingsButtonClicked",
         "title": "Settings",
         "category": "Kilo Code",
@@ -183,6 +189,11 @@
         "command": "kilo-code.new.sidebarTitle.profileButtonClicked",
         "title": "Profile",
         "icon": "$(account)"
+      },
+      {
+        "command": "kilo-code.new.sidebarTitle.globeButtonClicked",
+        "title": "Globe — Vector Databases",
+        "icon": "$(globe)"
       },
       {
         "command": "kilo-code.new.sidebarTitle.settingsButtonClicked",
@@ -516,6 +527,10 @@
           "when": "false"
         },
         {
+          "command": "kilo-code.new.sidebarTitle.globeButtonClicked",
+          "when": "false"
+        },
+        {
           "command": "kilo-code.new.sidebarTitle.settingsButtonClicked",
           "when": "false"
         }
@@ -547,8 +562,13 @@
           "when": "view == kilo-code.SidebarProvider && !kilo-code.new.isCursor"
         },
         {
-          "command": "kilo-code.new.sidebarTitle.settingsButtonClicked",
+          "command": "kilo-code.new.sidebarTitle.globeButtonClicked",
           "group": "navigation@5",
+          "when": "view == kilo-code.SidebarProvider && !kilo-code.new.isCursor"
+        },
+        {
+          "command": "kilo-code.new.sidebarTitle.settingsButtonClicked",
+          "group": "navigation@6",
           "when": "view == kilo-code.SidebarProvider && !kilo-code.new.isCursor"
         }
       ],
@@ -588,8 +608,13 @@
           "when": "activeWebviewPanelId == kilo-code.new.TabPanel && !kilo-code.new.isCursor"
         },
         {
-          "command": "kilo-code.new.settingsButtonClicked",
+          "command": "kilo-code.new.globeButtonClicked",
           "group": "navigation@3",
+          "when": "activeWebviewPanelId == kilo-code.new.TabPanel && !kilo-code.new.isCursor"
+        },
+        {
+          "command": "kilo-code.new.settingsButtonClicked",
+          "group": "navigation@4",
           "when": "activeWebviewPanelId == kilo-code.new.TabPanel && !kilo-code.new.isCursor"
         }
       ],

@@ -20,6 +20,7 @@ import { useLanguage } from "../../context/language"
 import { useProvider } from "../../context/provider"
 import { useServer } from "../../context/server"
 import { useSession } from "../../context/session"
+import { useVSCode } from "../../context/vscode"
 import { COMPOSER } from "../../context/session-model-store"
 import { hasSessionIndexingOverride } from "../../context/session-indexing-state"
 import { compactIndexingOverride } from "../../context/tab-config-utils"
@@ -38,6 +39,7 @@ type TuningKey =
   | "searchMinScore"
   | "searchMaxResults"
   | "embeddingBatchSize"
+  | "scannerBatchConcurrency"
   | "scannerMaxBatchRetries"
   | "watcherDebounceMs"
 
@@ -75,7 +77,8 @@ const watcherModes: Array<{ value: IndexingWatcherMode; label: string }> = [
 const tuning: Array<{ key: TuningKey; label: string; placeholder: string; min?: number; max?: number }> = [
   { key: "searchMinScore", label: "Search Min Score", placeholder: "0.4", min: 0, max: 1 },
   { key: "searchMaxResults", label: "Search Max Results", placeholder: "50", min: 1 },
-  { key: "embeddingBatchSize", label: "Embedding Batch Size", placeholder: "60", min: 1 },
+  { key: "embeddingBatchSize", label: "Embedding Batch Size", placeholder: "150", min: 1 },
+  { key: "scannerBatchConcurrency", label: "Scanner Batch Concurrency", placeholder: "20", min: 1, max: 32 },
   { key: "scannerMaxBatchRetries", label: "Scanner Max Batch Retries", placeholder: "3", min: 0 },
   { key: "watcherDebounceMs", label: "Watcher Debounce (ms)", placeholder: "1500", min: 250, max: 60000 },
 ]
@@ -119,6 +122,7 @@ const IndexingTab: Component = () => {
   const language = useLanguage()
   const provider = useProvider()
   const server = useServer()
+  const vscode = useVSCode()
 
   const [customPath, setCustomPath] = createSignal("")
   const [scopeGuardError, setScopeGuardError] = createSignal<string | undefined>(undefined)
@@ -444,13 +448,20 @@ const IndexingTab: Component = () => {
           title={language.t("settings.indexing.status.title")}
           description={effectiveStatus().message}
         >
-          <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
+          <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
             <span class={`indexing-status-badge indexing-status-badge--${effectiveTone()}`}>{effectiveLabel()}</span>
             <Show when={tabEnabled()}>
               <Button size="small" variant="secondary" onClick={triggerRescan}>
                 Re-scan now
               </Button>
             </Show>
+            <Button
+              size="small"
+              variant="ghost"
+              onClick={() => vscode.postMessage({ type: "openGlobePanel" })}
+            >
+              Globe (All DBs)
+            </Button>
           </div>
         </SettingsRow>
         <SettingsRow

@@ -303,6 +303,10 @@ export interface OpenSettingsPanelRequest {
   projectId?: string
 }
 
+export interface OpenGlobePanelRequest {
+  type: "openGlobePanel"
+}
+
 export interface RequestAgentManagerSettingsMessage {
   type: "requestAgentManagerSettings"
   projectId?: string
@@ -662,6 +666,34 @@ export interface RescanSessionIndexingMessage {
   sessionID?: string
   indexingOverride?: SessionIndexingOverride | null
   draftKey?: string
+}
+
+export interface RequestVectorDatabasesMessage {
+  type: "requestVectorDatabases"
+}
+
+export interface CreateVectorDatabaseMessage {
+  type: "createVectorDatabase"
+  name?: string
+  includePaths: string[]
+  provider?: import("./config").IndexingProvider
+  model?: string
+  dimension?: number
+  watcherMode?: import("./config").IndexingWatcherMode
+  startNow?: boolean
+}
+
+export interface VectorDatabaseActionMessage {
+  type: "vectorDatabaseAction"
+  id: string
+  action: "start" | "pause" | "rescan" | "compact" | "prune" | "clear" | "delete"
+}
+
+export interface MergeVectorDatabasesMessage {
+  type: "mergeVectorDatabases"
+  name: string
+  sourceIds: string[]
+  mode: "virtual" | "physical"
 }
 
 export interface RequestIndexingSettingsMessage {
@@ -1856,6 +1888,7 @@ export type WebviewMessage =
   | OpenExternalRequest
   | OpenWebLinkRequest
   | OpenSettingsPanelRequest
+  | OpenGlobePanelRequest
   | RequestAgentManagerSettingsMessage
   | RequestAgentManagerSettingsBranchesMessage
   | SetAgentManagerDefaultBaseBranchMessage
@@ -1930,6 +1963,10 @@ export type WebviewMessage =
   | SetSessionTabSettingsMessage
   | ListWorkspaceSubfoldersMessage
   | RescanSessionIndexingMessage
+  | RequestVectorDatabasesMessage
+  | CreateVectorDatabaseMessage
+  | VectorDatabaseActionMessage
+  | MergeVectorDatabasesMessage
   | RequestIndexingSettingsMessage
   | SetIndexingConsentMessage
   | RequestChatSettingsMessage

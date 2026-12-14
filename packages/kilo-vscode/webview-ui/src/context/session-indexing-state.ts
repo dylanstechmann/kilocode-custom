@@ -57,6 +57,8 @@ export function hasSessionIndexingOverride(override: SessionIndexingOverride | n
       override.searchMaxResults !== undefined ||
       override.embeddingBatchSize !== undefined ||
       override.scannerMaxBatchRetries !== undefined ||
-      override.watcherDebounceMs !== undefined,
+      override.scannerBatchConcurrency !== undefined ||
+      override.watcherDebounceMs !== undefined ||
+      override.collectionId !== undefined,
   )
 }

@@ -70,6 +70,7 @@ import { ProviderShell } from "../src/context/provider-shell"
 import { ChatView } from "../src/components/chat"
 import HistoryView from "../src/components/history/HistoryView"
 import Settings from "../src/components/settings/Settings"
+import GlobeView from "../src/components/globe/GlobeView"
 import { createAgentManagerSettingsState } from "./settings-state"
 import { NewWorktreeDialog } from "./NewWorktreeDialog"
 import { createIntro } from "./intro/AgentManagerIntro"
@@ -334,7 +335,7 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
     if (active) settingsView.hideSettings()
     setReviewActive(active)
   }
-  const overlayOpen = () => history() || settingsView.open()
+  const overlayOpen = () => history() || settingsView.open() || settingsView.globeOpen()
   const closeOverlays = () => {
     closeHistory()
     settingsView.hideSettings()
@@ -955,7 +956,7 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
     return session.currentSessionID() ?? activePendingId()
   })
   const visibleSession = createMemo(() =>
-    settingsView.open()
+    settingsView.open() || settingsView.globeOpen()
       ? null
       : visible(
           session.currentSessionID(),
@@ -2261,6 +2262,8 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
             sideCtl.openPreferred("tab_toolbar")
           }}
           onTerminalDestinationChoose={sideCtl.choose}
+          globeOpen={settingsView.globeOpen}
+          onToggleGlobe={settingsView.toggleGlobe}
           settingsOpen={settingsView.open}
           showSettings={() => !restricted()}
           onToggleSettings={settingsView.toggleSettings}
@@ -2338,6 +2341,11 @@ const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | unde
               onAgentBehaviourNavigationConsumed={settingsView.clearAgentBehaviour}
               searchRequest={settingsView.search()}
             />
+          </div>
+        </Show>
+        <Show when={!restricted() && settingsView.globeOpen()}>
+          <div class="am-settings-view" data-agent-manager-native-text-shortcuts>
+            <GlobeView onClose={settingsView.closeGlobe} />
           </div>
         </Show>
         <Show when={!restricted() && showDetailStack()}>

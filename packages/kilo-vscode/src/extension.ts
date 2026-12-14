@@ -663,6 +663,15 @@ export async function activate(context: vscode.ExtensionContext) {
     target.postMessage({ type: "action", action: "settingsButtonClicked" })
   }
 
+  const openInlineGlobe = async (target: KiloProvider | AgentManagerProvider) => {
+    if (target === provider) {
+      await vscode.commands.executeCommand("kilo-code.SidebarProvider.focus")
+    }
+    const ready = await target.waitForReady()
+    if (ready === false) return
+    target.postMessage({ type: "action", action: "globeButtonClicked" })
+  }
+
   const activeSettingsTarget = (): KiloProvider | AgentManagerProvider =>
     agentManagerProvider.isActive() ? agentManagerProvider : (activeTabProvider() ?? provider)
 
@@ -682,6 +691,13 @@ export async function activate(context: vscode.ExtensionContext) {
     }),
     vscode.commands.registerCommand("kilo-code.new.sidebarTitle.profileButtonClicked", () => {
       track("profile", "kilo-code.new.profileButtonClicked")
+    }),
+    vscode.commands.registerCommand("kilo-code.new.sidebarTitle.globeButtonClicked", () => {
+      TelemetryProxy.capture(TelemetryEventName.TITLE_BUTTON_CLICKED, {
+        button: "globe",
+        surface: "sidebar_title",
+      })
+      void openInlineGlobe(provider)
     }),
     vscode.commands.registerCommand("kilo-code.new.sidebarTitle.settingsButtonClicked", () => {
       TelemetryProxy.capture(TelemetryEventName.TITLE_BUTTON_CLICKED, {
@@ -732,6 +748,9 @@ export async function activate(context: vscode.ExtensionContext) {
         undefined,
         opts?.login === true ? "login" : undefined,
       )
+    }),
+    vscode.commands.registerCommand("kilo-code.new.globeButtonClicked", () => {
+      void openInlineGlobe(activeSettingsTarget())
     }),
     vscode.commands.registerCommand("kilo-code.new.settingsButtonClicked", (tab?: string, projectId?: string) => {
       void openInlineSettings(activeSettingsTarget(), { tab, projectId })

@@ -2,6 +2,7 @@ import { Component, createSignal, createMemo, createEffect, Switch, Match, Show,
 import { DataProvider } from "@kilocode/kilo-ui/context/data"
 import { BoardNavigationProvider } from "@kilocode/kilo-ui/context/board-navigation"
 import Settings from "./components/settings/Settings"
+import GlobeView from "./components/globe/GlobeView"
 import MountedProfileView from "./components/profile/MountedProfileView"
 import { useVSCode } from "./context/vscode"
 import { useServer } from "./context/server"
@@ -40,8 +41,8 @@ import { cycleAgent as cycle } from "./context/session-agent"
 import { routeChatInput } from "./utils/chat-input-route"
 import "./styles/chat.css"
 
-type ViewType = "newTask" | "history" | "profile" | "settings" | "subAgentViewer"
-const VALID_VIEWS = new Set<string>(["newTask", "history", "profile", "settings", "subAgentViewer"])
+type ViewType = "newTask" | "history" | "profile" | "settings" | "globe" | "subAgentViewer"
+const VALID_VIEWS = new Set<string>(["newTask", "history", "profile", "settings", "globe", "subAgentViewer"])
 
 /**
  * Bridge our session store to the DataProvider's expected Data shape.
@@ -301,11 +302,30 @@ const AppContent: Component = () => {
     ["showOpenTabs", "showOpenTabs"],
   ])
 
+  const directViews = new Map<string, ViewType>([
+    ["historyButtonClicked", "history"],
+    ["profileButtonClicked", "profile"],
+  ])
+  const toggleViews = new Map<string, ViewType>([
+    ["settingsButtonClicked", "settings"],
+    ["globeButtonClicked", "globe"],
+  ])
+
   const handleViewAction = (action: string) => {
     const event = events.get(action)
     if (event) {
       setCurrentView("newTask")
       window.dispatchEvent(new CustomEvent(event))
+      return
+    }
+    const direct = directViews.get(action)
+    if (direct) {
+      setCurrentView(direct)
+      return
+    }
+    const toggle = toggleViews.get(action)
+    if (toggle) {
+      setCurrentView((prev) => (prev === toggle ? "newTask" : toggle))
       return
     }
     switch (action) {
@@ -322,15 +342,6 @@ const AppContent: Component = () => {
       case "closeAllTasks":
         tabs?.closeAll()
         setCurrentView("newTask")
-        break
-      case "historyButtonClicked":
-        setCurrentView("history")
-        break
-      case "profileButtonClicked":
-        setCurrentView("profile")
-        break
-      case "settingsButtonClicked":
-        setCurrentView((prev) => (prev === "settings" ? "newTask" : "settings"))
         break
       case "cycleAgentMode":
         if (document.hasFocus()) cycleAgent(1)
@@ -355,7 +366,7 @@ const AppContent: Component = () => {
   // The host sends the action to the sidebar and the active editor tab, so only the focused one acts.
   const step = (offset: -1 | 1) => {
     const view = currentView()
-    if (!tabs || !document.hasFocus() || (view !== "newTask" && view !== "settings")) return
+    if (!tabs || !document.hasFocus() || (view !== "newTask" && view !== "settings" && view !== "globe")) return
     const id = adjacentTab(tabs.display(), tabs.active(), offset)
     if (!id) return
     tabs.select(id)
@@ -529,6 +540,18 @@ const AppContent: Component = () => {
                     onMigrationClick={() => setMigration(true)}
                     searchRequest={settingsSearch()}
                   />
+                </div>
+              </div>
+            </Match>
+            <Match when={currentView() === "globe"}>
+              <div style={{ display: "flex", "flex-direction": "column", flex: 1, "min-height": 0, overflow: "hidden" }}>
+                <Show when={tabs && showTabStrip(tabs.ids())}>
+                  <SessionTabStrip />
+                </Show>
+                <div
+                  style={{ display: "flex", "flex-direction": "column", flex: 1, "min-height": 0, overflow: "hidden" }}
+                >
+                  <GlobeView onClose={() => setCurrentView("newTask")} />
                 </div>
               </div>
             </Match>

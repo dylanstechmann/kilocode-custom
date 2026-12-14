@@ -2,17 +2,23 @@ import { Schema } from "effect"
 import z from "zod"
 import type { IndexingConfigInput } from "./indexing/config-manager"
 import {
+  DEFAULT_SCANNER_CONCURRENCY,
   DEFAULT_VECTOR_STORE,
+  MAX_SCANNER_CONCURRENCY,
   MAX_WATCHER_DEBOUNCE_MS,
+  MIN_SCANNER_CONCURRENCY,
   MIN_WATCHER_DEBOUNCE_MS,
 } from "./indexing/constants"
 import type { EmbedderProvider } from "./indexing/interfaces/manager"
 import { FILE_EXTENSION_PATTERN, normalizeFileExtensions } from "./file-extensions"
 
 export {
+  DEFAULT_SCANNER_CONCURRENCY,
   DEFAULT_VECTOR_STORE,
   DEFAULT_WATCHER_DEBOUNCE_MS,
+  MAX_SCANNER_CONCURRENCY,
   MAX_WATCHER_DEBOUNCE_MS,
+  MIN_SCANNER_CONCURRENCY,
   MIN_WATCHER_DEBOUNCE_MS,
   type IndexingWatcherMode,
 } from "./indexing/constants"
@@ -162,13 +168,20 @@ export const IndexingConfig = z
       .int()
       .positive()
       .optional()
-      .describe("Number of code segments per embedding batch (default: 60)"),
+      .describe("Number of code segments per embedding batch (default: 150)"),
     scannerMaxBatchRetries: z
       .number()
       .int()
       .positive()
       .optional()
       .describe("Maximum retry attempts for failed embedding batches (default: 3)"),
+    scannerBatchConcurrency: z
+      .number()
+      .int()
+      .min(MIN_SCANNER_CONCURRENCY)
+      .max(MAX_SCANNER_CONCURRENCY)
+      .optional()
+      .describe(`Maximum concurrent embedding requests during directory scans (default: ${DEFAULT_SCANNER_CONCURRENCY})`),
     fileExtensions: z
       .array(z.string().trim().regex(FILE_EXTENSION_PATTERN))
       .min(1)
@@ -205,6 +218,10 @@ const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0))
 const WatcherDebounce = Schema.Int.check(
   Schema.isGreaterThanOrEqualTo(MIN_WATCHER_DEBOUNCE_MS),
   Schema.isLessThanOrEqualTo(MAX_WATCHER_DEBOUNCE_MS),
+)
+const ScannerConcurrency = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(MIN_SCANNER_CONCURRENCY),
+  Schema.isLessThanOrEqualTo(MAX_SCANNER_CONCURRENCY),
 )
 const Score = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(1))
 
@@ -293,10 +310,13 @@ export const IndexingSchema = Schema.Struct({
     description: "Maximum number of search results (default: 50)",
   }),
   embeddingBatchSize: Schema.optional(PositiveInt).annotate({
-    description: "Number of code segments per embedding batch (default: 60)",
+    description: "Number of code segments per embedding batch (default: 150)",
   }),
   scannerMaxBatchRetries: Schema.optional(PositiveInt).annotate({
     description: "Maximum retry attempts for failed embedding batches (default: 3)",
+  }),
+  scannerBatchConcurrency: Schema.optional(ScannerConcurrency).annotate({
+    description: `Maximum concurrent embedding requests during directory scans (default: ${DEFAULT_SCANNER_CONCURRENCY})`,
   }),
   fileExtensions: Schema.optional(
     Schema.mutable(
@@ -335,6 +355,7 @@ export function toIndexingConfigInput(cfg: IndexingConfig | undefined): Indexing
     searchMaxResults: cfg?.searchMaxResults,
     embeddingBatchSize: cfg?.embeddingBatchSize,
     scannerMaxBatchRetries: cfg?.scannerMaxBatchRetries,
+    scannerBatchConcurrency: cfg?.scannerBatchConcurrency,
     fileExtensions: normalizeFileExtensions(cfg?.fileExtensions),
     includePaths: normalizeIncludePaths(cfg?.includePaths),
     watcherDebounceMs: cfg?.watcherDebounceMs ?? undefined,

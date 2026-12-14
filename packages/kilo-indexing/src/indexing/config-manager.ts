@@ -4,9 +4,12 @@ import type { OpenRouterProviderSort } from "./embedders/openrouter"
 import {
   DEFAULT_SEARCH_MIN_SCORE,
   DEFAULT_MAX_SEARCH_RESULTS,
+  DEFAULT_SCANNER_CONCURRENCY,
   DEFAULT_VECTOR_STORE,
   DEFAULT_WATCHER_DEBOUNCE_MS,
+  MAX_SCANNER_CONCURRENCY,
   MAX_WATCHER_DEBOUNCE_MS,
+  MIN_SCANNER_CONCURRENCY,
   MIN_WATCHER_DEBOUNCE_MS,
   type IndexingWatcherMode,
 } from "./constants"
@@ -33,6 +36,7 @@ export interface IndexingConfigInput {
   searchMaxResults?: number
   embeddingBatchSize?: number
   scannerMaxBatchRetries?: number
+  scannerBatchConcurrency?: number
   fileExtensions?: string[]
   includePaths?: string[]
   watcherDebounceMs?: number
@@ -86,6 +90,7 @@ export class CodeIndexConfigManager {
   private searchMaxResults?: number
   private embeddingBatchSize?: number
   private scannerMaxBatchRetries?: number
+  private scannerBatchConcurrency?: number
   private fileExtensions: string[] = resolveFileExtensions(undefined)
   private includePaths?: string[]
   private watcherDebounceMs: number = DEFAULT_WATCHER_DEBOUNCE_MS
@@ -116,6 +121,14 @@ export class CodeIndexConfigManager {
     this.searchMaxResults = input.searchMaxResults
     this.embeddingBatchSize = input.embeddingBatchSize
     this.scannerMaxBatchRetries = input.scannerMaxBatchRetries
+    if (typeof input.scannerBatchConcurrency === "number" && Number.isFinite(input.scannerBatchConcurrency)) {
+      this.scannerBatchConcurrency = Math.max(
+        MIN_SCANNER_CONCURRENCY,
+        Math.min(MAX_SCANNER_CONCURRENCY, Math.round(input.scannerBatchConcurrency)),
+      )
+    } else {
+      this.scannerBatchConcurrency = undefined
+    }
     this.fileExtensions = resolveFileExtensions(input.fileExtensions)
     this.includePaths = normalizeIncludePaths(input.includePaths)
     if (typeof input.watcherDebounceMs === "number" && Number.isFinite(input.watcherDebounceMs)) {
@@ -328,6 +341,7 @@ export class CodeIndexConfigManager {
       searchMaxResults: this.currentSearchMaxResults,
       embeddingBatchSize: this.currentEmbeddingBatchSize,
       scannerMaxBatchRetries: this.currentScannerMaxBatchRetries,
+      scannerBatchConcurrency: this.currentScannerBatchConcurrency,
       fileExtensions: [...this.fileExtensions],
       includePaths: this.includePaths ? [...this.includePaths] : undefined,
       watcherDebounceMs: this.watcherDebounceMs,
@@ -377,5 +391,9 @@ export class CodeIndexConfigManager {
 
   public get currentScannerMaxBatchRetries(): number | undefined {
     return this.scannerMaxBatchRetries
+  }
+
+  public get currentScannerBatchConcurrency(): number {
+    return this.scannerBatchConcurrency ?? DEFAULT_SCANNER_CONCURRENCY
   }
 }

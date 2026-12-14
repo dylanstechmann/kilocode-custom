@@ -37,12 +37,87 @@ export const IndexingSessionQuery = Schema.Struct({
   override: Schema.optional(Schema.String),
 })
 
+const EmbedderProviderSchema = Schema.Literals([
+  "kilo",
+  "openai",
+  "ollama",
+  "openai-compatible",
+  "gemini",
+  "mistral",
+  "vercel-ai-gateway",
+  "bedrock",
+  "openrouter",
+  "voyage",
+])
+
+export const VectorDatabaseEntrySchema = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  kind: Schema.Literals(["unit", "virtual", "physical"]),
+  workspacePath: Schema.String,
+  includePaths: Schema.Array(Schema.String),
+  isWholeWorkspace: Schema.Boolean,
+  dbName: Schema.optional(Schema.String),
+  dbPath: Schema.optional(Schema.String),
+  cachePath: Schema.optional(Schema.String),
+  provider: EmbedderProviderSchema,
+  modelId: Schema.String,
+  dimension: Schema.Finite,
+  complete: Schema.Boolean,
+  chunkCount: Schema.Finite,
+  fileCount: Schema.Finite,
+  diskBytes: Schema.Finite,
+  updatedAt: Schema.Finite,
+  watcherMode: Schema.optional(Schema.Literals(["live", "manual"])),
+  sourceIds: Schema.optional(Schema.Array(Schema.String)),
+  inWorkspace: Schema.Boolean,
+  running: Schema.Boolean,
+  status: IndexingStatusInfo,
+}).annotate({ identifier: "VectorDatabaseEntry" })
+
+export const VectorDatabaseListResponse = Schema.Struct({
+  workspacePath: Schema.String,
+  lancedbDirectory: Schema.String,
+  totalDiskBytes: Schema.Finite,
+  databases: Schema.Array(VectorDatabaseEntrySchema),
+}).annotate({ identifier: "VectorDatabaseListResponse" })
+
+export const VectorDatabaseCreatePayload = Schema.Struct({
+  name: Schema.optional(Schema.String),
+  includePaths: Schema.mutable(Schema.Array(Schema.String)),
+  provider: Schema.optional(EmbedderProviderSchema),
+  model: Schema.optional(Schema.NullOr(Schema.String)),
+  dimension: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
+  watcherMode: Schema.optional(Schema.Literals(["live", "manual"])),
+  startNow: Schema.optional(Schema.Boolean),
+})
+
+export const VectorDatabaseActionPayload = Schema.Struct({
+  id: Schema.String,
+  action: Schema.Literals(["start", "pause", "rescan", "compact", "prune", "clear", "delete"]),
+})
+
+export const VectorDatabaseMergePayload = Schema.Struct({
+  name: Schema.String,
+  sourceIds: Schema.mutable(Schema.Array(Schema.String)),
+  mode: Schema.Literals(["virtual", "physical"]),
+})
+
+export const VectorDatabaseMutationResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  message: Schema.String,
+  databases: Schema.Array(VectorDatabaseEntrySchema),
+}).annotate({ identifier: "VectorDatabaseMutationResponse" })
+
 export const IndexingPaths = {
   status: `${root}/status`,
   consent: `${root}/consent`,
   models: `${root}/models`,
   warnings: `${root}/warnings`,
   rescan: `${root}/rescan`,
+  databases: `${root}/databases`,
+  databaseAction: `${root}/databases/action`,
+  databaseMerge: `${root}/databases/merge`,
 } as const
 
 export const IndexingApi = HttpApi.make("indexing")
@@ -103,6 +178,49 @@ export const IndexingApi = HttpApi.make("indexing")
             identifier: "indexing.consent",
             summary: "Set indexing consent",
             description: "Set machine-local code indexing consent for the active project.",
+          }),
+        ),
+        HttpApiEndpoint.get("databases", IndexingPaths.databases, {
+          query: WorkspaceRoutingQuery,
+          success: described(VectorDatabaseListResponse, "Vector databases and collections"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "indexing.databases",
+            summary: "List vector databases",
+            description: "List all discovered LanceDB vector databases and saved multi-folder collections.",
+          }),
+        ),
+        HttpApiEndpoint.post("createDatabase", IndexingPaths.databases, {
+          query: WorkspaceRoutingQuery,
+          payload: VectorDatabaseCreatePayload,
+          success: described(VectorDatabaseMutationResponse, "Created vector database"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "indexing.createDatabase",
+            summary: "Create vector database",
+            description: "Create a single-folder, multi-folder, or whole-workspace vector database/collection.",
+          }),
+        ),
+        HttpApiEndpoint.post("databaseAction", IndexingPaths.databaseAction, {
+          query: WorkspaceRoutingQuery,
+          payload: VectorDatabaseActionPayload,
+          success: described(VectorDatabaseMutationResponse, "Database action result"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "indexing.databaseAction",
+            summary: "Run vector database action",
+            description: "Start, pause, rescan, compact, prune, clear, or delete a vector database.",
+          }),
+        ),
+        HttpApiEndpoint.post("mergeDatabases", IndexingPaths.databaseMerge, {
+          query: WorkspaceRoutingQuery,
+          payload: VectorDatabaseMergePayload,
+          success: described(VectorDatabaseMutationResponse, "Merged vector database result"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "indexing.mergeDatabases",
+            summary: "Merge vector databases",
+            description: "Merge two or more vector databases into a virtual collection or physical snapshot copy while keeping originals intact.",
           }),
         ),
       )

@@ -44,7 +44,9 @@ export interface SessionIndexingOverride {
   searchMaxResults?: number | null
   embeddingBatchSize?: number | null
   scannerMaxBatchRetries?: number | null
+  scannerBatchConcurrency?: number | null
   watcherDebounceMs?: number | null
+  collectionId?: string | null
 }
 
 function parseProvider(value: unknown): SessionIndexingProvider | null | undefined {
@@ -119,7 +121,9 @@ const FIELD_PARSERS: Record<keyof SessionIndexingOverride, (value: unknown) => u
   searchMaxResults: (value) => parseNumber(value, { integer: true, min: 1 }),
   embeddingBatchSize: (value) => parseNumber(value, { integer: true, min: 1 }),
   scannerMaxBatchRetries: (value) => parseNumber(value, { integer: true, min: 0 }),
+  scannerBatchConcurrency: (value) => parseNumber(value, { integer: true, min: 1, max: 32 }),
   watcherDebounceMs: (value) => parseNumber(value, { integer: true, min: 250, max: 60000 }),
+  collectionId: parseTrimmed,
 }
 
 export function parseSessionIndexing(value: unknown): SessionIndexingOverride | null {

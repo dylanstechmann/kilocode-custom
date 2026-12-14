@@ -38,8 +38,10 @@ const OVERRIDE_INDEXING_KEYS = new Set([
   "searchMaxResults",
   "embeddingBatchSize",
   "scannerMaxBatchRetries",
+  "scannerBatchConcurrency",
   "watcherDebounceMs",
   "watcherMode",
+  "collectionId",
 ])
 
 /**
@@ -73,6 +75,7 @@ const DELETABLE_INDEXING_KEYS = [
   "searchMaxResults",
   "embeddingBatchSize",
   "scannerMaxBatchRetries",
+  "scannerBatchConcurrency",
 ] as const
 
 const NESTED_INDEXING_KEYS: Array<{
@@ -184,12 +187,13 @@ export function mergeTabSettingsPatch(
   return result.config || result.settings ? result : null
 }
 
-const TRIMMED_OVERRIDE_KEYS = new Set(["model", "lancedbDirectory", "qdrantUrl", "openrouterSpecificProvider"])
+const TRIMMED_OVERRIDE_KEYS = new Set(["model", "lancedbDirectory", "qdrantUrl", "openrouterSpecificProvider", "collectionId"])
 const INT_OVERRIDE_KEYS = new Set([
   "dimension",
   "searchMaxResults",
   "embeddingBatchSize",
   "scannerMaxBatchRetries",
+  "scannerBatchConcurrency",
   "watcherDebounceMs",
 ])
 const ARRAY_OVERRIDE_KEYS = new Set(["includePaths", "fileExtensions"])

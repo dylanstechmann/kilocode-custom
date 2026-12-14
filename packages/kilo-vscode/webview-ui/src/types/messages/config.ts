@@ -117,8 +117,10 @@ export interface SessionIndexingOverride {
   searchMaxResults?: number | null
   embeddingBatchSize?: number | null
   scannerMaxBatchRetries?: number | null
+  scannerBatchConcurrency?: number | null
   watcherDebounceMs?: number | null
   watcherMode?: IndexingWatcherMode | null
+  collectionId?: string | null
 }
 
 export interface SessionTabSettings {
@@ -148,6 +150,7 @@ export interface IndexingConfig {
   searchMaxResults?: number
   embeddingBatchSize?: number
   scannerMaxBatchRetries?: number
+  scannerBatchConcurrency?: number
   fileExtensions?: string[]
   includePaths?: string[] | null
   watcherDebounceMs?: number | null

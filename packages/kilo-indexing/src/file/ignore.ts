@@ -48,6 +48,19 @@ export namespace FileIgnore {
     "**/.nyc_output/**",
     "**/.kilo/worktrees/**",
     "**/.kilocode/worktrees/**",
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml",
+    "**/yarn.lock",
+    "**/bun.lock",
+    "**/bun.lockb",
+    "**/Cargo.lock",
+    "**/poetry.lock",
+    "**/uv.lock",
+    "**/composer.lock",
+    "**/Gemfile.lock",
+    "**/Pipfile.lock",
+    "**/npm-shrinkwrap.json",
+    "**/shrinkwrap.json",
   ]
 
   export const PATTERNS = [...files, ...folders]

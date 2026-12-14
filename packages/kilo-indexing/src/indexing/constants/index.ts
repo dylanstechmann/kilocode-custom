@@ -14,12 +14,15 @@ export const CODEBASE_INDEX_DEFAULTS = {
   SEARCH_SCORE_STEP: 0.05,
   MIN_EMBEDDING_BATCH_SIZE: 10,
   MAX_EMBEDDING_BATCH_SIZE: 200,
-  DEFAULT_EMBEDDING_BATCH_SIZE: 60,
+  DEFAULT_EMBEDDING_BATCH_SIZE: 150,
   EMBEDDING_BATCH_SIZE_STEP: 10,
   MIN_SCANNER_MAX_BATCH_RETRIES: 1,
   MAX_SCANNER_MAX_BATCH_RETRIES: 10,
   DEFAULT_SCANNER_MAX_BATCH_RETRIES: 3,
   SCANNER_MAX_BATCH_RETRIES_STEP: 1,
+  MIN_SCANNER_CONCURRENCY: 1,
+  MAX_SCANNER_CONCURRENCY: 32,
+  DEFAULT_SCANNER_CONCURRENCY: 20,
 } as const
 
 /**Parser */
@@ -44,11 +47,14 @@ export type IndexingWatcherMode = "live" | "manual"
 
 /**Directory Scanner */
 export const MAX_LIST_FILES_LIMIT_CODE_INDEX = 50_000
-export const BATCH_SEGMENT_THRESHOLD = 60 // Number of code segments to batch for embeddings/upserts
+export const BATCH_SEGMENT_THRESHOLD = CODEBASE_INDEX_DEFAULTS.DEFAULT_EMBEDDING_BATCH_SIZE // Number of code segments to batch for embeddings/upserts
 export const MAX_BATCH_RETRIES = 3
 export const INITIAL_RETRY_DELAY_MS = 500
 export const PARSING_CONCURRENCY = 10
-export const MAX_PENDING_BATCHES = 20 // Maximum number of batches to accumulate before waiting
+export const MAX_PENDING_BATCHES = 32 // Maximum number of batches to accumulate before waiting
+export const MIN_SCANNER_CONCURRENCY = CODEBASE_INDEX_DEFAULTS.MIN_SCANNER_CONCURRENCY
+export const MAX_SCANNER_CONCURRENCY = CODEBASE_INDEX_DEFAULTS.MAX_SCANNER_CONCURRENCY
+export const DEFAULT_SCANNER_CONCURRENCY = CODEBASE_INDEX_DEFAULTS.DEFAULT_SCANNER_CONCURRENCY
 
 /**LanceDB maintenance */
 // Compact after this many modification operations (each upsert is a delete+add,
@@ -76,7 +82,7 @@ export const OLLAMA_EMBEDDER_REQUEST_TIMEOUT_MS = 120_000
 /**OpenAI Embedder */
 export const MAX_BATCH_TOKENS = 100000
 export const MAX_ITEM_TOKENS = 8191
-export const BATCH_PROCESSING_CONCURRENCY = 10
+export const BATCH_PROCESSING_CONCURRENCY = DEFAULT_SCANNER_CONCURRENCY
 
 /**Gemini Embedder */
 export const GEMINI_MAX_ITEM_TOKENS = 2048

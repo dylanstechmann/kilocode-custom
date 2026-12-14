@@ -23,6 +23,7 @@ export interface AgentManagerSettingsStateDeps {
  */
 export function createAgentManagerSettingsState(deps: AgentManagerSettingsStateDeps = {}) {
   const [open, setOpen] = createSignal(false)
+  const [globeOpen, setGlobeOpen] = createSignal(false)
   const [tab, setTab] = createSignal<string | undefined>()
   const [subtab, setSubtab] = createSignal<string | undefined>()
   const [focus, setFocus] = createSignal<{ token: number; value: string } | undefined>()
@@ -36,14 +37,23 @@ export function createAgentManagerSettingsState(deps: AgentManagerSettingsStateD
     setSubtab(opts?.subtab)
     if (opts?.focus) setFocus((prev) => ({ token: (prev?.token ?? 0) + 1, value: opts.focus! }))
     setProjectId(opts?.projectId)
+    setGlobeOpen(false)
     setOpen(true)
     if (opts?.search) setSearch((count) => count + 1)
     if (opts?.tab) deps.onTabChanged?.(opts.tab)
   }
 
-  /** Hide settings silently when switching to another Agent Manager surface (history, terminal, diff, etc.). */
+  const openGlobe = () => {
+    if (deps.canOpen && !deps.canOpen()) return
+    deps.onOpen?.()
+    setOpen(false)
+    setGlobeOpen(true)
+  }
+
+  /** Hide settings & globe silently when switching to another Agent Manager surface (history, terminal, diff, etc.). */
   const hideSettings = () => {
     setOpen(false)
+    setGlobeOpen(false)
   }
 
   /** Close settings explicitly via Back / toggle and restore chat focus. */
@@ -53,9 +63,20 @@ export function createAgentManagerSettingsState(deps: AgentManagerSettingsStateD
     deps.onClose?.()
   }
 
+  const closeGlobe = () => {
+    if (!globeOpen()) return
+    setGlobeOpen(false)
+    deps.onClose?.()
+  }
+
   const toggleSettings = () => {
     if (open()) closeSettings()
     else openSettings()
+  }
+
+  const toggleGlobe = () => {
+    if (globeOpen()) closeGlobe()
+    else openGlobe()
   }
 
   const clearAgentBehaviour = () => {
@@ -83,8 +104,16 @@ export function createAgentManagerSettingsState(deps: AgentManagerSettingsStateD
       })
       return true
     }
+    if (msg.type === "navigate" && msg.view === "globe") {
+      openGlobe()
+      return true
+    }
     if (msg.type === "action" && msg.action === "settingsButtonClicked") {
       toggleSettings()
+      return true
+    }
+    if (msg.type === "action" && msg.action === "globeButtonClicked") {
+      toggleGlobe()
       return true
     }
     if (msg.type === "action" && msg.action === "focusSettingsSearch") {
@@ -96,6 +125,7 @@ export function createAgentManagerSettingsState(deps: AgentManagerSettingsStateD
 
   return {
     open,
+    globeOpen,
     tab,
     setTab,
     subtab,
@@ -103,9 +133,12 @@ export function createAgentManagerSettingsState(deps: AgentManagerSettingsStateD
     projectId,
     search,
     openSettings,
+    openGlobe,
     hideSettings,
     closeSettings,
+    closeGlobe,
     toggleSettings,
+    toggleGlobe,
     clearAgentBehaviour,
     handleMessage,
   }

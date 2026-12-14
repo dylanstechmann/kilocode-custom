@@ -35,7 +35,9 @@ export interface SessionIndexingOverride {
   searchMaxResults?: number | null
   embeddingBatchSize?: number | null
   scannerMaxBatchRetries?: number | null
+  scannerBatchConcurrency?: number | null
   watcherDebounceMs?: number | null
+  collectionId?: string | null
 }
 
 function parseFiniteNumber(
@@ -183,9 +185,21 @@ export function parseSessionIndexing(value: unknown): SessionIndexingOverride | 
     hasField = true
   }
 
+  const scannerBatchConcurrency = parseFiniteNumber(raw.scannerBatchConcurrency, { integer: true, min: 1, max: 32 })
+  if (scannerBatchConcurrency !== undefined) {
+    result.scannerBatchConcurrency = scannerBatchConcurrency
+    hasField = true
+  }
+
   const watcherDebounceMs = parseFiniteNumber(raw.watcherDebounceMs, { integer: true, min: 250, max: 60000 })
   if (watcherDebounceMs !== undefined) {
     result.watcherDebounceMs = watcherDebounceMs
+    hasField = true
+  }
+
+  const collectionId = parseTrimmedString(raw.collectionId)
+  if (collectionId !== undefined) {
+    result.collectionId = collectionId
     hasField = true
   }
 

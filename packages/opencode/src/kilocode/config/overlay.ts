@@ -129,6 +129,7 @@ export namespace KilocodeConfigOverlay {
     ["indexing", "searchMaxResults"],
     ["indexing", "embeddingBatchSize"],
     ["indexing", "scannerMaxBatchRetries"],
+    ["indexing", "scannerBatchConcurrency"],
     ["indexing", "fileExtensions"],
     ["indexing", "includePaths"],
     ["indexing", "watcherDebounceMs"],

@@ -1574,6 +1574,8 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       if (await this.handleProviderMessage(message)) return
       if (ACCOUNT_ACTION_TYPES.has(message.type))
         return this.handleAccountAction(message.type, this.messageAttemptID(message))
+      if (await this.handleIndexingAndGlobeMessage(message)) return
+
       switch (message.type) {
         case "requestWorkspaceScope":
           this.sendWorkspaceScope()
@@ -1838,12 +1840,6 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           break
         case "setSessionTabSettings":
           await this.handleSetSessionTabSettings(message.sessionID, message.tabSettings)
-          break
-        case "listWorkspaceSubfolders":
-          await this.handleListWorkspaceSubfolders(message.sessionID)
-          break
-        case "rescanSessionIndexing":
-          await this.handleRescanSessionIndexing(message.sessionID, message.indexingOverride, message.draftKey)
           break
         case "requestIndexingSettings": {
           const project = await this.sendIndexingSettings(message.projectId)
@@ -3314,6 +3310,192 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     } catch (error) {
       console.error("[Kilo New] KiloProvider: Failed to rescan indexing:", error)
       this.postMessage({ type: "error", message: getErrorMessage(error) || "Failed to rescan index" })
+    }
+  }
+
+  private async handleIndexingAndGlobeMessage(message: Record<string, unknown>): Promise<boolean> {
+    switch (message.type) {
+      case "listWorkspaceSubfolders":
+        await this.handleListWorkspaceSubfolders(message.sessionID as string | null | undefined)
+        return true
+      case "rescanSessionIndexing":
+        await this.handleRescanSessionIndexing(
+          message.sessionID as string | undefined,
+          message.indexingOverride as SessionIndexingOverride | null | undefined,
+          message.draftKey as string | undefined,
+        )
+        return true
+      case "openGlobePanel":
+        this.postMessage({ type: "navigate", view: "globe" })
+        return true
+      case "requestVectorDatabases":
+        await this.handleRequestVectorDatabases()
+        return true
+      case "createVectorDatabase":
+        await this.handleCreateVectorDatabase(
+          message as {
+            name?: string
+            includePaths: string[]
+            provider?: string
+            model?: string
+            dimension?: number
+            watcherMode?: string
+            startNow?: boolean
+          },
+        )
+        return true
+      case "vectorDatabaseAction":
+        await this.handleVectorDatabaseAction(String(message.id ?? ""), String(message.action ?? ""))
+        return true
+      case "mergeVectorDatabases":
+        await this.handleMergeVectorDatabases(
+          String(message.name ?? ""),
+          Array.isArray(message.sourceIds) ? message.sourceIds.map(String) : [],
+          message.mode === "physical" ? "physical" : "virtual",
+        )
+        return true
+      default:
+        return false
+    }
+  }
+
+  private async resolveVectorDbRoot(): Promise<{ baseUrl: string; auth: string; root: string } | null> {
+    const config = this.connectionService.getServerConfig()
+    if (!config) return null
+    const dir = this.getWorkspaceDirectory(this.currentSession?.id)
+    if (!dir) return null
+    const root = this.extensionContext ? (await indexingConsentStore(this.extensionContext).project(dir)).root : dir
+    const auth = Buffer.from(`kilo:${config.password}`).toString("base64")
+    return { baseUrl: config.baseUrl, auth, root }
+  }
+
+  private async handleRequestVectorDatabases(notice?: { message?: string; error?: string }): Promise<void> {
+    const target = await this.resolveVectorDbRoot()
+    if (!target) {
+      this.postMessage({
+        type: "vectorDatabasesLoaded",
+        workspacePath: "",
+        lancedbDirectory: "",
+        totalDiskBytes: 0,
+        databases: [],
+        error: notice?.error ?? "Server is not connected yet.",
+      })
+      return
+    }
+    try {
+      const res = await fetch(`${target.baseUrl}/indexing/databases`, {
+        method: "GET",
+        headers: {
+          Authorization: `Basic ${target.auth}`,
+          "x-kilo-directory": encodeURIComponent(target.root),
+        },
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = (await res.json()) as {
+        workspacePath: string
+        lancedbDirectory: string
+        totalDiskBytes: number
+        databases: unknown[]
+      }
+      this.postMessage({
+        type: "vectorDatabasesLoaded",
+        workspacePath: data.workspacePath,
+        lancedbDirectory: data.lancedbDirectory,
+        totalDiskBytes: data.totalDiskBytes,
+        databases: data.databases,
+        ...(notice?.message ? { message: notice.message } : {}),
+        ...(notice?.error ? { error: notice.error } : {}),
+      })
+    } catch (error) {
+      const msg = getErrorMessage(error) || "Failed to load vector databases"
+      console.error("[Kilo New] KiloProvider: Failed to load vector databases:", error)
+      this.postMessage({
+        type: "vectorDatabasesLoaded",
+        workspacePath: target.root,
+        lancedbDirectory: "",
+        totalDiskBytes: 0,
+        databases: [],
+        error: msg,
+      })
+    }
+  }
+
+  private async handleCreateVectorDatabase(message: {
+    name?: string
+    includePaths: string[]
+    provider?: string
+    model?: string
+    dimension?: number
+    watcherMode?: string
+    startNow?: boolean
+  }): Promise<void> {
+    const target = await this.resolveVectorDbRoot()
+    if (!target) return
+    try {
+      const res = await fetch(`${target.baseUrl}/indexing/databases`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${target.auth}`,
+          "x-kilo-directory": encodeURIComponent(target.root),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          ...(message.name ? { name: message.name } : {}),
+          includePaths: message.includePaths,
+          ...(message.provider ? { provider: message.provider } : {}),
+          ...(message.model ? { model: message.model } : {}),
+          ...(typeof message.dimension === "number" ? { dimension: message.dimension } : {}),
+          ...(message.watcherMode ? { watcherMode: message.watcherMode } : {}),
+          ...(message.startNow !== undefined ? { startNow: message.startNow } : {}),
+        }),
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const result = (await res.json()) as { ok: boolean; message: string }
+      await this.handleRequestVectorDatabases(result.ok ? { message: result.message } : { error: result.message })
+    } catch (error) {
+      await this.handleRequestVectorDatabases({ error: getErrorMessage(error) || "Failed to create vector database" })
+    }
+  }
+
+  private async handleVectorDatabaseAction(id: string, action: string): Promise<void> {
+    const target = await this.resolveVectorDbRoot()
+    if (!target) return
+    try {
+      const res = await fetch(`${target.baseUrl}/indexing/databases/action`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${target.auth}`,
+          "x-kilo-directory": encodeURIComponent(target.root),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ id, action }),
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const result = (await res.json()) as { ok: boolean; message: string }
+      await this.handleRequestVectorDatabases(result.ok ? { message: result.message } : { error: result.message })
+    } catch (error) {
+      await this.handleRequestVectorDatabases({ error: getErrorMessage(error) || `Failed to ${action} database` })
+    }
+  }
+
+  private async handleMergeVectorDatabases(name: string, sourceIds: string[], mode: "virtual" | "physical"): Promise<void> {
+    const target = await this.resolveVectorDbRoot()
+    if (!target) return
+    try {
+      const res = await fetch(`${target.baseUrl}/indexing/databases/merge`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${target.auth}`,
+          "x-kilo-directory": encodeURIComponent(target.root),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name, sourceIds, mode }),
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const result = (await res.json()) as { ok: boolean; message: string }
+      await this.handleRequestVectorDatabases(result.ok ? { message: result.message } : { error: result.message })
+    } catch (error) {
+      await this.handleRequestVectorDatabases({ error: getErrorMessage(error) || "Failed to merge vector databases" })
     }
   }
 

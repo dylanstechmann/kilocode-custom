@@ -148,6 +148,14 @@ import type {
   GlobalUpgradeResponses,
   IndexingConsentErrors,
   IndexingConsentResponses,
+  IndexingCreateDatabaseErrors,
+  IndexingCreateDatabaseResponses,
+  IndexingDatabaseActionErrors,
+  IndexingDatabaseActionResponses,
+  IndexingDatabasesErrors,
+  IndexingDatabasesResponses,
+  IndexingMergeDatabasesErrors,
+  IndexingMergeDatabasesResponses,
   IndexingModelsErrors,
   IndexingModelsResponses,
   IndexingRescanErrors,
@@ -7170,6 +7178,187 @@ export class Indexing extends HeyApiClient {
     )
     return (options?.client ?? this.client).put<IndexingConsentResponses, IndexingConsentErrors, ThrowOnError>({
       url: "/indexing/consent",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * List vector databases
+   *
+   * List all discovered LanceDB vector databases and saved multi-folder collections.
+   */
+  public databases<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<IndexingDatabasesResponses, IndexingDatabasesErrors, ThrowOnError>({
+      url: "/indexing/databases",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Create vector database
+   *
+   * Create a single-folder, multi-folder, or whole-workspace vector database/collection.
+   */
+  public createDatabase<ThrowOnError extends boolean = false>(
+    parameters: {
+      directory?: string
+      workspace?: string
+      name?: string
+      includePaths: Array<string>
+      provider?:
+        | "kilo"
+        | "openai"
+        | "ollama"
+        | "openai-compatible"
+        | "gemini"
+        | "mistral"
+        | "vercel-ai-gateway"
+        | "bedrock"
+        | "openrouter"
+        | "voyage"
+      model?: string
+      dimension?: number
+      watcherMode?: "live" | "manual"
+      startNow?: boolean
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "name" },
+            { in: "body", key: "includePaths" },
+            { in: "body", key: "provider" },
+            { in: "body", key: "model" },
+            { in: "body", key: "dimension" },
+            { in: "body", key: "watcherMode" },
+            { in: "body", key: "startNow" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      IndexingCreateDatabaseResponses,
+      IndexingCreateDatabaseErrors,
+      ThrowOnError
+    >({
+      url: "/indexing/databases",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Run vector database action
+   *
+   * Start, pause, rescan, compact, prune, clear, or delete a vector database.
+   */
+  public databaseAction<ThrowOnError extends boolean = false>(
+    parameters: {
+      directory?: string
+      workspace?: string
+      id: string
+      action: "start" | "pause" | "rescan" | "compact" | "prune" | "clear" | "delete"
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "id" },
+            { in: "body", key: "action" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      IndexingDatabaseActionResponses,
+      IndexingDatabaseActionErrors,
+      ThrowOnError
+    >({
+      url: "/indexing/databases/action",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Merge vector databases
+   *
+   * Merge two or more vector databases into a virtual collection or physical snapshot copy while keeping originals intact.
+   */
+  public mergeDatabases<ThrowOnError extends boolean = false>(
+    parameters: {
+      directory?: string
+      workspace?: string
+      name: string
+      sourceIds: Array<string>
+      mode: "virtual" | "physical"
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "name" },
+            { in: "body", key: "sourceIds" },
+            { in: "body", key: "mode" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      IndexingMergeDatabasesResponses,
+      IndexingMergeDatabasesErrors,
+      ThrowOnError
+    >({
+      url: "/indexing/databases/merge",
       ...options,
       ...params,
       headers: {

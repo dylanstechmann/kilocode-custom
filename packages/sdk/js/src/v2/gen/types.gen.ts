@@ -2359,6 +2359,7 @@ export type IndexingConfig = {
   searchMaxResults?: number
   embeddingBatchSize?: number
   scannerMaxBatchRetries?: number
+  scannerBatchConcurrency?: number
   fileExtensions?: Array<string>
   includePaths?: Array<string>
   watcherDebounceMs?: number
@@ -4404,6 +4405,54 @@ export type KiloEmbeddingModelCatalog = {
   aliases: {
     [key: string]: string
   }
+}
+
+export type VectorDatabaseEntry = {
+  id: string
+  name: string
+  kind: "unit" | "virtual" | "physical"
+  workspacePath: string
+  includePaths: Array<string>
+  isWholeWorkspace: boolean
+  dbName?: string
+  dbPath?: string
+  cachePath?: string
+  provider:
+    | "kilo"
+    | "openai"
+    | "ollama"
+    | "openai-compatible"
+    | "gemini"
+    | "mistral"
+    | "vercel-ai-gateway"
+    | "bedrock"
+    | "openrouter"
+    | "voyage"
+  modelId: string
+  dimension: number
+  complete: boolean
+  chunkCount: number
+  fileCount: number
+  diskBytes: number
+  updatedAt: number
+  watcherMode?: "live" | "manual"
+  sourceIds?: Array<string>
+  inWorkspace: boolean
+  running: boolean
+  status: IndexingStatus
+}
+
+export type VectorDatabaseListResponse = {
+  workspacePath: string
+  lancedbDirectory: string
+  totalDiskBytes: number
+  databases: Array<VectorDatabaseEntry>
+}
+
+export type VectorDatabaseMutationResponse = {
+  ok: boolean
+  message: string
+  databases: Array<VectorDatabaseEntry>
 }
 
 export type ConflictError = {
@@ -17629,6 +17678,143 @@ export type IndexingConsentResponses = {
 }
 
 export type IndexingConsentResponse = IndexingConsentResponses[keyof IndexingConsentResponses]
+
+export type IndexingDatabasesData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/indexing/databases"
+}
+
+export type IndexingDatabasesErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type IndexingDatabasesError = IndexingDatabasesErrors[keyof IndexingDatabasesErrors]
+
+export type IndexingDatabasesResponses = {
+  /**
+   * Vector databases and collections
+   */
+  200: VectorDatabaseListResponse
+}
+
+export type IndexingDatabasesResponse = IndexingDatabasesResponses[keyof IndexingDatabasesResponses]
+
+export type IndexingCreateDatabaseData = {
+  body?: {
+    name?: string
+    includePaths: Array<string>
+    provider?:
+      | "kilo"
+      | "openai"
+      | "ollama"
+      | "openai-compatible"
+      | "gemini"
+      | "mistral"
+      | "vercel-ai-gateway"
+      | "bedrock"
+      | "openrouter"
+      | "voyage"
+    model?: string
+    dimension?: number
+    watcherMode?: "live" | "manual"
+    startNow?: boolean
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/indexing/databases"
+}
+
+export type IndexingCreateDatabaseErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type IndexingCreateDatabaseError = IndexingCreateDatabaseErrors[keyof IndexingCreateDatabaseErrors]
+
+export type IndexingCreateDatabaseResponses = {
+  /**
+   * Created vector database
+   */
+  200: VectorDatabaseMutationResponse
+}
+
+export type IndexingCreateDatabaseResponse = IndexingCreateDatabaseResponses[keyof IndexingCreateDatabaseResponses]
+
+export type IndexingDatabaseActionData = {
+  body?: {
+    id: string
+    action: "start" | "pause" | "rescan" | "compact" | "prune" | "clear" | "delete"
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/indexing/databases/action"
+}
+
+export type IndexingDatabaseActionErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type IndexingDatabaseActionError = IndexingDatabaseActionErrors[keyof IndexingDatabaseActionErrors]
+
+export type IndexingDatabaseActionResponses = {
+  /**
+   * Database action result
+   */
+  200: VectorDatabaseMutationResponse
+}
+
+export type IndexingDatabaseActionResponse = IndexingDatabaseActionResponses[keyof IndexingDatabaseActionResponses]
+
+export type IndexingMergeDatabasesData = {
+  body?: {
+    name: string
+    sourceIds: Array<string>
+    mode: "virtual" | "physical"
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/indexing/databases/merge"
+}
+
+export type IndexingMergeDatabasesErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type IndexingMergeDatabasesError = IndexingMergeDatabasesErrors[keyof IndexingMergeDatabasesErrors]
+
+export type IndexingMergeDatabasesResponses = {
+  /**
+   * Merged vector database result
+   */
+  200: VectorDatabaseMutationResponse
+}
+
+export type IndexingMergeDatabasesResponse = IndexingMergeDatabasesResponses[keyof IndexingMergeDatabasesResponses]
 
 export type InstanceReloadData = {
   body?: never

@@ -527,7 +527,7 @@ export interface DeviceAuthCancelledMessage {
 
 export interface NavigateMessage {
   type: "navigate"
-  view: "newTask" | "marketplace" | "history" | "profile" | "settings" | "subAgentViewer"
+  view: "newTask" | "marketplace" | "history" | "profile" | "settings" | "globe" | "subAgentViewer"
   tab?: string
   subtab?: string
   focus?: string
@@ -575,6 +575,39 @@ export interface WorkspaceSubfoldersLoadedMessage {
   type: "workspaceSubfoldersLoaded"
   folders: string[]
   root: string
+}
+
+export interface VectorDatabaseEntry {
+  id: string
+  name: string
+  kind: "unit" | "virtual" | "physical"
+  workspacePath: string
+  includePaths: string[]
+  provider: import("./config").IndexingProvider
+  modelId: string
+  dimension: number
+  watcherMode?: import("./config").IndexingWatcherMode
+  dbName?: string
+  dbPath?: string
+  cachePath?: string
+  diskBytes: number
+  chunkCount: number
+  fileCount: number
+  complete: boolean
+  modifiedAt: number
+  sourceIds?: string[]
+  running: boolean
+  status: IndexingStatus
+}
+
+export interface VectorDatabasesLoadedMessage {
+  type: "vectorDatabasesLoaded"
+  workspacePath: string
+  lancedbDirectory: string
+  totalDiskBytes: number
+  databases: VectorDatabaseEntry[]
+  message?: string
+  error?: string
 }
 
 export interface IndexingSettingsLoadedMessage {
@@ -1967,6 +2000,7 @@ export type ExtensionMessage =
   | AgentManagerSettingsBranchesLoadedMessage
   | IndexingStatusLoadedMessage
   | WorkspaceSubfoldersLoadedMessage
+  | VectorDatabasesLoadedMessage
   | IndexingSettingsLoadedMessage
   | ChatSettingsLoadedMessage
   | KiloEmbeddingModelsLoadedMessage

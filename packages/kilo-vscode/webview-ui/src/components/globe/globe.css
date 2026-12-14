@@ -1,0 +1,339 @@
+.globe-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--background-base, var(--vscode-editor-background));
+  color: var(--text-base, var(--vscode-foreground));
+}
+
+.globe-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.globe-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.globe-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.globe-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.globe-storage-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-raised-base, var(--vscode-badge-background));
+  color: var(--text-weak-base, var(--vscode-badge-foreground));
+  border: 1px solid var(--border-weak-base, transparent);
+}
+
+.globe-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 14px;
+  font-size: 12px;
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+  border-bottom: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.globe-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.globe-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.globe-banner--info {
+  background: color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 35%, transparent);
+}
+
+.globe-banner--error {
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-errorForeground, #f48771) 40%, transparent);
+  color: var(--vscode-errorForeground, #f48771);
+}
+
+.globe-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-base, var(--vscode-panel-border));
+  background: var(--surface-base, var(--vscode-sideBar-background));
+}
+
+.globe-panel-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.globe-panel-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+}
+
+.globe-field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.globe-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.globe-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+}
+
+.globe-folder-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 150px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+  background: var(--background-base, var(--vscode-editor-background));
+}
+
+.globe-folder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+  border: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+  background: transparent;
+  color: inherit;
+}
+
+.globe-folder-chip--selected {
+  border-color: var(--vscode-focusBorder, #007fd4);
+  background: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 18%, transparent);
+}
+
+.globe-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.globe-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px;
+}
+
+.globe-mode-option {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+  background: var(--background-base, var(--vscode-editor-background));
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+}
+
+.globe-mode-option--active {
+  border-color: var(--vscode-focusBorder, #007fd4);
+  background: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 14%, transparent);
+}
+
+.globe-mode-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.globe-mode-sub {
+  font-size: 11px;
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+}
+
+.globe-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.globe-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+  background: var(--surface-base, var(--vscode-sideBar-background));
+}
+
+.globe-card--active {
+  border-color: var(--vscode-focusBorder, #007fd4);
+}
+
+.globe-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.globe-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.globe-card-name {
+  font-size: 13px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.globe-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.globe-badge--unit {
+  background: color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 18%, transparent);
+  color: var(--vscode-charts-blue, #3794ff);
+}
+
+.globe-badge--virtual {
+  background: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 20%, transparent);
+  color: var(--vscode-charts-purple, #b180d7);
+}
+
+.globe-badge--physical {
+  background: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 20%, transparent);
+  color: var(--vscode-charts-orange, #d18616);
+}
+
+.globe-badge--active {
+  background: color-mix(in srgb, var(--vscode-charts-green, #89d185) 22%, transparent);
+  color: var(--vscode-charts-green, #89d185);
+}
+
+.globe-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.globe-scope-pill {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--background-base, var(--vscode-editor-background));
+  border: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.globe-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+}
+
+.globe-progress {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-weak-base, var(--vscode-panel-border));
+  overflow: hidden;
+}
+
+.globe-progress-bar {
+  height: 100%;
+  background: var(--vscode-progressBar-background, #0e70c0);
+  transition: width 200ms ease;
+}
+
+.globe-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.globe-footer {
+  font-size: 11px;
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+  word-break: break-all;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+}
+
+.globe-empty {
+  padding: 24px 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+  border: 1px dashed var(--border-weak-base, var(--vscode-panel-border));
+  border-radius: 8px;
+}

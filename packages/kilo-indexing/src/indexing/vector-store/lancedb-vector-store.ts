@@ -54,6 +54,15 @@ const KEY = {
   provider: "embedding_provider",
   model: "embedding_model_id",
   dimension: "embedding_dimension",
+  workspace: "workspace_path",
+}
+
+export function computeLanceDBName(workspacePath: string, profile?: EmbeddingProfile): string {
+  const basename = path.basename(workspacePath)
+  // Keep independent indexes so changing embedders never destroys the previous model's work.
+  const hash = createHash("sha256").update(workspacePath).digest("hex")
+  const key = profile ? `-${getEmbeddingProfileKey(profile)}` : ""
+  return `${basename}-${hash.substring(0, 16)}${key}`
 }
 
 /**
@@ -76,7 +85,13 @@ export class LanceDBVectorStore implements IVectorStore {
   private compactQueued = false
   private pending: Promise<void> = Promise.resolve()
 
-  constructor(workspacePath: string, vectorSize: number, dbDirectory: string, profile?: EmbeddingProfile) {
+  constructor(
+    workspacePath: string,
+    vectorSize: number,
+    dbDirectory: string,
+    profile?: EmbeddingProfile,
+    dbNameOverride?: string,
+  ) {
     this.vectorSize = vectorSize
     this.workspacePath = workspacePath
     this.profile =
@@ -86,11 +101,7 @@ export class LanceDBVectorStore implements IVectorStore {
         modelId: "",
         dimension: vectorSize,
       } as EmbeddingProfile)
-    const basename = path.basename(workspacePath)
-    // Keep independent indexes so changing embedders never destroys the previous model's work.
-    const hash = createHash("sha256").update(workspacePath).digest("hex")
-    const key = profile ? `-${getEmbeddingProfileKey(profile)}` : ""
-    const dbName = `${basename}-${hash.substring(0, 16)}${key}`
+    const dbName = dbNameOverride ?? computeLanceDBName(workspacePath, profile)
     // Set up database path
     this.dbPath = path.join(dbDirectory, dbName)
   }
@@ -195,6 +206,10 @@ export class LanceDBVectorStore implements IVectorStore {
       {
         key: KEY.dimension,
         value: String(this.profile.dimension),
+      },
+      {
+        key: KEY.workspace,
+        value: this.workspacePath,
       },
       {
         key: KEY.complete,
@@ -904,6 +919,7 @@ export class LanceDBVectorStore implements IVectorStore {
       { key: KEY.model, value: this.profile.modelId },
       { key: KEY.dimension, value: this.profile.dimension },
       { key: KEY.size, value: this.vectorSize },
+      { key: KEY.workspace, value: this.workspacePath },
       { key: KEY.complete, value: complete },
     ]
   }

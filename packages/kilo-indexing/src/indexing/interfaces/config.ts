@@ -35,6 +35,7 @@ export interface CodeIndexConfig {
   searchMaxResults?: number
   embeddingBatchSize?: number
   scannerMaxBatchRetries?: number
+  scannerBatchConcurrency?: number
   fileExtensions: string[]
   includePaths?: string[]
   watcherDebounceMs: number

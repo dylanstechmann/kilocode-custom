@@ -44,6 +44,7 @@ export class DirectoryScanner implements IDirectoryScanner {
   private _cancelled = false
   private batchSegmentThreshold: number
   private maxBatchRetries: number
+  private batchConcurrency: number
   private readonly extensions: ReadonlySet<string>
 
   constructor(
@@ -57,9 +58,14 @@ export class DirectoryScanner implements IDirectoryScanner {
     private readonly onTelemetry?: IndexingTelemetryReporter,
     private readonly telemetryMeta?: IndexingTelemetryMeta,
     extensions: readonly string[] = scannerExtensions,
+    batchConcurrency?: number,
   ) {
     this.batchSegmentThreshold = batchSegmentThreshold ?? BATCH_SEGMENT_THRESHOLD
     this.maxBatchRetries = maxBatchRetries ?? MAX_BATCH_RETRIES
+    this.batchConcurrency =
+      typeof batchConcurrency === "number" && Number.isFinite(batchConcurrency) && batchConcurrency >= 1
+        ? Math.round(batchConcurrency)
+        : BATCH_PROCESSING_CONCURRENCY
     this.extensions = new Set(extensions)
   }
 
@@ -130,6 +136,12 @@ export class DirectoryScanner implements IDirectoryScanner {
    */
   public updateBatchSegmentThreshold(newThreshold: number): void {
     this.batchSegmentThreshold = newThreshold
+  }
+
+  public updateBatchConcurrency(newConcurrency: number): void {
+    if (Number.isFinite(newConcurrency) && newConcurrency >= 1) {
+      this.batchConcurrency = Math.round(newConcurrency)
+    }
   }
 
   /**
@@ -228,7 +240,8 @@ export class DirectoryScanner implements IDirectoryScanner {
 
     // Initialize parallel processing tools
     const parseLimiter = pLimit(PARSING_CONCURRENCY) // Concurrency for file parsing
-    const batchLimiter = pLimit(BATCH_PROCESSING_CONCURRENCY) // Concurrency for batch processing
+    const batchLimiter = pLimit(this.batchConcurrency) // Concurrency for batch processing
+    const maxPendingBatches = Math.max(MAX_PENDING_BATCHES, this.batchConcurrency * 2)
     const mutex = new Mutex()
 
     // Shared batch accumulators (protected by mutex)
@@ -285,7 +298,7 @@ export class DirectoryScanner implements IDirectoryScanner {
         let wait: Promise<void> | null = null
 
         try {
-          if (pendingBatchCount < MAX_PENDING_BATCHES) {
+          if (pendingBatchCount < maxPendingBatches) {
             pendingBatchCount++
 
             const batchPromise = batchLimiter(async () => {

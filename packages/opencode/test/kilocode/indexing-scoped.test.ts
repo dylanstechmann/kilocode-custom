@@ -385,9 +385,35 @@ describe("Design 2 pooled subfolder & per-tab scoped indexing", () => {
       },
     })
 
+    await using tmpDefault = await tmpdir({
+      git: true,
+      config: {
+        plugin: ["@kilocode/kilo-indexing"],
+        indexing: {
+          enabled: true,
+          provider: "openrouter",
+          model: "openai/text-embedding-3-small",
+          vectorStore: "qdrant",
+          openrouter: { apiKey: "sk-or-test" },
+        },
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmpDefault.path
+    await provideTestInstance({
+      directory: tmpDefault.path,
+      fn: async () => {
+        const deadline = performance.now() + 2_000
+        while (performance.now() < deadline) {
+          if ((await KiloIndexing.current()).state === "Complete") break
+          await new Promise((r) => setTimeout(r, 10))
+        }
+      },
+    })
+
     expect(received).toEqual([
       { provider: "openrouter", specific: undefined, sort: "price" },
       { provider: "openrouter", specific: "deepinfra", sort: undefined },
+      { provider: "openrouter", specific: undefined, sort: "throughput" },
     ])
   })
 })

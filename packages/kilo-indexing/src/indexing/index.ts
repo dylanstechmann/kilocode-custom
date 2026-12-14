@@ -4,7 +4,31 @@ export { CodeIndexStateManager, type IndexingState } from "./state-manager"
 export { CodeIndexSearchService } from "./search-service"
 export { CodeIndexOrchestrator } from "./orchestrator"
 export { CodeIndexServiceFactory } from "./service-factory"
-export { CacheManager } from "./cache-manager"
+export { CacheManager, computeCacheFilename } from "./cache-manager"
+export { LanceDBVectorStore, computeLanceDBName } from "./vector-store/lancedb-vector-store"
+export {
+  collectionsManifestPath,
+  compactVectorDatabase,
+  deleteVectorDatabaseFiles,
+  discoverVectorDatabases,
+  extractSubfolderDatabase,
+  getDirectorySize,
+  mergeVectorDatabases,
+  pruneVectorDatabase,
+  readCollections,
+  removeCollection,
+  upsertCollection,
+  writeCollections,
+  type CompactDatabaseResult,
+  type ExtractSubfolderResult,
+  type MergeDatabaseResult,
+  type MergeSourceDescriptor,
+  type PruneDatabaseResult,
+  type VectorDatabaseCollection,
+  type VectorDatabaseInfo,
+  type VectorDatabaseKind,
+} from "./vector-store/database-manager"
+export { resolveEmbeddingProfile, getEmbeddingProfileKey, type EmbeddingProfile } from "./embedding-profile"
 export { Emitter, type Disposable } from "./runtime"
 
 export type { ICodeIndexManager, IndexProgressUpdate, EmbedderProvider } from "./interfaces/manager"

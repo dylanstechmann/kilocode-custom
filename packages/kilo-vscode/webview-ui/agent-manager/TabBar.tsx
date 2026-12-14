@@ -69,6 +69,8 @@ export interface TabBarProps {
   terminalKeybind: () => string
   onTerminalDestinationOpen: () => void
   onTerminalDestinationChoose: (destination: TerminalDestination) => void
+  globeOpen: () => boolean
+  onToggleGlobe: () => void
   settingsOpen: () => boolean
   showSettings?: () => boolean
   onToggleSettings: () => void
@@ -86,6 +88,17 @@ export const TabBar: Component<TabBarProps> = (props) => (
         </div>
         <Show when={props.showSettings?.() !== false}>
           <div class="am-tab-actions">
+            <Tooltip value="Globe — Vector Databases" placement="bottom" openDelay={0}>
+              <IconButton
+                icon="globe"
+                size="small"
+                variant="ghost"
+                aria-label="Globe — Vector Databases"
+                aria-pressed={props.globeOpen()}
+                data-active={props.globeOpen() ? "" : undefined}
+                onClick={props.onToggleGlobe}
+              />
+            </Tooltip>
             <Tooltip value="Tab Settings" placement="bottom" openDelay={0}>
               <IconButton
                 icon="settings-gear"
@@ -363,6 +376,17 @@ export const TabBar: Component<TabBarProps> = (props) => (
             onOpen={props.onTerminalDestinationOpen}
             onChoose={props.onTerminalDestinationChoose}
           />
+          <Tooltip value="Globe — Vector Databases" placement="bottom" openDelay={0}>
+            <IconButton
+              icon="globe"
+              size="small"
+              variant="ghost"
+              aria-label="Globe — Vector Databases"
+              aria-pressed={props.globeOpen()}
+              data-active={props.globeOpen() ? "" : undefined}
+              onClick={props.onToggleGlobe}
+            />
+          </Tooltip>
           <Tooltip value="Tab Settings" placement="bottom" openDelay={0}>
             <IconButton
               icon="settings-gear"

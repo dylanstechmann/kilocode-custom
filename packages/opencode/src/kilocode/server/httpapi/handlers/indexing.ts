@@ -46,6 +46,55 @@ export const indexingHandlers = HttpApiBuilder.group(InstanceHttpApi, "indexing"
         mod.KiloIndexing.rescan(ctx.query.sessionID, decodeOverride(ctx.query.override)),
       )
     })
+    const databases = Effect.fn("IndexingHttpApi.databases")(function* () {
+      return yield* EffectBridge.fromPromise(() => mod.KiloIndexing.listDatabases())
+    })
+    const createDatabase = Effect.fn("IndexingHttpApi.createDatabase")(function* (ctx: {
+      payload: {
+        name?: string
+        includePaths: string[]
+        provider?: any
+        model?: string | null
+        dimension?: number | null
+        watcherMode?: "live" | "manual"
+        startNow?: boolean
+      }
+    }) {
+      return yield* EffectBridge.fromPromise(async () => {
+        try {
+          const res = await mod.KiloIndexing.createDatabase(ctx.payload)
+          return { ok: true, message: res.message, databases: res.databases }
+        } catch (err) {
+          const listed = await mod.KiloIndexing.listDatabases().catch(() => ({ databases: [] }))
+          return { ok: false, message: err instanceof Error ? err.message : String(err), databases: listed.databases }
+        }
+      })
+    })
+    const databaseAction = Effect.fn("IndexingHttpApi.databaseAction")(function* (ctx: {
+      payload: { id: string; action: "start" | "pause" | "rescan" | "compact" | "prune" | "clear" | "delete" }
+    }) {
+      return yield* EffectBridge.fromPromise(async () => {
+        try {
+          return await mod.KiloIndexing.runDatabaseAction(ctx.payload)
+        } catch (err) {
+          const listed = await mod.KiloIndexing.listDatabases().catch(() => ({ databases: [] }))
+          return { ok: false, message: err instanceof Error ? err.message : String(err), databases: listed.databases }
+        }
+      })
+    })
+    const mergeDatabases = Effect.fn("IndexingHttpApi.mergeDatabases")(function* (ctx: {
+      payload: { name: string; sourceIds: string[]; mode: "virtual" | "physical" }
+    }) {
+      return yield* EffectBridge.fromPromise(async () => {
+        try {
+          const res = await mod.KiloIndexing.mergeDatabases(ctx.payload)
+          return { ok: true, message: res.message, databases: res.databases }
+        } catch (err) {
+          const listed = await mod.KiloIndexing.listDatabases().catch(() => ({ databases: [] }))
+          return { ok: false, message: err instanceof Error ? err.message : String(err), databases: listed.databases }
+        }
+      })
+    })
 
     return handlers
       .handle("status", status)
@@ -53,5 +102,9 @@ export const indexingHandlers = HttpApiBuilder.group(InstanceHttpApi, "indexing"
       .handle("models", models)
       .handle("warnings", warnings)
       .handle("rescan", rescan)
+      .handle("databases", databases)
+      .handle("createDatabase", createDatabase)
+      .handle("databaseAction", databaseAction)
+      .handle("mergeDatabases", mergeDatabases)
   }),
 )
