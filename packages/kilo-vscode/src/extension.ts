@@ -442,6 +442,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
   provider.setAutoApproveController(autoApprove)
   agentManagerHost.setAutoApproveController(autoApprove)
+  agentManagerHost.setAgentManagerSettings(agentManagerProvider.settings)
 
   // Register serializer so Agent Manager restores when VS Code restarts
   context.subscriptions.push(
@@ -636,13 +637,14 @@ export async function activate(context: vscode.ExtensionContext) {
   }
 
   const openInlineSettings = async (
-    target: KiloProvider,
+    target: KiloProvider | AgentManagerProvider,
     opts?: { tab?: string; projectId?: string; subtab?: string; focus?: string; search?: boolean },
   ) => {
     if (target === provider) {
       await vscode.commands.executeCommand("kilo-code.SidebarProvider.focus")
     }
-    await target.waitForReady()
+    const ready = await target.waitForReady()
+    if (ready === false) return
     if (opts?.search) {
       target.postMessage({ type: "action", action: "focusSettingsSearch" })
       return
@@ -660,6 +662,9 @@ export async function activate(context: vscode.ExtensionContext) {
     }
     target.postMessage({ type: "action", action: "settingsButtonClicked" })
   }
+
+  const activeSettingsTarget = (): KiloProvider | AgentManagerProvider =>
+    agentManagerProvider.isActive() ? agentManagerProvider : (activeTabProvider() ?? provider)
 
   // Register toolbar button command handlers
   context.subscriptions.push(
@@ -729,16 +734,16 @@ export async function activate(context: vscode.ExtensionContext) {
       )
     }),
     vscode.commands.registerCommand("kilo-code.new.settingsButtonClicked", (tab?: string, projectId?: string) => {
-      void openInlineSettings(activeTabProvider() ?? provider, { tab, projectId })
+      void openInlineSettings(activeSettingsTarget(), { tab, projectId })
     }),
     vscode.commands.registerCommand("kilo-code.new.settingsSearch", () => {
-      void openInlineSettings(activeTabProvider() ?? provider, { search: true })
+      void openInlineSettings(activeSettingsTarget(), { search: true })
     }),
     vscode.commands.registerCommand("kilo-code.new.openIndexingSettings", () => {
-      void openInlineSettings(activeTabProvider() ?? provider, { tab: "indexing" })
+      void openInlineSettings(activeSettingsTarget(), { tab: "indexing" })
     }),
     vscode.commands.registerCommand("kilo-code.new.openMcpSettings", (focus?: string) => {
-      void openInlineSettings(activeTabProvider() ?? provider, {
+      void openInlineSettings(activeSettingsTarget(), {
         tab: "agentBehaviour",
         subtab: "mcpServers",
         focus,

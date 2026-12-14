@@ -359,6 +359,19 @@ const Settings: Component<SettingsProps> = (props) => {
     searchRequest: () => props.searchRequest,
   })
 
+  const tabScopeKey = () => tabConfig?.tabId() ?? "default"
+
+  createEffect(
+    on(
+      tabScopeKey,
+      () => {
+        setErrorExpanded(false)
+        if (search.searching()) search.clear()
+      },
+      { defer: true },
+    ),
+  )
+
   return (
     <div
       data-searching={search.searching() ? "true" : undefined}
@@ -424,17 +437,19 @@ const Settings: Component<SettingsProps> = (props) => {
         </Tooltip>
       </div>
 
-      {/* Settings tabs */}
-      <Tabs
-        orientation="vertical"
-        variant="settings"
-        value={active()}
-        onChange={(tab) => {
-          if (search.searching()) search.clear()
-          onTabChange(tab)
-        }}
-        style={{ flex: 1, overflow: "hidden" }}
-      >
+      {/* Settings tabs — keyed by active tab ID so switching tabs resets transient local field drafts */}
+      <Show when={tabScopeKey()} keyed>
+        {(_scope) => (
+          <Tabs
+            orientation="vertical"
+            variant="settings"
+            value={active()}
+            onChange={(tab) => {
+              if (search.searching()) search.clear()
+              onTabChange(tab)
+            }}
+            style={{ flex: 1, overflow: "hidden" }}
+          >
         <Tabs.List>
           <div data-slot="settings-search-slot">
             <SettingsSearch
@@ -603,18 +618,20 @@ const Settings: Component<SettingsProps> = (props) => {
           />
         </Tabs.Content>
 
-        <Show when={search.searching()}>
-          <SettingsSearchResults
-            query={search.query()}
-            results={search.results()}
-            active={search.active()}
-            listId={search.listId}
-            tabs={searchTabs()}
-            onHover={search.setActive}
-            onSelect={search.select}
-          />
-        </Show>
-      </Tabs>
+            <Show when={search.searching()}>
+              <SettingsSearchResults
+                query={search.query()}
+                results={search.results()}
+                active={search.active()}
+                listId={search.listId}
+                tabs={searchTabs()}
+                onHover={search.setActive}
+                onSelect={search.select}
+              />
+            </Show>
+          </Tabs>
+        )}
+      </Show>
 
       {/* Save bar — the error stays visible even when nothing is dirty */}
       <Show when={saveError() || isDirty()}>

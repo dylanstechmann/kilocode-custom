@@ -50,6 +50,7 @@ function check(code: string) {
     const requestAnimationFrame = () => 1
     const cancelAnimationFrame = () => {}
     const SessionContext = {}
+    const ConfigContext = {}
     const language = { t: (key) => key }
     const vscode = { getModelSelectorExpanded: () => true, setModelSelectorExpanded: () => {} }
     let provider
@@ -57,7 +58,7 @@ function check(code: string) {
     const useProvider = () => provider
     const useLanguage = () => language
     const useVSCode = () => vscode
-    const useContext = () => session
+    const useContext = (ctx) => (ctx === SessionContext ? session : undefined)
     ${setup}
     const model = (id, providerID = "kilo") => ({ id, name: id[0].toUpperCase() + id.slice(1), providerID, providerName: providerID })
     function scene(opts = {}) {

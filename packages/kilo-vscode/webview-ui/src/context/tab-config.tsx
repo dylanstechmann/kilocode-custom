@@ -6,9 +6,8 @@ import { DisplayContext, useDisplay } from "./display"
 import { useLocalTabs } from "./local-tabs"
 import { useSession } from "./session"
 import { useVSCode } from "./vscode"
-import { COMPOSER } from "./session-model-store"
 import { hasTabSettingsOverride } from "./session-tab-settings-state"
-import { mergeTabSettingsPatch, resolveTabConfig } from "./tab-config-utils"
+import { mergeTabSettingsPatch, resolveActiveTabId, resolveTabConfig, resolveTabTitle } from "./tab-config-utils"
 import type { Config, ExtensionMessage, ReasoningDisplay } from "../types/messages"
 import { deepMerge } from "../utils/config-utils"
 import { resolveReasoningDisplay } from "../utils/reasoning-display"
@@ -27,9 +26,14 @@ export interface TabConfigMetaValue {
   importedBaseConfig: Accessor<Config>
 }
 
+export interface TabConfigProviderProps {
+  /** Optional explicit pending tab ID for surfaces mounted outside LocalTabsProvider (e.g. Agent Manager). */
+  pendingTabId?: Accessor<string | undefined>
+}
+
 const TabConfigMetaContext = createContext<TabConfigMetaValue>()
 
-export const TabConfigProvider: ParentComponent = (props) => {
+export const TabConfigProvider: ParentComponent<TabConfigProviderProps> = (props) => {
   const outer = useConfig()
   const outerDisplay = useDisplay()
   const session = useSession()
@@ -40,35 +44,53 @@ export const TabConfigProvider: ParentComponent = (props) => {
   const [configDrafts, setConfigDrafts] = createSignal<Record<string, Partial<Config>>>({})
   const [settingsDrafts, setSettingsDrafts] = createSignal<Record<string, Record<string, unknown>>>({})
 
-  // Carry any unsaved staged tab drafts across draft-to-session promotion.
-  const unsubSessionCreated = vscode.onMessage((message: ExtensionMessage) => {
-    if (message.type !== "sessionCreated" || !message.draftID) return
-    const from = message.draftID
-    const to = message.session.id
-    setConfigDrafts((prev) => {
-      if (!(from in prev)) return prev
-      const next = { ...prev, [to]: prev[from]! }
-      delete next[from]
-      return next
-    })
-    setSettingsDrafts((prev) => {
-      if (!(from in prev)) return prev
-      const next = { ...prev, [to]: prev[from]! }
-      delete next[from]
-      return next
-    })
+  // Carry any unsaved staged tab drafts across draft-to-session promotion and drop deleted sessions.
+  const unsubSessionMessages = vscode.onMessage((message: ExtensionMessage) => {
+    if (message.type === "sessionCreated" && message.draftID) {
+      const from = message.draftID
+      const to = message.session.id
+      setConfigDrafts((prev) => {
+        if (!(from in prev)) return prev
+        const next = { ...prev, [to]: prev[from]! }
+        delete next[from]
+        return next
+      })
+      setSettingsDrafts((prev) => {
+        if (!(from in prev)) return prev
+        const next = { ...prev, [to]: prev[from]! }
+        delete next[from]
+        return next
+      })
+      return
+    }
+    if (message.type === "sessionDeleted") {
+      const id = message.sessionID
+      setConfigDrafts((prev) => {
+        if (!(id in prev)) return prev
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+      setSettingsDrafts((prev) => {
+        if (!(id in prev)) return prev
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+    }
   })
-  onCleanup(unsubSessionCreated)
+  onCleanup(unsubSessionMessages)
 
-  const tabId = createMemo(() => session.currentSessionID() ?? tabs?.pending() ?? session.draftSessionID() ?? COMPOSER)
+  const tabId = createMemo(() =>
+    resolveActiveTabId({
+      currentSessionID: session.currentSessionID(),
+      pendingTabId: props.pendingTabId?.(),
+      localPendingTabId: tabs?.pending(),
+      draftSessionID: session.draftSessionID(),
+    }),
+  )
 
-  const tabTitle = createMemo(() => {
-    const id = tabId()
-    const info = session.sessions().find((item) => item.id === id)
-    if (info?.title?.trim()) return info.title.trim()
-    if (id === COMPOSER || /^(?:sidebar-)?pending:/.test(id)) return "New Tab"
-    return "Current Tab"
-  })
+  const tabTitle = createMemo(() => resolveTabTitle(tabId(), session.sessions()))
 
   const savedTab = createMemo(() => session.tabSettings(tabId()))
   const currentConfigDraft = createMemo(() => configDrafts()[tabId()] ?? {})

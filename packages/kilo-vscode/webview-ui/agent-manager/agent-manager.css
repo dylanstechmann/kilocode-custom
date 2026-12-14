@@ -5840,6 +5840,15 @@ body.vscode-high-contrast-light {
   flex-direction: column;
 }
 
+.am-settings-view {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .am-detail-stack-hidden {
   position: absolute;
   top: 36px;

@@ -475,6 +475,15 @@ interface ActionOutMessage {
   action: string
 }
 
+interface NavigateSettingsOutMessage {
+  type: "navigate"
+  view: "settings"
+  tab?: string
+  subtab?: string
+  focus?: string
+  projectId?: string
+}
+
 interface BrowserStateMessage {
   type: "agentManager.browserState"
   browserId: string
@@ -570,6 +579,7 @@ export type AgentManagerOutMessage =
   | CommentActionResultMessage
   | CommentReactionResultMessage
   | ActionOutMessage
+  | NavigateSettingsOutMessage
   | BrowserStateMessage
   | BrowserInspectionMessage
   | BrowserDevtoolsMessage

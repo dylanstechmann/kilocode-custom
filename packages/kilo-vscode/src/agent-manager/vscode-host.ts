@@ -12,6 +12,7 @@ import type { Session } from "@kilocode/sdk/v2/client"
 import type { Host, PanelContext, OutputHandle, SessionProvider, Disposable } from "./host"
 import type { PRMergeMethod } from "./types"
 import { ProjectRouteService } from "./project/route"
+import type { SettingsHandler } from "./project/settings"
 import { repoName, validateCloneUrl } from "./project/clone"
 import { samePath } from "./project/paths"
 import type { KiloConnectionService } from "../services/cli-backend"
@@ -35,6 +36,7 @@ const PR_MERGE_METHODS_KEY = "agentManager.prMergeMethod"
 export class VscodeHost implements Host {
   private diffVirtual: DiffVirtualProvider | undefined
   private autoApprove: AutoApproveController | undefined
+  private agentManagerSettings: SettingsHandler | undefined
   private focus: { gained: () => void; lost: () => void } | undefined
   /**
    * Shared project route registry for every Agent Manager panel opened by
@@ -57,6 +59,10 @@ export class VscodeHost implements Host {
 
   setAutoApproveController(ctrl: AutoApproveController): void {
     this.autoApprove = ctrl
+  }
+
+  setAgentManagerSettings(handler: SettingsHandler): void {
+    this.agentManagerSettings = handler
   }
 
   /** Report Agent Manager panel focus so commands can find the user's surface. */
@@ -125,6 +131,7 @@ export class VscodeHost implements Host {
       workerUri: panel.webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "dist", "shiki-worker.js")),
       title: "Agent Manager",
       port,
+      agentManagerSettings: this.agentManagerSettings !== undefined,
       browserAutomation: this.browserAutomation(),
       agentManagerSplash: buildChatSettingsMessage().settings.agentManagerSplash,
       introDismissed: this.context.globalState.get<boolean>(INTRO_KEY) === true,
@@ -155,6 +162,7 @@ export class VscodeHost implements Host {
         const projectId = opts.projectId?.()
         return projectId ? { projectId } : undefined
       },
+      agentManagerSettings: this.agentManagerSettings,
     })
     if (this.diffVirtual) {
       provider.setDiffVirtualProvider(this.diffVirtual)
@@ -183,6 +191,15 @@ export class VscodeHost implements Host {
         if (msg.type === "agentManager.setSplashFolded") {
           if (typeof msg.folded === "boolean") await this.context.globalState.update(SPLASH_KEY, msg.folded)
           return null
+        }
+        if (
+          msg.type === "openSettingsTab" ||
+          msg.type === "requestAgentManagerSettings" ||
+          msg.type === "requestAgentManagerSettingsBranches" ||
+          msg.type === "setAgentManagerDefaultBaseBranch" ||
+          msg.type === "configureAgentManagerSetupScript"
+        ) {
+          return msg
         }
         if (msg.type !== "agentManager.setIntroDismissed") return opts.onBeforeMessage(msg)
         if (typeof msg.dismissed === "boolean") await this.context.globalState.update(INTRO_KEY, msg.dismissed)

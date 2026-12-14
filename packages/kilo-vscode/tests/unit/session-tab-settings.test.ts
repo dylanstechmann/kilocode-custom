@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test"
+import fs from "node:fs"
+import path from "node:path"
 import {
   SESSION_TAB_SETTINGS_METADATA_KEY,
   equalSessionTabSettings,
@@ -13,9 +15,17 @@ import {
   applyIndexingOverrideToConfig,
   compactIndexingOverride,
   mergeTabSettingsPatch,
+  resolveActiveTabId,
   resolveTabConfig,
+  resolveTabTitle,
   sanitizeImportedBaseConfig,
 } from "../../webview-ui/src/context/tab-config-utils"
+import { createAgentManagerSettingsState } from "../../webview-ui/agent-manager/settings-state"
+import { createProjectWiring } from "../../src/agent-manager/project/wiring"
+import { handleProjectMessage } from "../../src/agent-manager/project/messages"
+import type { GitOps } from "../../src/agent-manager/GitOps"
+import type { Host } from "../../src/agent-manager/host"
+import { COMPOSER } from "../../webview-ui/src/context/session-model-store"
 import {
   getTabSettings,
   getTabSettingsRequest,
@@ -644,5 +654,160 @@ describe("KiloProvider inline per-tab settings & scoped draft indexing", () => {
     } finally {
       globalThis.fetch = original
     }
+  })
+})
+
+describe("Agent Manager per-tab isolation and sidebar settings tab strip", () => {
+  it("resolves active tab ID safely without LocalTabsProvider and prioritizes currentSessionID > pendingTabId > localPendingTabId > draftSessionID > COMPOSER", () => {
+    expect(resolveActiveTabId({})).toBe(COMPOSER)
+    expect(resolveActiveTabId({ draftSessionID: "pending:draft-1" })).toBe("pending:draft-1")
+    expect(resolveActiveTabId({ localPendingTabId: "sidebar-pending:1", draftSessionID: "pending:draft-1" })).toBe(
+      "sidebar-pending:1",
+    )
+    expect(
+      resolveActiveTabId({
+        pendingTabId: "pending:am-1",
+        localPendingTabId: "sidebar-pending:1",
+        draftSessionID: "pending:draft-1",
+      }),
+    ).toBe("pending:am-1")
+    expect(
+      resolveActiveTabId({
+        currentSessionID: "ses_live",
+        pendingTabId: "pending:am-1",
+        localPendingTabId: "sidebar-pending:1",
+      }),
+    ).toBe("ses_live")
+
+    expect(resolveTabTitle("ses_live", [{ id: "ses_live", title: "  Feature Worktree  " }])).toBe("Feature Worktree")
+    expect(resolveTabTitle(COMPOSER, [])).toBe("New Tab")
+    expect(resolveTabTitle("pending:am-1", [])).toBe("New Tab")
+    expect(resolveTabTitle("sidebar-pending:1", [])).toBe("New Tab")
+    expect(resolveTabTitle("ses_untitled", [])).toBe("Current Tab")
+  })
+
+  it("manages Agent Manager inline settings open/toggle/search/navigate/hide transitions cleanly", () => {
+    const events: string[] = []
+    const state = createAgentManagerSettingsState({
+      onOpen: () => events.push("open"),
+      onClose: () => events.push("close"),
+      onTabChanged: (tab) => events.push(`tab:${tab}`),
+    })
+
+    expect(state.open()).toBe(false)
+    expect(state.handleMessage({ type: "unrelated" })).toBe(false)
+
+    // Navigate from IndexingPopover or MCP error
+    expect(
+      state.handleMessage({
+        type: "navigate",
+        view: "settings",
+        tab: "agentBehaviour",
+        subtab: "mcpServers",
+        focus: "github",
+        projectId: "proj-a",
+      }),
+    ).toBe(true)
+    expect(state.open()).toBe(true)
+    expect(state.tab()).toBe("agentBehaviour")
+    expect(state.subtab()).toBe("mcpServers")
+    expect(state.focus()?.value).toBe("github")
+    expect(state.projectId()).toBe("proj-a")
+    expect(events).toEqual(["open", "tab:agentBehaviour"])
+
+    // Navigating to indexing clears stale subtab and projectId
+    expect(state.handleMessage({ type: "navigate", view: "settings", tab: "indexing" })).toBe(true)
+    expect(state.tab()).toBe("indexing")
+    expect(state.subtab()).toBeUndefined()
+    expect(state.projectId()).toBeUndefined()
+
+    // focusSettingsSearch increments search counter and keeps settings open
+    expect(state.handleMessage({ type: "action", action: "focusSettingsSearch" })).toBe(true)
+    expect(state.open()).toBe(true)
+    expect(state.search()).toBe(1)
+
+    // hideSettings closes without firing onClose refocus callback
+    state.hideSettings()
+    expect(state.open()).toBe(false)
+    expect(events).toEqual(["open", "tab:agentBehaviour", "open", "tab:indexing", "open"])
+
+    // settingsButtonClicked toggles open then closed (firing onClose on explicit close)
+    expect(state.handleMessage({ type: "action", action: "settingsButtonClicked" })).toBe(true)
+    expect(state.open()).toBe(true)
+    expect(state.handleMessage({ type: "action", action: "settingsButtonClicked" })).toBe(true)
+    expect(state.open()).toBe(false)
+    expect(events.at(-1)).toBe("close")
+  })
+
+  it("routes openSettingsPanel from Agent Manager inline via navigate instead of calling host.openSettings", async () => {
+    const posted: unknown[] = []
+    let hostOpenCalls = 0
+    const disposable = { dispose: () => undefined }
+    const host = {
+      workspacePath: () => "/repo",
+      readProjects: () => undefined,
+      writeProjects: async () => undefined,
+      unregisterProjectRoutes: () => undefined,
+      worktreePool: () => false,
+      onDidChangeWorkspaceFolders: () => disposable,
+      onDidChangeWorktreePool: () => disposable,
+      openSettings: () => {
+        hostOpenCalls += 1
+      },
+    } as unknown as Host
+
+    const wiring = createProjectWiring({
+      host,
+      git: undefined as unknown as GitOps,
+      log: () => undefined,
+      output: () => undefined,
+      activate: () => undefined,
+      empty: () => undefined,
+      expand: () => undefined,
+      ready: () => Promise.resolve({ ok: true, refsFixed: 0, current: true }),
+      push: () => undefined,
+      pushState: () => undefined,
+      changed: () => undefined,
+      selected: () => undefined,
+      post: (msg) => posted.push(msg),
+    })
+
+    try {
+      const handled = await handleProjectMessage(
+        { type: "openSettingsPanel", tab: "agentManager", projectId: "proj-1" },
+        wiring.messages,
+      )
+      expect(handled).toBe(true)
+      expect(hostOpenCalls).toBe(0)
+      expect(posted).toEqual([{ type: "navigate", view: "settings", tab: "agentManager", projectId: "proj-1" }])
+    } finally {
+      wiring.dispose()
+    }
+  })
+
+  it("keeps AgentManagerApp wrapped in TabConfigProvider and renders SessionTabStrip in sidebar Settings without duplicating it in ChatView", () => {
+    const root = path.resolve(import.meta.dir, "../..")
+    const am = fs.readFileSync(path.join(root, "webview-ui/agent-manager/AgentManagerApp.tsx"), "utf8")
+    const app = fs.readFileSync(path.join(root, "webview-ui/src/App.tsx"), "utf8")
+    const ext = fs.readFileSync(path.join(root, "src/extension.ts"), "utf8")
+
+    expect(am.indexOf("<ProviderShell.Session>")).toBeLessThan(am.indexOf("<TabConfigProvider"))
+    expect(am.indexOf("<TabConfigProvider")).toBeLessThan(am.indexOf("<ProviderShell.Chat>"))
+    expect(am).toContain("<Settings")
+    expect(am).toContain("settingsView.handleMessage(msg)")
+
+    // Sidebar App.tsx renders SessionTabStrip inside the settings match and NOT inside the newTask match
+    const newTaskStart = app.indexOf('<Match when={currentView() === "newTask"}>')
+    const settingsStart = app.indexOf('<Match when={currentView() === "settings"}>')
+    const subAgentStart = app.indexOf('<Match when={currentView() === "subAgentViewer"}>')
+    const newTaskBlock = app.slice(newTaskStart, settingsStart)
+    const settingsBlock = app.slice(settingsStart, subAgentStart)
+    expect(newTaskBlock).not.toContain("<SessionTabStrip")
+    expect(settingsBlock).toContain("<SessionTabStrip")
+    expect(settingsBlock.indexOf("<SessionTabStrip")).toBeLessThan(settingsBlock.indexOf("<Settings"))
+
+    // Extension routes settings commands to Agent Manager when active
+    expect(ext).toContain("agentManagerProvider.isActive() ? agentManagerProvider : (activeTabProvider() ?? provider)")
+    expect(ext).toContain("agentManagerHost.setAgentManagerSettings(agentManagerProvider.settings)")
   })
 })

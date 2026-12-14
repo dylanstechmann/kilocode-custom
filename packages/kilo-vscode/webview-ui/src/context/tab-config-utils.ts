@@ -1,5 +1,27 @@
 import type { Config, IndexingConfig, SessionIndexingOverride, SessionTabSettings } from "../types/messages"
 import { deepMerge, isRecord, stripNulls } from "../utils/config-utils"
+import { COMPOSER } from "./session-model-store"
+
+/**
+ * Resolve the active tab/session scope ID across surfaces that may or may not
+ * mount `LocalTabsProvider` (e.g. VS Code sidebar vs. Agent Manager).
+ */
+export function resolveActiveTabId(input: {
+  currentSessionID?: string
+  pendingTabId?: string
+  localPendingTabId?: string
+  draftSessionID?: string
+}): string {
+  return input.currentSessionID ?? input.pendingTabId ?? input.localPendingTabId ?? input.draftSessionID ?? COMPOSER
+}
+
+/** Resolve a human-readable tab badge label for the active tab/session scope. */
+export function resolveTabTitle(tabId: string, sessions: ReadonlyArray<{ id: string; title?: string }>): string {
+  const info = sessions.find((item) => item.id === tabId)
+  if (info?.title?.trim()) return info.title.trim()
+  if (tabId === COMPOSER || /^(?:sidebar-)?pending:/.test(tabId)) return "New Tab"
+  return "Current Tab"
+}
 
 const OVERRIDE_INDEXING_KEYS = new Set([
   "enabled",

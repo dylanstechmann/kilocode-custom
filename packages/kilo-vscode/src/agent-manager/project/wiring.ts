@@ -89,7 +89,13 @@ export function createProjectWiring(opts: {
     routeSession: opts.routeSession,
     git: opts.git,
     error: (message) => opts.host.showError(message),
-    openSettings: (tab, projectId) => opts.host.openSettings(tab, projectId),
+    openSettings: (tab, projectId) =>
+      opts.post({
+        type: "navigate",
+        view: "settings",
+        ...(tab ? { tab } : {}),
+        ...(projectId ? { projectId } : {}),
+      }),
     log: opts.log,
   }
   const settings = createSettingsHandler({

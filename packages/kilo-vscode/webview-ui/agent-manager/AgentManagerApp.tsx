@@ -62,11 +62,14 @@ import { NotificationsProvider } from "../src/context/notifications"
 import { FeedbackProvider } from "../src/context/feedback"
 import { MemoryProvider } from "../src/context/memory"
 import { SessionProvider, useSession, useSessionVisibility } from "../src/context/session"
+import { TabConfigProvider } from "../src/context/tab-config"
 import { WorktreeModeProvider } from "../src/context/worktree-mode"
 import { DiffStyleProvider, useDiffStyle } from "../src/context/diff-style"
 import { ProviderShell } from "../src/context/provider-shell"
 import { ChatView } from "../src/components/chat"
 import HistoryView from "../src/components/history/HistoryView"
+import Settings from "../src/components/settings/Settings"
+import { createAgentManagerSettingsState } from "./settings-state"
 import { NewWorktreeDialog } from "./NewWorktreeDialog"
 import { createIntro } from "./intro/AgentManagerIntro"
 import { createShortcutHints } from "./ShortcutHints"
@@ -220,7 +223,8 @@ type SidebarSelection = typeof LOCAL | string | null
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent)
 import { ShortcutsDialog } from "./ShortcutsDialog"
 import { defaultBindings } from "./keybind-defaults"
-const AgentManagerContent: Component = () => {
+const AgentManagerContent: Component<{ onPendingTabIdChange?: (id: string | undefined) => void }> = (props) => {
+  const host = window as { KILO_AGENT_MANAGER_SETTINGS?: boolean }
   const { t } = useLanguage()
   const session = useSession()
   const vscode = useVSCode()
@@ -314,8 +318,24 @@ const AgentManagerContent: Component = () => {
     setHistoryProject(undefined)
     setHistorySwitches([])
   }
+  const settingsView = createAgentManagerSettingsState({
+    onOpen: () => {
+      comments.cancel()
+      closeHistory()
+      terms.setActiveId(undefined)
+      setReviewActive(false)
+    },
+    onClose: () => requestChatFocus(),
+    onTabChanged: (tab) => vscode.postMessage({ type: "settingsTabChanged", tab }),
+  })
+  const overlayOpen = () => history() || settingsView.open()
+  const closeOverlays = () => {
+    closeHistory()
+    settingsView.hideSettings()
+  }
   const openHistory = (pid?: string) => {
     comments.cancel()
+    settingsView.hideSettings()
     const scoped = pid !== undefined
     if (scoped && (currentProjectId() !== pid || historySwitches().length > 0))
       setHistorySwitches((prev) => (prev.includes(pid) ? prev : [...prev, pid]))
@@ -332,7 +352,7 @@ const AgentManagerContent: Component = () => {
     selection,
     current: session.currentSessionID,
     visible: (panel) => {
-      if (history() || reviewActive()) return false
+      if (overlayOpen() || reviewActive()) return false
       if (panel === SidePanel.Diff)
         return (
           !setupVisible(setup(), currentProjectId(), selection()) &&
@@ -364,7 +384,7 @@ const AgentManagerContent: Component = () => {
   const [panelWidth, setPanelWidth] = createSignal(clampPanelWidth(persisted?.sidePanelWidth, window.innerWidth))
   const resizeSide = createPanelResize(setPanelWidth, () => window.innerWidth)
   const showSideTerminal = () => {
-    closeHistory()
+    closeOverlays()
     setReviewActive(false)
     panels.open(SidePanel.Terminal)
   }
@@ -386,8 +406,10 @@ const AgentManagerContent: Component = () => {
       const current = panels.selected()
       const next = typeof value === "function" ? value(current) : value
       if (next === current) return next
-      if (next) panels.open(next)
-      else panels.close(SidePanel.Browser)
+      if (next) {
+        settingsView.hideSettings()
+        panels.open(next)
+      } else panels.close(SidePanel.Browser)
       return next
     },
     setHistory,
@@ -406,7 +428,7 @@ const AgentManagerContent: Component = () => {
     currentProjectId,
     () => sidePanel() === SidePanel.Documents,
     () => {
-      closeHistory()
+      closeOverlays()
       setReviewActive(false)
       panels.open(SidePanel.Documents)
     },
@@ -421,7 +443,7 @@ const AgentManagerContent: Component = () => {
     sync: (id, parentID) => session.syncSession(id, parentID, "inspector"),
     unsync: (id) => session.unsyncSession(id, "inspector"),
     show: () => {
-      closeHistory()
+      closeOverlays()
       setReviewActive(false)
       panels.open(SidePanel.Subagents)
     },
@@ -439,7 +461,7 @@ const AgentManagerContent: Component = () => {
         (child, parent) => sessionTreeContains(child, parent, session.sessions()),
       ),
     show: () => {
-      closeHistory()
+      closeOverlays()
       setReviewActive(false)
       panels.open(SidePanel.EditPreview)
     },
@@ -459,6 +481,9 @@ const AgentManagerContent: Component = () => {
   })
   const closedDrafts = new Set<string>()
   const [activePendingId, setActivePendingId] = createSignal<string | undefined>()
+  createEffect(() => {
+    props.onPendingTabIdChange?.(selection() === LOCAL ? activePendingId() : undefined)
+  })
   const [terminalFont, setTerminalFont] = createSignal<TerminalFont>({
     fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--vscode-editor-font-family").trim(),
     fontSize: readFontSize(),
@@ -479,7 +504,7 @@ const AgentManagerContent: Component = () => {
   })
   const requestChatFocus = createChatFocus({
     term: () => terms.activeId(),
-    history,
+    history: overlayOpen,
     review: reviewActive,
   })
   createEffect(
@@ -514,7 +539,7 @@ const AgentManagerContent: Component = () => {
     remember: () => focusMemory.set(focusKey(), "prompt"),
     restore: () => restoreSession(),
   })
-  const terminalVisible = () => sidePanel() === SidePanel.Terminal && !history() && !reviewActive()
+  const terminalVisible = () => sidePanel() === SidePanel.Terminal && !overlayOpen() && !reviewActive()
   const focusOnDraftChange = () => {
     const key = focusKey()
     const owner = focusMemory.get(key)
@@ -546,7 +571,7 @@ const AgentManagerContent: Component = () => {
     isReviewActive: reviewActive,
     openSide: () => panels.open(SidePanel.Diff),
     closeSide: () => panels.close(SidePanel.Diff),
-    closeHistory,
+    closeHistory: closeOverlays,
     closeReview: (focus) => closeReviewTab(focus),
     focusPrompt: requestChatFocus,
     hideReview: () => setReviewActive(false),
@@ -619,7 +644,7 @@ const AgentManagerContent: Component = () => {
   const togglePRPanel = () => {
     const opening = sidePanel() !== SidePanel.PR
     panels.toggle(SidePanel.PR)
-    closeHistory()
+    closeOverlays()
     if (reviewActive()) closeReviewTab()
     if (!opening) return
     const sel = selection()
@@ -640,9 +665,9 @@ const AgentManagerContent: Component = () => {
       if (projectId) return activateSelection({ projectId, kind: "worktree", worktreeId })
       if (selection() !== worktreeId) selectWorktree(worktreeId)
     },
-    visible: () => panels.selected() === SidePanel.PR && !history() && !reviewActive(),
+    visible: () => panels.selected() === SidePanel.PR && !overlayOpen() && !reviewActive(),
     open: () => {
-      closeHistory()
+      closeOverlays()
       if (reviewActive()) closeReviewTab()
       panels.open(SidePanel.PR)
     },
@@ -860,7 +885,7 @@ const AgentManagerContent: Component = () => {
   const showDetailStack = createMemo(
     () =>
       !restricted() &&
-      keepTerminalStack(history(), selection(), contextEmpty(), terms.all().length + terms.sides().length),
+      keepTerminalStack(overlayOpen(), selection(), contextEmpty(), terms.all().length + terms.sides().length),
   )
 
   const sideHostVisible = () =>
@@ -924,10 +949,12 @@ const AgentManagerContent: Component = () => {
     return session.currentSessionID() ?? activePendingId()
   })
   const visibleSession = createMemo(() =>
-    visible(
-      session.currentSessionID(),
-      !!terms.activeId() || reviewActive() || history() || !!overlay() || contextEmpty(),
-    ),
+    settingsView.open()
+      ? null
+      : visible(
+          session.currentSessionID(),
+          !!terms.activeId() || reviewActive() || history() || !!overlay() || contextEmpty(),
+        ),
   )
   reportVisibleSession(vscode, visibleSession)
   useSessionVisibility(visibleSession)
@@ -1150,6 +1177,7 @@ const AgentManagerContent: Component = () => {
   onMount(() => {
     const handler = (event: MessageEvent) => {
       const msg = event.data
+      if (settingsView.handleMessage(msg)) return
       if (msg?.type === "navigate" && msg.view === "history") return openHistory()
       if (msg?.type === "navigate" && msg.view === "profile") return vscode.postMessage({ type: "openProfilePanel" })
       if (msg?.type !== "action") return
@@ -1183,8 +1211,10 @@ const AgentManagerContent: Component = () => {
       else if (msg.action === "closeWorktree") closeSelectedWorktree("arm")
       else if (msg.action === "showShortcuts") handleShowKeyboardShortcuts()
       else if (msg.action === "focusInput") focusCtl.focus()
-      else if (msg.action === "focusSearch")
+      else if (msg.action === "focusSearch") {
+        settingsView.hideSettings()
         focusChatSearch({ history: setHistory, review: setReviewActive, terminal: () => terms.setActiveId(undefined) })
+      }
       else if (msg.action === "newTerminalTab") termHandlers.requestNew()
       else if (msg.action === "newSideTerminal") termHandlers.addSide()
       else if (msg.action === "cycleAgentMode" && document.hasFocus()) {
@@ -1240,7 +1270,7 @@ const AgentManagerContent: Component = () => {
 
     // Delete/Backspace on a selected worktree triggers inline delete confirmation.
     const deleteKeyHandler = createDeleteKey({
-      guard: (target) => diffPanels.isFocusTarget(target),
+      guard: (target) => settingsView.open() || diffPanels.isFocusTarget(target),
       selection,
       close: () => closeSelectedWorktree("confirm"),
     })
@@ -1615,7 +1645,7 @@ const AgentManagerContent: Component = () => {
     statuses: prStatuses,
     select: review.select,
     show: () => {
-      closeHistory()
+      closeOverlays()
       setReviewActive(false)
       panels.open(SidePanel.Diff)
     },
@@ -1655,6 +1685,7 @@ const AgentManagerContent: Component = () => {
   const openReviewTab = () => {
     const sel = selection()
     if (sel === null) return
+    settingsView.hideSettings()
     terms.setActiveId(undefined)
     setReviewOpenForContext(sel, true)
     setReviewActive(true)
@@ -1809,7 +1840,7 @@ const AgentManagerContent: Component = () => {
         selectLocal()
         addPendingTab()
       }
-      closeHistory()
+      closeOverlays()
       terms.setActiveId(undefined)
       setReviewActive(false)
     },
@@ -1904,7 +1935,10 @@ const AgentManagerContent: Component = () => {
   const termHandlers = createTerminalHandlers({
     state: terms,
     tabIds: () => tabIds(),
-    selectReview: () => setReviewActive(true),
+    selectReview: () => {
+      settingsView.hideSettings()
+      setReviewActive(true)
+    },
     selectSessionTab,
     clearSession: () => session.clearCurrentSession(),
     resetOthers: () => {
@@ -1926,7 +1960,7 @@ const AgentManagerContent: Component = () => {
 
   const sideCtl = createSideTerminal({
     handlers: termHandlers,
-    visible: () => sidePanel() === SidePanel.Terminal && !history() && !reviewActive(),
+    visible: () => sidePanel() === SidePanel.Terminal && !overlayOpen() && !reviewActive(),
     focusedId: () => terms.sideFocusedId(),
     count: () => terms.sidesForContext(terms.sideKey()).length,
     isScript: terms.isScript,
@@ -2058,13 +2092,19 @@ const AgentManagerContent: Component = () => {
       stateLabel: (state) => t(label(state)),
       tabLookup,
       adjacentHint,
-      activateTerminal: termHandlers.activate,
+      activateTerminal: (id) => {
+        settingsView.hideSettings()
+        termHandlers.activate(id)
+      },
       deactivateTerminal: termHandlers.deactivate,
       closeTerminal: (id) => tabFocus.run(() => termHandlers.closeTerminal(id)),
       terminalMiddleClick: (id, event) => tabFocus.middle(event, () => termHandlers.middleClick(id, event)),
       closeReview: closeReviewTab,
       reviewMiddleClick: handleReviewTabMouseDown,
-      selectReviewTab: () => setReviewActive(true),
+      selectReviewTab: () => {
+        settingsView.hideSettings()
+        setReviewActive(true)
+      },
       selectSessionTab,
       sessionMiddleClick: handleTabMouseDown,
       sessionClose: handleCloseTab,
@@ -2203,6 +2243,8 @@ const AgentManagerContent: Component = () => {
             sideCtl.openPreferred("tab_toolbar")
           }}
           onTerminalDestinationChoose={sideCtl.choose}
+          settingsOpen={settingsView.open}
+          onToggleSettings={settingsView.toggleSettings}
           track={metrics.click}
         />
 
@@ -2264,8 +2306,23 @@ const AgentManagerContent: Component = () => {
             rowActions={historyRowActions}
           />
         </Show>
+        <Show when={!restricted() && settingsView.open()}>
+          <div class="am-settings-view" data-agent-manager-native-text-shortcuts>
+            <Settings
+              tab={settingsView.tab()}
+              subtab={settingsView.subtab()}
+              focus={settingsView.focus()}
+              agentManagerProjectId={settingsView.projectId()}
+              agentManagerSettings={host.KILO_AGENT_MANAGER_SETTINGS === true}
+              onTabChange={settingsView.setTab}
+              onClose={settingsView.closeSettings}
+              onAgentBehaviourNavigationConsumed={settingsView.clearAgentBehaviour}
+              searchRequest={settingsView.search()}
+            />
+          </div>
+        </Show>
         <Show when={!restricted() && showDetailStack()}>
-          <div class={`am-detail-stack ${history() ? "am-detail-stack-hidden" : ""}`} inert={history()}>
+          <div class={`am-detail-stack ${overlayOpen() ? "am-detail-stack-hidden" : ""}`} inert={overlayOpen()}>
             <div
               class={`am-detail-content ${sidePanel() !== null ? "am-detail-split" : ""} ${reviewActive() ? "am-detail-content-hidden" : ""}`}
             >
@@ -2379,7 +2436,7 @@ const AgentManagerContent: Component = () => {
                       current={diffScopeId}
                       context={diffCtx}
                       project={activeProjectId}
-                      active={() => diffOpen() && !history() && !reviewActive()}
+                      active={() => diffOpen() && !overlayOpen() && !reviewActive()}
                       data={diffDatas}
                       loading={(key) => diffs.diffLoadingFor(() => key)}
                       loadingFiles={(key) => diffs.diffFileLoadingFor(() => key)}
@@ -2545,18 +2602,23 @@ const AgentManagerContent: Component = () => {
     </div>
   )
 }
-export const AgentManagerApp: Component = () => (
-  <ProviderShell.Root>
-    <ProviderShell.Session>
-      <ProviderShell.Chat>
-        <WorktreeModeProvider>
-          <DiffStyleProvider>
-            <DataBridge>
-              <AgentManagerContent />
-            </DataBridge>
-          </DiffStyleProvider>
-        </WorktreeModeProvider>
-      </ProviderShell.Chat>
-    </ProviderShell.Session>
-  </ProviderShell.Root>
-)
+export const AgentManagerApp: Component = () => {
+  const [pendingTabId, setPendingTabId] = createSignal<string | undefined>()
+  return (
+    <ProviderShell.Root>
+      <ProviderShell.Session>
+        <TabConfigProvider pendingTabId={pendingTabId}>
+          <ProviderShell.Chat>
+            <WorktreeModeProvider>
+              <DiffStyleProvider>
+                <DataBridge>
+                  <AgentManagerContent onPendingTabIdChange={setPendingTabId} />
+                </DataBridge>
+              </DiffStyleProvider>
+            </WorktreeModeProvider>
+          </ProviderShell.Chat>
+        </TabConfigProvider>
+      </ProviderShell.Session>
+    </ProviderShell.Root>
+  )
+}

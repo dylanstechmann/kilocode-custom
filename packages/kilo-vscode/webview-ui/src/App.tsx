@@ -13,6 +13,7 @@ import { TabConfigProvider } from "./context/tab-config"
 import { LocalTabsProvider, useLocalTabs } from "./context/local-tabs"
 import { ProviderShell } from "./context/provider-shell"
 import { ChatView } from "./components/chat"
+import { SessionTabStrip } from "./components/chat/SessionTabStrip"
 import { SidebarEmptyState } from "./components/chat/SidebarEmptyState"
 import { SidebarTopBar } from "./components/chat/SidebarTopBar"
 import { openSubagent } from "./components/chat/open-subagent"
@@ -22,7 +23,7 @@ import { useWorktreeMode } from "./context/worktree-mode"
 import { useDiffStyle } from "./context/diff-style"
 import { dispatchAgentManagerEditPreview } from "./utils/agent-manager-events"
 import { strongest } from "./utils/session-activity"
-import { adjacentTab } from "./utils/local-tabs"
+import { adjacentTab, showTabStrip } from "./utils/local-tabs"
 import { focusPrompt } from "./utils/tab-navigation"
 import { createPlanOpener } from "./utils/open-plan"
 import type { PermissionFileDiff } from "./types/messages"
@@ -353,11 +354,12 @@ const AppContent: Component = () => {
   // Select the session tab next to the active one, like Agent Manager tab navigation.
   // The host sends the action to the sidebar and the active editor tab, so only the focused one acts.
   const step = (offset: -1 | 1) => {
-    if (!tabs || !document.hasFocus() || currentView() !== "newTask") return
+    const view = currentView()
+    if (!tabs || !document.hasFocus() || (view !== "newTask" && view !== "settings")) return
     const id = adjacentTab(tabs.display(), tabs.active(), offset)
     if (!id) return
     tabs.select(id)
-    requestAnimationFrame(focusPrompt)
+    if (view === "newTask") requestAnimationFrame(focusPrompt)
   }
 
   const cycleAgent = (direction: 1 | -1) => {
@@ -505,21 +507,28 @@ const AppContent: Component = () => {
               <MountedProfileView profileStatus={server.profileStatus()} />
             </Match>
             <Match when={currentView() === "settings"}>
-              <Settings
-                tab={settingsTab()}
-                subtab={settingsSubtab()}
-                focus={settingsFocus()}
-                agentManagerProjectId={agentManagerProjectId()}
-                agentManagerSettings={host.KILO_AGENT_MANAGER_SETTINGS === true}
-                onTabChange={setSettingsTab}
-                onClose={() => setCurrentView("newTask")}
-                onAgentBehaviourNavigationConsumed={() => {
-                  setSettingsSubtab(undefined)
-                  setSettingsFocus(undefined)
-                }}
-                onMigrationClick={() => setMigration(true)}
-                searchRequest={settingsSearch()}
-              />
+              <div style={{ display: "flex", "flex-direction": "column", flex: 1, "min-height": 0, overflow: "hidden" }}>
+                <Show when={tabs && showTabStrip(tabs.ids())}>
+                  <SessionTabStrip />
+                </Show>
+                <div style={{ flex: 1, "min-height": 0, overflow: "hidden" }}>
+                  <Settings
+                    tab={settingsTab()}
+                    subtab={settingsSubtab()}
+                    focus={settingsFocus()}
+                    agentManagerProjectId={agentManagerProjectId()}
+                    agentManagerSettings={host.KILO_AGENT_MANAGER_SETTINGS === true}
+                    onTabChange={setSettingsTab}
+                    onClose={() => setCurrentView("newTask")}
+                    onAgentBehaviourNavigationConsumed={() => {
+                      setSettingsSubtab(undefined)
+                      setSettingsFocus(undefined)
+                    }}
+                    onMigrationClick={() => setMigration(true)}
+                    searchRequest={settingsSearch()}
+                  />
+                </div>
+              </div>
             </Match>
             <Match when={currentView() === "subAgentViewer"}>
               <ChatView readonly />
