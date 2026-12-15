@@ -449,7 +449,7 @@ describe("CodeIndexOrchestrator telemetry", () => {
 
     expect(store.clearCount).toBe(0)
     expect(cache.clears).toBe(0)
-    expect(receivedOptions).toEqual({ resume: true, fresh: false })
+    expect(receivedOptions).toEqual({ resume: true, fresh: false, onQueued: expect.any(Function) })
     expect(store.bulkBegins).toBe(1)
     expect(store.bulkEnds).toEqual([true])
     expect(store.completeCount).toBe(1)

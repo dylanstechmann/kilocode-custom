@@ -12,6 +12,20 @@ import { sanitizeErrorMessage } from "../shared/validation-helpers"
 
 const log = Log.create({ service: "indexing-parser" })
 
+// Once the tree-sitter WebAssembly runtime aborts (out of memory), every later parse in this
+// worker would also throw. Switch the whole worker to line chunking instead of failing files.
+let treeSitterDisabled = false
+
+function isWasmAbort(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.includes("Aborted(") || message.includes("memory access out of bounds") || message.includes("RuntimeError")
+}
+
+/** Test hook: re-enable tree-sitter after a simulated abort. */
+export function resetTreeSitterDisabledForTests(): void {
+  treeSitterDisabled = false
+}
+
 /**
  * Implementation of the code parser interface
  */
@@ -131,7 +145,7 @@ export class CodeParser implements ICodeParser {
       return this._performFallbackChunking(filePath, content, fileHash, seenSegmentHashes)
     }
 
-    if (this.failedParsers.has(ext)) {
+    if (this.failedParsers.has(ext) || treeSitterDisabled) {
       return this._performFallbackChunking(filePath, content, fileHash, seenSegmentHashes)
     }
 
@@ -165,8 +179,44 @@ export class CodeParser implements ICodeParser {
       return this._fallbackForUnavailableParser(ext, filePath, content, fileHash, seenSegmentHashes)
     }
 
-    const tree = language.parser.parse(content)
+    // Every parsed tree owns WebAssembly memory that the garbage collector cannot see, so it must
+    // be freed explicitly. Without delete() the worker's WASM heap grows until it aborts.
+    let tree: { delete?: () => void } | null = null
+    try {
+      tree = language.parser.parse(content) as unknown as { delete?: () => void } | null
+      return this._blocksFromTree(tree, language, filePath, content, fileHash, seenSegmentHashes)
+    } catch (error) {
+      if (isWasmAbort(error) && !treeSitterDisabled) {
+        treeSitterDisabled = true
+        log.error("tree-sitter runtime aborted; using line chunking for the rest of this worker session", {
+          ext,
+          err: sanitizeErrorMessage(error instanceof Error ? error.message : String(error)),
+        })
+      } else if (!isWasmAbort(error)) {
+        log.warn("tree-sitter parse failed for file; using line chunking", {
+          ext,
+          filePath,
+          err: sanitizeErrorMessage(error instanceof Error ? error.message : String(error)),
+        })
+      }
+      return this._performFallbackChunking(filePath, content, fileHash, new Set<string>())
+    } finally {
+      try {
+        tree?.delete?.()
+      } catch {
+        // The runtime may already be gone after an abort; nothing left to free.
+      }
+    }
+  }
 
+  private _blocksFromTree(
+    tree: any,
+    language: LanguageParser[string],
+    filePath: string,
+    content: string,
+    fileHash: string,
+    seenSegmentHashes: Set<string>,
+  ): CodeBlock[] {
     // We don't need to get the query string from languageQueries since it's already loaded
     // in the language object
     const captures = tree ? language.query.captures(tree.rootNode) : []

@@ -21,6 +21,7 @@
     "./embedding-problem": "./src/indexing/shared/embedding-problem.ts",
     "./engine": "./src/indexing/index.ts",
     "./file-extensions": "./src/file-extensions.ts",
+    "./root-ignore": "./src/file/root-ignore.ts",
     "./server": "./src/server/routes.ts",
     "./status": "./src/status.ts"
   },

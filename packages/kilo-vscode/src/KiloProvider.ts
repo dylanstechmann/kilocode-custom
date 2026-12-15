@@ -3510,7 +3510,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     this.defaultIndexingRefreshTimer = setTimeout(() => {
       this.defaultIndexingRefreshTimer = undefined
       void this.fetchAndSendIndexingStatus()
-    }, 250)
+    }, 1000)
   }
 
   private scheduleScopedIndexingRefresh(sessionID: string): void {
@@ -3522,7 +3522,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       this.scopedIndexingRefreshSessionID = undefined
       if (!sid || this.currentSession?.id !== sid) return
       void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
-    }, 250)
+    }, 1000)
   }
 
   private scheduleDraftIndexingRefresh(): void {
@@ -3533,7 +3533,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       for (const [key, override] of this.activeDraftIndexing.entries()) {
         void this.fetchAndSendIndexingStatus(undefined, undefined, undefined, override, key)
       }
-    }, 250)
+    }, 1000)
   }
   /**
    * Handle renaming a session.

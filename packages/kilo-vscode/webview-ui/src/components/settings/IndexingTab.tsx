@@ -23,7 +23,11 @@ import { useSession } from "../../context/session"
 import { useVSCode } from "../../context/vscode"
 import { COMPOSER } from "../../context/session-model-store"
 import { hasSessionIndexingOverride } from "../../context/session-indexing-state"
-import { compactIndexingOverride } from "../../context/tab-config-utils"
+import {
+  compactIndexingOverride,
+  indexingProfileMismatch,
+  inheritDefaultIndexingProfilePatch,
+} from "../../context/tab-config-utils"
 import type {
   IndexingConfig,
   IndexingProvider as ProviderId,
@@ -139,6 +143,7 @@ const IndexingTab: Component = () => {
   const override = createMemo(() => session.sessionIndexing(scopeId()))
   const baseIndexing = createMemo<IndexingConfig>(() => tabConfig?.importedBaseConfig().indexing ?? {})
   const hasOverride = createMemo(() => hasSessionIndexingOverride(override()))
+  const profileMismatch = createMemo(() => indexingProfileMismatch(baseIndexing(), override()))
 
   const tabEnabled = createMemo(() => override()?.enabled === true)
   const explicitWholeWorkspace = createMemo(
@@ -207,6 +212,14 @@ const IndexingTab: Component = () => {
         indexing.requestStatus(undefined, null, id)
       }
     }
+  }
+
+  const switchToDefaultProfile = () => {
+    setModelDraft(undefined)
+    setDimensionDraft(undefined)
+    setExtensionDraft(undefined)
+    setExtensionError(undefined)
+    commitOverride(inheritDefaultIndexingProfilePatch())
   }
 
   const setEnabled = (nextEnabled: boolean) => {
@@ -447,6 +460,21 @@ const IndexingTab: Component = () => {
 
   return (
     <div style={{ display: "flex", "flex-direction": "column", gap: "16px" }}>
+      <Show when={profileMismatch()}>
+        {(mismatch) => (
+          <Card>
+            <SettingsRow
+              title="This tab uses a different embedding setup than your defaults"
+              description={`This tab: ${mismatch().tab}. Your defaults: ${mismatch().base}. Folders indexed by other tabs are not shared with this tab, so the same folder is indexed twice.`}
+              last
+            >
+              <Button size="small" variant="primary" onClick={switchToDefaultProfile}>
+                Switch to default embedding profile
+              </Button>
+            </SettingsRow>
+          </Card>
+        )}
+      </Show>
       <Card>
         <SettingsRow
           title={language.t("settings.indexing.status.title")}

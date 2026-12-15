@@ -416,4 +416,111 @@ describe("Design 2 pooled subfolder & per-tab scoped indexing", () => {
       { provider: "openrouter", specific: undefined, sort: "throughput" },
     ])
   })
+
+  test("two tabs that together need more units than the old cap never shut down each other's indexers, even with different tuning", async () => {
+    const events: Array<{ op: "init" | "dispose"; dir: string }> = []
+    IndexingWorker.override((directory) => ({
+      async init() {
+        events.push({ op: "init", dir: path.basename(directory) })
+        return { state: "Complete", message: "Indexed", processedFiles: 1, totalFiles: 1, percent: 100 }
+      },
+      async search() {
+        return []
+      },
+      async dispose() {
+        events.push({ op: "dispose", dir: path.basename(directory) })
+      },
+    }))
+
+    const folders = Array.from({ length: 16 }, (_, index) => `proj${String(index).padStart(2, "0")}`)
+    await using tmp = await tmpdir({
+      git: true,
+      config: baseCfg,
+      init: async (dir) => {
+        for (const folder of folders) {
+          await fs.mkdir(path.join(dir, folder), { recursive: true })
+          await Bun.write(path.join(dir, folder, "a.ts"), "export const a = 1\n")
+        }
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmp.path
+
+    await provideTestInstance({
+      directory: tmp.path,
+      fn: async () => {
+        const instance = Instance.current
+        const createSession = (override: Record<string, unknown>) =>
+          AppRuntime.runPromise(
+            Session.Service.use((svc) =>
+              svc.create({ metadata: { [SESSION_INDEXING_METADATA_KEY]: override } }),
+            ).pipe(Effect.provideService(InstanceRef, instance)),
+          )
+
+        // 8 + 8 folders (> the old cap of 6), and the first folder is shared with different tuning.
+        const tabA = await createSession({ includePaths: folders.slice(0, 8), searchMaxResults: 30 })
+        const tabB = await createSession({ includePaths: [folders[0]!, ...folders.slice(8, 15)], searchMaxResults: 99 })
+
+        const waitComplete = async (sessionID: string) => {
+          const deadline = performance.now() + 5_000
+          while (performance.now() < deadline) {
+            const st = await KiloIndexing.current(sessionID)
+            if (st.state === "Complete") return st
+            await new Promise((r) => setTimeout(r, 10))
+          }
+          throw new Error(`indexing did not reach Complete for ${sessionID}`)
+        }
+
+        await waitComplete(tabA.id)
+        await waitComplete(tabB.id)
+        // Alternate status checks the way two open tabs do.
+        for (let round = 0; round < 5; round += 1) {
+          await KiloIndexing.current(tabA.id)
+          await KiloIndexing.current(tabB.id)
+        }
+
+        expect(events.filter((e) => e.op === "dispose")).toEqual([])
+        // 15 distinct folders, each booted exactly once; the shared one is not rebuilt for the other tab's tuning.
+        expect(events.filter((e) => e.op === "init")).toHaveLength(15)
+        expect(events.filter((e) => e.op === "init" && e.dir === folders[0])).toHaveLength(1)
+      },
+    })
+  })
+
+  test("folders excluded by the workspace root .kilocodeignore are not indexed and never widen to the whole workspace", async () => {
+    const inits: string[] = []
+    IndexingWorker.override((directory) => ({
+      async init() {
+        inits.push(path.basename(directory))
+        return { state: "Complete", message: "Indexed", processedFiles: 1, totalFiles: 1, percent: 100 }
+      },
+      async search() {
+        return []
+      },
+      async dispose() {},
+    }))
+
+    await using tmp = await tmpdir({
+      git: true,
+      config: baseCfg,
+      init: async (dir) => {
+        await fs.mkdir(path.join(dir, "keep"), { recursive: true })
+        await fs.mkdir(path.join(dir, "skip-me"), { recursive: true })
+        await Bun.write(path.join(dir, "keep", "a.ts"), "export const a = 1\n")
+        await Bun.write(path.join(dir, "skip-me", "b.ts"), "export const b = 2\n")
+        await Bun.write(path.join(dir, ".kilocodeignore"), "skip-me/\n")
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmp.path
+
+    await provideTestInstance({
+      directory: tmp.path,
+      fn: async () => {
+        const mixed = await KiloIndexing.current(undefined, { includePaths: ["keep", "skip-me"] } as never)
+        expect(["Complete", "In Progress"]).toContain(mixed.state)
+        const onlyIgnored = await KiloIndexing.current(undefined, { includePaths: ["skip-me"] } as never)
+        expect(onlyIgnored.state).toBe("Disabled")
+        expect(inits).toEqual(["keep"])
+      },
+    })
+  })
 })

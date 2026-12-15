@@ -225,3 +225,74 @@ export function compactIndexingOverride(next: SessionIndexingOverride): SessionI
   }
   return Object.keys(result).length > 0 ? (result as SessionIndexingOverride) : null
 }
+
+export type IndexingProfileField = "provider" | "model" | "dimension" | "fileExtensions"
+
+export interface IndexingProfileMismatch {
+  fields: IndexingProfileField[]
+  /** Short human summary of what this tab uses compared with the imported defaults. */
+  tab: string
+  base: string
+}
+
+function sameList(left: readonly string[] | undefined, right: readonly string[] | undefined): boolean {
+  const norm = (list: readonly string[] | undefined) =>
+    (list ?? []).map((item) => item.trim().toLowerCase().replace(/^\.?/, ".")).sort().join("\0")
+  return norm(left) === norm(right)
+}
+
+function describeProfile(source: {
+  provider?: string | null
+  model?: string | null
+  dimension?: number | null
+  fileExtensions?: readonly string[] | null
+}): string {
+  const parts = [`${source.provider ?? "default provider"} ${source.model || "default model"}`]
+  if (source.dimension) parts.push(`${source.dimension}d`)
+  parts.push(source.fileExtensions?.length ? `${source.fileExtensions.length} file types` : "built-in file types")
+  return parts.join(", ")
+}
+
+function differingProfileFields(base: IndexingConfig, override: SessionIndexingOverride): IndexingProfileField[] {
+  const checks: Array<[IndexingProfileField, boolean]> = [
+    ["provider", Boolean(override.provider && base.provider && override.provider !== base.provider)],
+    ["model", Boolean(override.model && base.model && override.model !== base.model)],
+    ["dimension", Boolean(override.dimension && base.dimension && override.dimension !== base.dimension)],
+    [
+      "fileExtensions",
+      Array.isArray(override.fileExtensions) &&
+        Boolean(base.fileExtensions) &&
+        !sameList(override.fileExtensions, base.fileExtensions),
+    ],
+  ]
+  return checks.filter(([, differs]) => differs).map(([field]) => field)
+}
+
+/**
+ * Detects a tab whose saved embedding settings differ from the imported defaults. Two tabs with
+ * different embedding profiles build separate databases for the same folder, so this is surfaced
+ * in the UI with a one-click way back to the defaults.
+ */
+export function indexingProfileMismatch(
+  base: IndexingConfig | undefined,
+  override: SessionIndexingOverride | null | undefined,
+): IndexingProfileMismatch | null {
+  if (!base || !override) return null
+  const fields = differingProfileFields(base, override)
+  if (fields.length === 0) return null
+  return {
+    fields,
+    tab: describeProfile({
+      provider: override.provider ?? base.provider,
+      model: override.model || base.model,
+      dimension: override.dimension || base.dimension,
+      fileExtensions: override.fileExtensions ?? base.fileExtensions,
+    }),
+    base: describeProfile(base),
+  }
+}
+
+/** Patch that removes every embedding-profile override so the tab inherits the defaults again (keeps folders). */
+export function inheritDefaultIndexingProfilePatch(): Partial<SessionIndexingOverride> {
+  return { provider: undefined, model: undefined, dimension: undefined, fileExtensions: undefined }
+}

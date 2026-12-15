@@ -20,6 +20,8 @@ export type ScanDirectoryOptions = {
   resume?: boolean
   /** Collection was freshly created or cleared before this scan. */
   fresh?: boolean
+  /** Called while the scan waits for a free worker-wide scan slot; `ahead` is how many scans are in front. */
+  onQueued?: (ahead: number) => void
 }
 
 export interface IDirectoryScanner {

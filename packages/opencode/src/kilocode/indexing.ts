@@ -37,6 +37,7 @@ import {
   type IndexingWatcherMode,
 } from "@kilocode/kilo-indexing/config"
 import { hasIndexingPlugin } from "@kilocode/kilo-indexing/detect"
+import { ignoredWorkspaceFolders } from "@kilocode/kilo-indexing/root-ignore"
 import { IndexingStatus, disabledIndexingStatus } from "@kilocode/kilo-indexing/status"
 import { Telemetry, type TelemetryScope } from "@kilocode/kilo-telemetry"
 import * as OptionalTelemetry from "@/kilocode/telemetry"
@@ -442,7 +443,8 @@ export namespace KiloIndexing {
   export const Warning = IndexingWarningEvent
 
   const MAX_ACTIVE_OVERRIDE_UNITS = 6
-  const IDLE_EVICT_MS = 15 * 60_000
+  const IDLE_EVICT_MS = 30 * 60_000
+  const EVICT_SWEEP_MS = 60_000
   const DEFAULT_SEARCH_LIMIT = DEFAULT_MAX_SEARCH_RESULTS
 
   // Pooled registry keyed by canonical storage key = zeroID(unitDir, root, storageIdentity)
@@ -452,6 +454,8 @@ export namespace KiloIndexing {
   const workspaceUnits = new Map<string, Set<string>>()
   // Tracks watcherMode demanded by each active session scope per unitKey (live wins if any tab wants live).
   const unitWatcherDemands = new Map<string, Map<string, IndexingWatcherMode>>()
+  // When each session scope (tab) last asked for its units. A tab that keeps asking keeps its units alive.
+  const scopeLastSeen = new Map<string, number>()
   // Tracks which unitKeys each session scope currently references so old demands are pruned on scope change.
   const sessionUnitKeys = new Map<string, Set<string>>()
   // Fast lookup for the default whole-workspace/default-config unit key per workspaceDir.
@@ -487,6 +491,7 @@ export namespace KiloIndexing {
       if (!scopeKey.startsWith(prefix)) continue
       const keys = sessionUnitKeys.get(scopeKey)
       sessionUnitKeys.delete(scopeKey)
+      scopeLastSeen.delete(scopeKey)
       if (!keys) continue
       for (const key of keys) {
         const demands = unitWatcherDemands.get(key)
@@ -502,6 +507,7 @@ export namespace KiloIndexing {
     keepKeys: ReadonlySet<string>,
     demandedMode: IndexingWatcherMode,
   ) {
+    scopeLastSeen.set(scopeKey, Date.now())
     const previous = sessionUnitKeys.get(scopeKey)
     if (previous) {
       for (const oldKey of previous) {
@@ -1364,32 +1370,64 @@ export namespace KiloIndexing {
     return hit.entry?.dispose()
   }
 
-  function evictIdleOverrideUnits(keepKeys: ReadonlySet<string>) {
+  /** True when a scope other than `except` asked for this unit recently enough to still need it. */
+  function unitReferencedByFreshScope(key: string, now = Date.now(), except?: string): boolean {
+    const demands = unitWatcherDemands.get(key)
+    if (!demands) return false
+    for (const scope of demands.keys()) {
+      if (scope === except) continue
+      if (now - (scopeLastSeen.get(scope) ?? 0) < IDLE_EVICT_MS) return true
+    }
+    return false
+  }
+
+  /**
+   * Closes indexers nobody needs anymore. Runs on a timer, never from a status/search request,
+   * so one tab asking for status can no longer shut down units another tab is still using.
+   */
+  function evictIdleOverrideUnits() {
     const now = Date.now()
-    const overrides: Cache[] = []
+    const unreferenced: Cache[] = []
     for (const [key, item] of units.entries()) {
-      if (item.isDefault || item.isDefaultConfig || keepKeys.has(key)) continue
-      if (item.entry?.current().state === "In Progress") continue
+      if (item.isDefault || item.isDefaultConfig || item.disposed) continue
+      // Still booting or mid-scan: never interrupt.
+      if (!item.entry || item.entry.current().state === "In Progress") continue
+      // Some tab asked for this unit recently: keep it, however many units that adds up to.
+      if (unitReferencedByFreshScope(key, now)) continue
       if (now - item.lastUsedAt > IDLE_EVICT_MS) {
         units.delete(key)
         unlinkUnit(item.workspaceDir, key)
         void retire(item)
         continue
       }
-      overrides.push(item)
+      unreferenced.push(item)
     }
 
-    if (overrides.length <= MAX_ACTIVE_OVERRIDE_UNITS) return
-    overrides.sort((a, b) => a.lastUsedAt - b.lastUsedAt)
-    const excess = overrides.length - MAX_ACTIVE_OVERRIDE_UNITS
+    // Soft cap applies only to units no tab references anymore.
+    if (unreferenced.length <= MAX_ACTIVE_OVERRIDE_UNITS) return
+    unreferenced.sort((a, b) => a.lastUsedAt - b.lastUsedAt)
+    const excess = unreferenced.length - MAX_ACTIVE_OVERRIDE_UNITS
     for (let i = 0; i < excess; i += 1) {
-      const victim = overrides[i]!
+      const victim = unreferenced[i]!
       if (units.get(victim.key) === victim) {
         units.delete(victim.key)
         unlinkUnit(victim.workspaceDir, victim.key)
         void retire(victim)
       }
     }
+  }
+
+  let evictTimer: ReturnType<typeof setInterval> | undefined
+  function ensureEvictionSweep() {
+    if (evictTimer) return
+    evictTimer = setInterval(() => {
+      try {
+        evictIdleOverrideUnits()
+      } catch (err) {
+        log.warn("idle indexing eviction failed", { err })
+      }
+    }, EVICT_SWEEP_MS)
+    evictTimer.unref?.()
   }
 
   function watch(hit: Cache) {
@@ -1570,11 +1608,18 @@ export namespace KiloIndexing {
 
     const effective = await resolveEffectiveConfig(instance, sessionOverride, undefined, undefined, undefined, sessionID)
     const maxResults = effective.resolved.searchMaxResults ?? DEFAULT_SEARCH_LIMIT
-    const { units: folderSpecs, missing } = resolveSubfolderUnits(
-      workspaceDir,
-      effective.resolved.includePaths,
-      effective.baseline,
-    )
+    // Folders the workspace root ignore files exclude only ever produce empty stores and idle watchers.
+    const requestedPaths = normalizeIncludePaths(effective.resolved.includePaths)
+    let includePaths = effective.resolved.includePaths
+    if (requestedPaths && requestedPaths.length > 0) {
+      const ignoredPaths = await ignoredWorkspaceFolders(workspaceDir, requestedPaths).catch(() => new Set<string>())
+      if (ignoredPaths.size > 0) {
+        includePaths = requestedPaths.filter((item) => !ignoredPaths.has(item))
+        // Never widen to the whole workspace because every selected folder was ignored.
+        if (includePaths.length === 0) return { caches: [], missing: [], maxResults }
+      }
+    }
+    const { units: folderSpecs, missing } = resolveSubfolderUnits(workspaceDir, includePaths, effective.baseline)
 
     if (folderSpecs.length === 0) {
       return { caches: [], missing, maxResults }
@@ -1632,11 +1677,15 @@ export namespace KiloIndexing {
       })
 
       const existing = units.get(key)
+      // Two tabs can resolve the same folder and embedding profile with slightly different tuning
+      // (for example search limits). Rebuilding on every status check made them shut each other's
+      // indexer down, so a unit another tab still uses is kept as it is.
+      const sharedWithOtherTab = existing ? unitReferencedByFreshScope(key, Date.now(), scopeKey) : false
       if (
         existing &&
         !existing.disposed &&
         existing.watcherMode === effectiveWatcherMode &&
-        (!existing.fingerprint || existing.fingerprint === unitFingerprint)
+        (!existing.fingerprint || existing.fingerprint === unitFingerprint || sharedWithOtherTab)
       ) {
         existing.instance = instance
         existing.lastUsedAt = Date.now()
@@ -1675,7 +1724,7 @@ export namespace KiloIndexing {
       resolvedCaches.push(created)
     }
 
-    evictIdleOverrideUnits(keepKeys)
+    ensureEvictionSweep()
     return { caches: resolvedCaches, missing, maxResults }
   }
 

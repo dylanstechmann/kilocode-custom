@@ -37,11 +37,13 @@ import { EmbeddingProblem } from "../shared/embedding-problem"
 import type { IndexingTelemetryMeta, IndexingTelemetryMode, IndexingTelemetryReporter } from "../interfaces/telemetry"
 import type { IgnoreMatcher } from "../shared/load-ignore"
 import { isBinary } from "../shared/is-binary"
+import { ScanScheduler, type ScanTicket } from "../shared/worker-scheduler"
 
 const log = Log.create({ service: "indexing-scanner" })
 
 export class DirectoryScanner implements IDirectoryScanner {
   private _cancelled = false
+  private _ticket: ScanTicket | undefined
   private batchSegmentThreshold: number
   private maxBatchRetries: number
   private batchConcurrency: number
@@ -124,6 +126,7 @@ export class DirectoryScanner implements IDirectoryScanner {
    */
   public cancel(): void {
     this._cancelled = true
+    this._ticket?.cancel()
   }
 
   public get isCancelled(): boolean {
@@ -163,6 +166,33 @@ export class DirectoryScanner implements IDirectoryScanner {
     // reset cooperative cancel flag on new full scan
     this._cancelled = false
 
+    // Only a few folders may scan at once across the whole worker; the rest wait here.
+    const ticket = ScanScheduler.acquireScan(directory, options?.onQueued)
+    this._ticket = ticket
+    const release = await ticket.ready
+    if (this._ticket === ticket) this._ticket = undefined
+    if (!release) {
+      return { stats: { processed: 0, skipped: 0 }, totalBlockCount: 0 }
+    }
+    try {
+      return await this.scanDirectoryNow(directory, onError, onFilesIndexed, onFileParsed, mode, options)
+    } finally {
+      release()
+    }
+  }
+
+  private async scanDirectoryNow(
+    directory: string,
+    onError?: (error: Error) => void,
+    onFilesIndexed?: (indexedCount: number) => void,
+    onFileParsed?: () => void,
+    mode: IndexingTelemetryMode = "full",
+    options?: ScanDirectoryOptions,
+  ): Promise<{ stats: { processed: number; skipped: number }; totalBlockCount: number }> {
+    // cancel() may have been called while this scan was queued
+    if (this._cancelled) {
+      return { stats: { processed: 0, skipped: 0 }, totalBlockCount: 0 }
+    }
     const resuming = options?.resume === true
     const skipDeleteOnFirstAttempt = options?.fresh === true || resuming
 
@@ -335,7 +365,7 @@ export class DirectoryScanner implements IDirectoryScanner {
 
     // Process all files in parallel with concurrency control
     const parsePromises = supportedPaths.map((filePath) =>
-      parseLimiter(async () => {
+      parseLimiter(() => ScanScheduler.parse(async () => {
         // Early exit if cancellation requested
         if (this._cancelled) {
           return
@@ -525,7 +555,7 @@ export class DirectoryScanner implements IDirectoryScanner {
             )
           }
         }
-      }),
+      })),
     )
 
     // Wait for all parsing to complete
@@ -723,7 +753,7 @@ export class DirectoryScanner implements IDirectoryScanner {
 
         log.debug(`Creating embeddings for ${batchTexts.length} texts`)
 
-        const { embeddings } = await this.embedder.createEmbeddings(batchTexts)
+        const { embeddings } = await ScanScheduler.embed(() => this.embedder.createEmbeddings(batchTexts))
         log.debug(`Successfully created ${embeddings.length} embeddings`)
 
         // Prepare points for Qdrant

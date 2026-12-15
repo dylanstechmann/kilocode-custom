@@ -329,6 +329,14 @@ export class CodeIndexOrchestrator {
     }
 
     let bulkEnded = false
+    // While this folder waits for a free scan slot, say so instead of showing 0%.
+    const reportQueued = (ahead: number) => {
+      if (this._cancelRequested) return
+      this.stateManager.setSystemState(
+        "Indexing",
+        ahead <= 1 ? "Queued, waiting for another folder to finish scanning..." : `Queued, waiting for ${ahead} other folders to finish scanning...`,
+      )
+    }
     this.vectorStore.beginBulkWrite?.()
     try {
       const result = await this.scanner.scanDirectory(
@@ -340,7 +348,7 @@ export class CodeIndexOrchestrator {
         handleFilesIndexed,
         handleFileParsed,
         mode,
-        { resume: options.resuming, fresh: options.fresh },
+        { resume: options.resuming, fresh: options.fresh, onQueued: reportQueued },
       )
 
       log.info("workspace scan completed", {
