@@ -24,7 +24,7 @@ import {
   QDRANT_CODE_BLOCK_NAMESPACE,
   MAX_FILE_SIZE_BYTES,
   BATCH_SEGMENT_THRESHOLD,
-  MAX_BATCH_RETRIES,
+  DEFAULT_SCANNER_MAX_BATCH_RETRIES,
   INITIAL_RETRY_DELAY_MS,
   PARSING_CONCURRENCY,
   BATCH_PROCESSING_CONCURRENCY,
@@ -61,7 +61,7 @@ export class DirectoryScanner implements IDirectoryScanner {
     batchConcurrency?: number,
   ) {
     this.batchSegmentThreshold = batchSegmentThreshold ?? BATCH_SEGMENT_THRESHOLD
-    this.maxBatchRetries = maxBatchRetries ?? MAX_BATCH_RETRIES
+    this.maxBatchRetries = maxBatchRetries ?? DEFAULT_SCANNER_MAX_BATCH_RETRIES
     this.batchConcurrency =
       typeof batchConcurrency === "number" && Number.isFinite(batchConcurrency) && batchConcurrency >= 1
         ? Math.round(batchConcurrency)

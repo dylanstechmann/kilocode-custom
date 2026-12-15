@@ -3,7 +3,7 @@ import { existsSync } from "fs"
 import fs from "fs/promises"
 import path from "path"
 import { v5 as uuidv5 } from "uuid"
-import { normalizeIncludePaths, type IndexingWatcherMode } from "../../config"
+import { normalizeFileExtensions, normalizeIncludePaths, type IndexingWatcherMode } from "../../config"
 import { FileIgnore } from "../../file/ignore"
 import { Log } from "../../util/log"
 import { QDRANT_CODE_BLOCK_NAMESPACE } from "../constants"
@@ -89,6 +89,20 @@ export interface ExtractSubfolderResult {
   skippedIgnoredFiles: number
   diskBytes: number
 }
+
+export interface AutoSliceSubfolderResult {
+  sliced: boolean
+  reason: "sliced" | "target_exists" | "no_source" | "empty_slice"
+  sourceId?: string
+  sourceName?: string
+  sourceComplete?: boolean
+  extractedFiles: number
+  extractedChunks: number
+  skippedIgnoredFiles: number
+  diskBytes: number
+}
+
+const inFlightAutoSlices = new Map<string, Promise<AutoSliceSubfolderResult>>()
 
 export interface MergeSourceDescriptor {
   id: string
@@ -404,7 +418,7 @@ export async function discoverVectorDatabases(input: {
   }
 
   for (const entry of dirEntries) {
-    if (!entry.isDirectory()) continue
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue
     const dbName = entry.name
     const dbPath = path.join(lancedbDirectory, dbName)
     const hasLance = existsSync(path.join(dbPath, "vector.lance")) || existsSync(path.join(dbPath, "metadata.lance"))
@@ -739,6 +753,10 @@ export async function extractSubfolderDatabase(input: {
   profile: EmbeddingProfile
   applyIgnore?: boolean
   markComplete?: boolean
+  fileExtensions?: readonly string[]
+  skipIfEmpty?: boolean
+  /** Optional root directory for `ignore` ancestor checks (defaults to `workspacePath`). */
+  ancestorRoot?: string
 }): Promise<ExtractSubfolderResult> {
   const {
     sourceDbPath,
@@ -749,36 +767,72 @@ export async function extractSubfolderDatabase(input: {
     profile,
     applyIgnore = true,
     markComplete = false,
+    skipIfEmpty = false,
+    ancestorRoot,
   } = input
   const normalizedSub = normalizeIncludePaths([input.subfolder])?.[0]
   if (!normalizedSub) {
     throw new Error(`Invalid subfolder path: ${input.subfolder}`)
   }
 
+  const normalizedExts = normalizeFileExtensions(input.fileExtensions)
+  const extAllowlist = normalizedExts ? new Set(normalizedExts) : undefined
+
   const unitDir = path.resolve(workspacePath, normalizedSub)
   const targetDbName = computeLanceDBName(unitDir, profile)
   const targetDbPath = path.join(targetLancedbDirectory, targetDbName)
   const targetCachePath = path.join(targetCacheDirectory, computeCacheFilename(unitDir, profile))
-  const ignore = applyIgnore ? await loadIgnore(unitDir, workspacePath) : undefined
+  const ignore = applyIgnore ? await loadIgnore(unitDir, ancestorRoot ?? workspacePath) : undefined
 
   await fs.mkdir(targetLancedbDirectory, { recursive: true })
   await fs.mkdir(targetCacheDirectory, { recursive: true })
-  if (existsSync(targetDbPath)) {
-    await fs.rm(targetDbPath, { recursive: true, force: true })
-  }
+
+  // Stage extraction into a temporary directory and atomically move into targetDbPath on success
+  // so an interrupted slice never leaves a corrupt/partial LanceDB store on disk.
+  const stagingDbPath = path.join(
+    targetLancedbDirectory,
+    `.slice-${targetDbName}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`,
+  )
+  await fs.mkdir(stagingDbPath, { recursive: true })
 
   const lancedb = await loadLanceDB()
   const srcDb = await lancedb.connect(sourceDbPath)
-  const dstDb = await lancedb.connect(targetDbPath)
+  let dstDb: Awaited<ReturnType<typeof lancedb.connect>> | null = null
 
   const prefixPosix = `${normalizedSub}/`
-  const prefixLike = `${escapeSql(prefixPosix.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_"))}%`
+  const prefixWin = `${normalizedSub.replaceAll("/", "\\")}\\`
+  const escapeLike = (p: string) =>
+    `${escapeSql(p.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_"))}%`
+  const prefixLikePosix = escapeLike(prefixPosix)
+  const prefixLikeWin = escapeLike(prefixWin)
+  const whereClause =
+    prefixLikePosix === prefixLikeWin
+      ? `\`filePath\` LIKE '${prefixLikePosix}'`
+      : `(\`filePath\` LIKE '${prefixLikePosix}' OR \`filePath\` LIKE '${prefixLikeWin}')`
+
   let extractedChunks = 0
   const extractedFileSet = new Set<string>()
+  const extractedFileHashes = new Map<string, string>()
   const skippedIgnoredSet = new Set<string>()
 
   try {
-    const srcTable = await srcDb.openTable("vector")
+    const srcTables = await srcDb.tableNames()
+    if (!srcTables.includes("vector")) {
+      if (skipIfEmpty) {
+        await fs.rm(stagingDbPath, { recursive: true, force: true }).catch(() => undefined)
+        return {
+          targetDbName,
+          targetDbPath,
+          targetCachePath,
+          extractedFiles: 0,
+          extractedChunks: 0,
+          skippedIgnoredFiles: 0,
+          diskBytes: 0,
+        }
+      }
+    }
+
+    dstDb = await lancedb.connect(stagingDbPath)
     let dstTable: any = null
     let pending: Array<{
       id: string
@@ -791,7 +845,7 @@ export async function extractSubfolderDatabase(input: {
     }> = []
 
     const flush = async () => {
-      if (pending.length === 0) return
+      if (pending.length === 0 || !dstDb) return
       if (!dstTable) {
         dstTable = await dstDb.createTable("vector", pending)
       } else {
@@ -801,42 +855,72 @@ export async function extractSubfolderDatabase(input: {
       pending = []
     }
 
-    for await (const batch of srcTable.query().where(`\`filePath\` LIKE '${prefixLike}'`)) {
-      const rows = batch.toArray() as Array<Record<string, unknown>>
-      for (const row of rows) {
-        const rawPath = typeof row.filePath === "string" ? toPosix(row.filePath) : ""
-        if (!rawPath.startsWith(prefixPosix)) continue
-        const stripped = rawPath.slice(prefixPosix.length)
-        if (!stripped) continue
+    if (srcTables.includes("vector")) {
+      const srcTable = await srcDb.openTable("vector")
+      for await (const batch of srcTable.query().where(whereClause)) {
+        const rows = batch.toArray() as Array<Record<string, unknown>>
+        for (const row of rows) {
+          const rawPath = typeof row.filePath === "string" ? toPosix(row.filePath) : ""
+          if (!rawPath.startsWith(prefixPosix)) continue
+          const stripped = rawPath.slice(prefixPosix.length)
+          if (!stripped) continue
 
-        if (applyIgnore) {
-          const abs = path.resolve(unitDir, stripped)
-          if (!existsSync(abs) || FileIgnore.match(stripped) || ignore?.ignores(stripped)) {
-            skippedIgnoredSet.add(stripped)
-            continue
+          if (extAllowlist) {
+            const ext = path.extname(stripped).toLowerCase()
+            if (!extAllowlist.has(ext)) {
+              skippedIgnoredSet.add(stripped)
+              continue
+            }
+          }
+
+          if (applyIgnore) {
+            const abs = path.resolve(unitDir, stripped)
+            if (!existsSync(abs) || FileIgnore.match(stripped) || ignore?.ignores(stripped)) {
+              skippedIgnoredSet.add(stripped)
+              continue
+            }
+          }
+
+          const vector = toPlainVector(row.vector)
+          if (vector.length !== profile.dimension) continue
+
+          const fileHash = String(row.fileHash ?? "")
+          extractedFileSet.add(stripped)
+          if (fileHash && !extractedFileHashes.has(stripped)) {
+            extractedFileHashes.set(stripped, fileHash)
+          }
+          pending.push({
+            id: String(row.id),
+            vector,
+            filePath: stripped,
+            fileHash,
+            codeChunk: String(row.codeChunk ?? ""),
+            startLine: Number(row.startLine ?? 0),
+            endLine: Number(row.endLine ?? 0),
+          })
+
+          if (pending.length >= STREAM_WRITE_BATCH_SIZE) {
+            await flush()
           }
         }
+      }
+      await flush()
+    }
 
-        const vector = toPlainVector(row.vector)
-        if (vector.length !== profile.dimension) continue
-
-        extractedFileSet.add(stripped)
-        pending.push({
-          id: String(row.id),
-          vector,
-          filePath: stripped,
-          fileHash: String(row.fileHash ?? ""),
-          codeChunk: String(row.codeChunk ?? ""),
-          startLine: Number(row.startLine ?? 0),
-          endLine: Number(row.endLine ?? 0),
-        })
-
-        if (pending.length >= STREAM_WRITE_BATCH_SIZE) {
-          await flush()
-        }
+    if (extractedChunks === 0 && skipIfEmpty) {
+      await Promise.resolve(dstDb.close()).catch(() => undefined)
+      dstDb = null
+      await fs.rm(stagingDbPath, { recursive: true, force: true }).catch(() => undefined)
+      return {
+        targetDbName,
+        targetDbPath,
+        targetCachePath,
+        extractedFiles: 0,
+        extractedChunks: 0,
+        skippedIgnoredFiles: skippedIgnoredSet.size,
+        diskBytes: 0,
       }
     }
-    await flush()
 
     if (!dstTable) {
       dstTable = await dstDb.createTable("vector", [
@@ -865,17 +949,32 @@ export async function extractSubfolderDatabase(input: {
 
     const now = new Date()
     await dstTable.optimize({ cleanupOlderThan: now, deleteUnverified: false })
+  } catch (err) {
+    await Promise.resolve(dstDb?.close()).catch(() => undefined)
+    dstDb = null
+    await fs.rm(stagingDbPath, { recursive: true, force: true }).catch(() => undefined)
+    throw err
   } finally {
     await Promise.resolve(srcDb.close()).catch(() => undefined)
-    await Promise.resolve(dstDb.close()).catch(() => undefined)
+    if (dstDb) {
+      await Promise.resolve(dstDb.close()).catch(() => undefined)
+    }
   }
+
+  // Atomically replace targetDbPath with the fully written staging directory.
+  if (existsSync(targetDbPath)) {
+    await fs.rm(targetDbPath, { recursive: true, force: true })
+  }
+  await fs.rename(stagingDbPath, targetDbPath)
 
   // Extract matching file hashes into the unit store's cache file so incremental scans skip unchanged files.
   const extractedCache: Record<string, string> = {}
+  let hadSourceCache = false
   if (sourceCachePath && existsSync(sourceCachePath)) {
     try {
       const raw = await fs.readFile(sourceCachePath, "utf-8")
       const srcCache = JSON.parse(raw) as Record<string, string>
+      hadSourceCache = true
       const unitPrefix = `${toPosix(unitDir)}/`
       for (const [key, hash] of Object.entries(srcCache)) {
         const posixKey = toPosix(key)
@@ -888,6 +987,18 @@ export async function extractSubfolderDatabase(input: {
       log.warn("failed to extract cache hashes for subfolder", { sourceCachePath, subfolder: normalizedSub, err })
     }
   }
+
+  // When the source index is complete (or has no separate cache file, e.g. physical snapshot),
+  // backfill any extracted file hashes directly from the vector rows so unchanged files never re-embed.
+  if (markComplete || !hadSourceCache) {
+    for (const [rel, fileHash] of extractedFileHashes.entries()) {
+      const absKey = path.resolve(unitDir, rel)
+      if (!(absKey in extractedCache)) {
+        extractedCache[absKey] = fileHash
+      }
+    }
+  }
+
   const tmpCache = `${targetCachePath}.${process.pid}.${Date.now()}.tmp`
   await fs.writeFile(tmpCache, JSON.stringify(extractedCache), "utf-8")
   await fs.rename(tmpCache, targetCachePath)
@@ -901,6 +1012,209 @@ export async function extractSubfolderDatabase(input: {
     extractedChunks,
     skippedIgnoredFiles: skippedIgnoredSet.size,
     diskBytes,
+  }
+}
+
+function matchesEmbeddingProfile(
+  meta: { provider: EmbedderProvider; modelId: string; dimension: number },
+  profile: EmbeddingProfile,
+): boolean {
+  if (meta.dimension !== profile.dimension) return false
+  if (meta.provider !== profile.provider) return false
+  if (meta.modelId && profile.modelId && meta.modelId !== profile.modelId) return false
+  return true
+}
+
+function resolveUnitCachePath(cacheDirectory: string, unitDir: string, profile: EmbeddingProfile): string | undefined {
+  const profiled = path.join(cacheDirectory, computeCacheFilename(unitDir, profile))
+  if (existsSync(profiled)) return profiled
+  const legacy = path.join(cacheDirectory, computeCacheFilename(unitDir))
+  if (existsSync(legacy)) return legacy
+  return undefined
+}
+
+/**
+ * Automatically slices a subfolder unit database locally from an existing matching-profile
+ * ancestor or whole-workspace LanceDB store so users don't pay or wait to re-embed files
+ * that were already scanned as part of a broader index.
+ *
+ * - Never overwrites an existing non-empty/complete target subfolder database.
+ * - Deduplicates concurrent calls targeting the same subfolder database.
+ * - Checks closest ancestor unit store first (for nested paths like `a/b` when `a` is indexed),
+ *   then whole-workspace unit store, then whole-workspace physical snapshot.
+ */
+export async function tryAutoSliceSubfolderDatabase(input: {
+  workspacePath: string
+  subfolder: string
+  cacheDirectory: string
+  lancedbDirectory: string
+  profile: EmbeddingProfile
+  fileExtensions?: readonly string[]
+}): Promise<AutoSliceSubfolderResult> {
+  const normalizedSub = normalizeIncludePaths([input.subfolder])?.[0]
+  if (!normalizedSub) {
+    return {
+      sliced: false,
+      reason: "no_source",
+      extractedFiles: 0,
+      extractedChunks: 0,
+      skippedIgnoredFiles: 0,
+      diskBytes: 0,
+    }
+  }
+
+  const workspaceRoot = path.resolve(input.workspacePath)
+  const unitDir = path.resolve(workspaceRoot, normalizedSub)
+  const targetDbName = computeLanceDBName(unitDir, input.profile)
+  const targetDbPath = path.join(input.lancedbDirectory, targetDbName)
+
+  const existingTask = inFlightAutoSlices.get(targetDbPath)
+  if (existingTask) return existingTask
+
+  const task = (async (): Promise<AutoSliceSubfolderResult> => {
+    // 1. Do not overwrite an existing populated or complete target subfolder DB.
+    if (existsSync(path.join(targetDbPath, "vector.lance"))) {
+      const targetMeta = await readLanceMetadataAndCounts(targetDbPath).catch(() => null)
+      if (targetMeta && (targetMeta.chunkCount > 0 || targetMeta.complete)) {
+        return {
+          sliced: false,
+          reason: "target_exists",
+          extractedFiles: 0,
+          extractedChunks: 0,
+          skippedIgnoredFiles: 0,
+          diskBytes: 0,
+        }
+      }
+    }
+
+    // 2. Build ordered list of ancestor unit candidates (closest parent -> workspace root),
+    //    followed by any matching whole-workspace physical snapshot.
+    const candidates: Array<{
+      id: string
+      name: string
+      sourceBaseDir: string
+      relativeSlice: string
+      dbPath: string
+      cachePath?: string
+    }> = []
+
+    const segments = normalizedSub.split("/")
+    for (let depth = segments.length - 1; depth >= 1; depth -= 1) {
+      const parentRel = segments.slice(0, depth).join("/")
+      const sliceRel = segments.slice(depth).join("/")
+      const parentDir = path.resolve(workspaceRoot, parentRel)
+      const parentDbName = computeLanceDBName(parentDir, input.profile)
+      candidates.push({
+        id: `unit:${parentDbName}`,
+        name: parentRel,
+        sourceBaseDir: parentDir,
+        relativeSlice: sliceRel,
+        dbPath: path.join(input.lancedbDirectory, parentDbName),
+        cachePath: resolveUnitCachePath(input.cacheDirectory, parentDir, input.profile),
+      })
+    }
+
+    const wholeDbName = computeLanceDBName(workspaceRoot, input.profile)
+    candidates.push({
+      id: `unit:${wholeDbName}`,
+      name: `Whole Workspace (${path.basename(workspaceRoot)})`,
+      sourceBaseDir: workspaceRoot,
+      relativeSlice: normalizedSub,
+      dbPath: path.join(input.lancedbDirectory, wholeDbName),
+      cachePath: resolveUnitCachePath(input.cacheDirectory, workspaceRoot, input.profile),
+    })
+
+    const collections = await readCollections(input.cacheDirectory)
+    for (const col of collections) {
+      if (col.kind !== "physical" || !col.dbName) continue
+      if (path.resolve(col.workspacePath) !== workspaceRoot) continue
+      if (col.includePaths.length !== 0) continue
+      if (!matchesEmbeddingProfile(col, input.profile)) continue
+      const snapCache = path.join(input.cacheDirectory, `merged-cache-${col.id}.json`)
+      candidates.push({
+        id: col.id,
+        name: col.name,
+        sourceBaseDir: workspaceRoot,
+        relativeSlice: normalizedSub,
+        dbPath: path.join(input.lancedbDirectory, col.dbName),
+        cachePath: existsSync(snapCache) ? snapCache : undefined,
+      })
+    }
+
+    // 3. Pick the first matching, populated source DB and slice locally.
+    for (const candidate of candidates) {
+      if (!existsSync(path.join(candidate.dbPath, "vector.lance"))) continue
+      const meta = await readLanceMetadataAndCounts(candidate.dbPath).catch(() => null)
+      if (!meta || meta.chunkCount <= 0) continue
+      if (!matchesEmbeddingProfile(meta, input.profile)) continue
+
+      const extracted = await extractSubfolderDatabase({
+        sourceDbPath: candidate.dbPath,
+        sourceCachePath: candidate.cachePath,
+        workspacePath: candidate.sourceBaseDir,
+        subfolder: candidate.relativeSlice,
+        targetCacheDirectory: input.cacheDirectory,
+        targetLancedbDirectory: input.lancedbDirectory,
+        profile: input.profile,
+        applyIgnore: true,
+        markComplete: meta.complete,
+        fileExtensions: input.fileExtensions,
+        skipIfEmpty: !meta.complete,
+        ancestorRoot: workspaceRoot,
+      })
+
+      if (extracted.extractedChunks === 0 && !meta.complete) {
+        return {
+          sliced: false,
+          reason: "empty_slice",
+          sourceId: candidate.id,
+          sourceName: candidate.name,
+          sourceComplete: false,
+          extractedFiles: 0,
+          extractedChunks: 0,
+          skippedIgnoredFiles: extracted.skippedIgnoredFiles,
+          diskBytes: 0,
+        }
+      }
+
+      log.info("auto-sliced subfolder vector database from existing index", {
+        subfolder: normalizedSub,
+        sourceId: candidate.id,
+        sourceComplete: meta.complete,
+        extractedFiles: extracted.extractedFiles,
+        extractedChunks: extracted.extractedChunks,
+      })
+
+      return {
+        sliced: true,
+        reason: "sliced",
+        sourceId: candidate.id,
+        sourceName: candidate.name,
+        sourceComplete: meta.complete,
+        extractedFiles: extracted.extractedFiles,
+        extractedChunks: extracted.extractedChunks,
+        skippedIgnoredFiles: extracted.skippedIgnoredFiles,
+        diskBytes: extracted.diskBytes,
+      }
+    }
+
+    return {
+      sliced: false,
+      reason: "no_source",
+      extractedFiles: 0,
+      extractedChunks: 0,
+      skippedIgnoredFiles: 0,
+      diskBytes: 0,
+    }
+  })()
+
+  inFlightAutoSlices.set(targetDbPath, task)
+  try {
+    return await task
+  } finally {
+    if (inFlightAutoSlices.get(targetDbPath) === task) {
+      inFlightAutoSlices.delete(targetDbPath)
+    }
   }
 }
 

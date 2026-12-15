@@ -289,7 +289,21 @@ describe("FileWatcher", () => {
     cache.flush = async () => {
       throw new Error("cache flush failed")
     }
-    const watcher = new FileWatcher(root, cache, createEmbedder(), new RetryStore(0))
+    const watcher = new FileWatcher(
+      root,
+      cache,
+      createEmbedder(),
+      new RetryStore(0),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      250,
+    )
     const summary = new Promise<{ batchError?: Error }>((resolve) => {
       watcher.onDidFinishBatchProcessing.on(resolve)
     })

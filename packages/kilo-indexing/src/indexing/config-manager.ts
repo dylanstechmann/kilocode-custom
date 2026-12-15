@@ -5,6 +5,7 @@ import {
   DEFAULT_SEARCH_MIN_SCORE,
   DEFAULT_MAX_SEARCH_RESULTS,
   DEFAULT_SCANNER_CONCURRENCY,
+  DEFAULT_SCANNER_MAX_BATCH_RETRIES,
   DEFAULT_VECTOR_STORE,
   DEFAULT_WATCHER_DEBOUNCE_MS,
   MAX_SCANNER_CONCURRENCY,
@@ -389,8 +390,8 @@ export class CodeIndexConfigManager {
     return this.embeddingBatchSize
   }
 
-  public get currentScannerMaxBatchRetries(): number | undefined {
-    return this.scannerMaxBatchRetries
+  public get currentScannerMaxBatchRetries(): number {
+    return this.scannerMaxBatchRetries ?? DEFAULT_SCANNER_MAX_BATCH_RETRIES
   }
 
   public get currentScannerBatchConcurrency(): number {

@@ -1,4 +1,5 @@
 import z from "zod"
+import { createHash } from "crypto"
 import path from "path"
 import { existsSync, realpathSync, statSync } from "node:fs"
 import { Effect, Schema } from "effect"
@@ -16,6 +17,7 @@ import {
   readCollections,
   removeCollection,
   resolveEmbeddingProfile,
+  tryAutoSliceSubfolderDatabase,
   upsertCollection,
   type EmbedderProvider,
   type IndexingConfigInput,
@@ -28,6 +30,7 @@ import {
 } from "@kilocode/kilo-indexing/engine"
 import { EmbeddingProblem } from "@kilocode/kilo-indexing/embedding-problem"
 import {
+  DEFAULT_MAX_SEARCH_RESULTS,
   normalizeIncludePaths,
   toIndexingConfigInput,
   type IndexingConfig,
@@ -440,7 +443,7 @@ export namespace KiloIndexing {
 
   const MAX_ACTIVE_OVERRIDE_UNITS = 6
   const IDLE_EVICT_MS = 15 * 60_000
-  const DEFAULT_SEARCH_LIMIT = 50
+  const DEFAULT_SEARCH_LIMIT = DEFAULT_MAX_SEARCH_RESULTS
 
   // Pooled registry keyed by canonical storage key = zeroID(unitDir, root, storageIdentity)
   // so tabs targeting the same on-disk store NEVER spawn concurrent workers against the same LanceDB directory.
@@ -1259,6 +1262,48 @@ export namespace KiloIndexing {
     const err = await LanceDBRuntime.ensure(cfgInput.vectorStoreProvider)
       .then(async () => {
         if (hit.disposed) return
+        // Auto-slice subfolder unit locally from an existing matching-profile ancestor/whole-workspace DB
+        // so activating a scoped project index never re-embeds files already scanned in a broader DB.
+        if (hit.relPath && (cfgInput.vectorStoreProvider ?? "lancedb") === "lancedb") {
+          const sliceProfile = resolveEmbeddingProfile(
+            cfgInput.embedderProvider,
+            cfgInput.modelId,
+            cfgInput.modelDimension,
+          )
+          if (sliceProfile) {
+            const lancedbDir = cfgInput.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+            const sliced = await tryAutoSliceSubfolderDatabase({
+              workspacePath: hit.workspaceDir,
+              subfolder: hit.relPath,
+              cacheDirectory: root,
+              lancedbDirectory: lancedbDir,
+              profile: sliceProfile,
+              fileExtensions: cfgInput.fileExtensions,
+            }).catch((sliceErr) => {
+              log.warn("auto-slice check failed; falling back to normal scan", {
+                err: sliceErr,
+                subfolder: hit.relPath,
+              })
+              return null
+            })
+            if (sliced?.sliced) {
+              log.info("auto-sliced subfolder unit from existing index before worker boot", {
+                subfolder: hit.relPath,
+                sourceId: sliced.sourceId,
+                extractedFiles: sliced.extractedFiles,
+                extractedChunks: sliced.extractedChunks,
+              })
+              status({
+                state: "In Progress",
+                message: `Auto-sliced ${sliced.extractedFiles.toLocaleString()} files from "${sliced.sourceName ?? "workspace"}" — verifying...`,
+                processedFiles: sliced.extractedFiles,
+                totalFiles: sliced.extractedFiles,
+                percent: sliced.sourceComplete ? 99 : 0,
+              })
+            }
+          }
+        }
+        if (hit.disposed) return
         const engine = IndexingWorker.create(
           dir,
           root,
@@ -1324,6 +1369,7 @@ export namespace KiloIndexing {
     const overrides: Cache[] = []
     for (const [key, item] of units.entries()) {
       if (item.isDefault || item.isDefaultConfig || keepKeys.has(key)) continue
+      if (item.entry?.current().state === "In Progress") continue
       if (now - item.lastUsedAt > IDLE_EVICT_MS) {
         units.delete(key)
         unlinkUnit(item.workspaceDir, key)
@@ -1551,9 +1597,10 @@ export namespace KiloIndexing {
         resolved: effective.resolved,
         managed: effective.managed,
       })
-      // Key strictly by storage identity (never by isDefaultScope or watcherMode) so two tabs
-      // targeting the same on-disk LanceDB store ALWAYS share one serialized unit worker.
-      const key = zeroID(spec.unitDir, root, storageIdentity)
+      // Key strictly by a hashed storage identity (never raw auth JSON, and never by isDefaultScope or watcherMode)
+      // so two tabs targeting the same on-disk LanceDB store share one serialized worker without leaking credentials.
+      const storageHash = createHash("sha256").update(storageIdentity).digest("hex").slice(0, 16)
+      const key = zeroID(spec.unitDir, root, storageHash)
       return { spec, key }
     })
 
@@ -2160,7 +2207,7 @@ export namespace KiloIndexing {
   }): Promise<{ collection: VectorDatabaseCollection; databases: DatabaseEntry[]; message: string }> {
     const instance = Instance.current
     const workspaceDir = path.resolve(instance.directory)
-    const { root, effective } = await resolveStorageDirs(instance)
+    const { root, lancedbDir, effective } = await resolveStorageDirs(instance)
     const normalizedPaths = normalizeIncludePaths(input.includePaths) ?? []
     const provider: EmbedderProvider = input.provider ?? effective.resolved.embedderProvider
     const modelId = (input.model ?? effective.resolved.modelId ?? "").trim()
@@ -2184,7 +2231,7 @@ export namespace KiloIndexing {
     const name = input.name?.trim() || defaultName
     const now = Date.now()
     const idSeed = JSON.stringify([workspaceDir, normalizedPaths, profile.provider, profile.modelId, profile.dimension, now])
-    const id = `col-${zeroID(idSeed, root).slice(0, 12)}`
+    const id = `col-${createHash("sha256").update(idSeed).digest("hex").slice(0, 12)}`
     const collection: VectorDatabaseCollection = {
       id,
       name,
@@ -2199,6 +2246,32 @@ export namespace KiloIndexing {
       updatedAt: now,
     }
     await upsertCollection(root, collection)
+
+    let slicedFolders = 0
+    let slicedFiles = 0
+    let slicedChunks = 0
+    const sliceSources = new Set<string>()
+    if (normalizedPaths.length > 0 && (effective.resolved.vectorStoreProvider ?? "lancedb") === "lancedb") {
+      for (const relPath of normalizedPaths) {
+        const sliced = await tryAutoSliceSubfolderDatabase({
+          workspacePath: workspaceDir,
+          subfolder: relPath,
+          cacheDirectory: root,
+          lancedbDirectory: lancedbDir,
+          profile,
+          fileExtensions: effective.resolved.fileExtensions,
+        }).catch((err) => {
+          log.warn("auto-slice during createDatabase failed; will fall back to normal indexing", { err, relPath })
+          return null
+        })
+        if (sliced?.sliced) {
+          slicedFolders += 1
+          slicedFiles += sliced.extractedFiles
+          slicedChunks += sliced.extractedChunks
+          if (sliced.sourceName) sliceSources.add(sliced.sourceName)
+        }
+      }
+    }
 
     if (input.startNow !== false) {
       const override: SessionIndexingOverride = {
@@ -2219,10 +2292,19 @@ export namespace KiloIndexing {
     }
 
     const listed = await listDatabases()
+    const sourceLabel = sliceSources.size > 0 ? [...sliceSources].join(", ") : "existing workspace index"
+    let message: string
+    if (slicedFolders > 0 && slicedFolders === normalizedPaths.length) {
+      message = `Created "${name}" — auto-sliced ${slicedFiles.toLocaleString()} files (${slicedChunks.toLocaleString()} chunks) locally from ${sourceLabel} (zero re-embedding).`
+    } else if (slicedFolders > 0) {
+      message = `Created "${name}" — auto-sliced ${slicedFolders}/${normalizedPaths.length} folder(s) (${slicedFiles.toLocaleString()} files, ${slicedChunks.toLocaleString()} chunks) from ${sourceLabel}${input.startNow !== false ? "; indexing remaining folder(s)." : "."}`
+    } else {
+      message = input.startNow !== false ? `Created "${name}" and started indexing.` : `Created "${name}".`
+    }
     return {
       collection,
       databases: listed.databases,
-      message: input.startNow !== false ? `Created "${name}" and started indexing.` : `Created "${name}".`,
+      message,
     }
   }
 

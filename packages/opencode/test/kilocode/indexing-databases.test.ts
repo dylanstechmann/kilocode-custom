@@ -116,6 +116,7 @@ describe("Globe vector database management APIs", () => {
             startNow: false,
           })
           expect(created.collection.kind).toBe("virtual")
+          expect(created.collection.id).toMatch(/^col-[0-9a-f]{12}$/)
           expect(created.collection.includePaths).toEqual(["projA", "projB"])
 
           // Physical merge A + B -> C while keeping A and B intact
@@ -140,5 +141,93 @@ describe("Globe vector database management APIs", () => {
       await fs.rm(path.join(root, computeCacheFilename(projADir, profile)), { force: true }).catch(() => undefined)
       await fs.rm(path.join(root, computeCacheFilename(projBDir, profile)), { force: true }).catch(() => undefined)
     }
-  })
+  }, 30_000)
+
+  test("auto-slices subfolder database locally from Whole Workspace DB during createDatabase without re-embedding", async () => {
+    const lancedbDir = path.join(Global.Path.state, "indexing", `lancedb-slice-${crypto.randomUUID().slice(0, 8)}`)
+    await fs.mkdir(lancedbDir, { recursive: true })
+    await using tmp = await tmpdir({
+      git: true,
+      config: {
+        plugin: ["@kilocode/kilo-indexing"],
+        indexing: {
+          enabled: false,
+          provider: "openai-compatible",
+          model: "Qwen/Qwen3-Embedding-8B",
+          dimension: 4,
+          vectorStore: "lancedb",
+          lancedb: { directory: lancedbDir },
+          "openai-compatible": { baseUrl: "https://api.deepinfra.com/v1/openai", apiKey: "test-key" },
+          fileExtensions: [".py", ".gd"],
+        },
+      },
+      init: async (dir) => {
+        await fs.mkdir(path.join(dir, "AI_Companion"), { recursive: true })
+        await fs.mkdir(path.join(dir, "other"), { recursive: true })
+        await Bun.write(path.join(dir, "AI_Companion", "main.py"), "print('hi')\n")
+        await Bun.write(path.join(dir, "AI_Companion", "dump.json"), "{}\n")
+        await Bun.write(path.join(dir, "other", "other.py"), "x = 1\n")
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmp.path
+
+    const root = path.join(Global.Path.state, "indexing")
+    const profile = { provider: "openai-compatible" as const, modelId: "Qwen/Qwen3-Embedding-8B", dimension: 4 }
+    const subDir = path.join(tmp.path, "AI_Companion")
+
+    // Seed Whole Workspace DB
+    const wsStore = new LanceDBVectorStore(tmp.path, 4, lancedbDir, profile)
+    await wsStore.initialize()
+    await wsStore.upsertPoints([
+      {
+        id: crypto.randomUUID(),
+        vector: [1, 0, 0, 0],
+        payload: { filePath: "AI_Companion/main.py", fileHash: "h-main", codeChunk: "print('hi')", startLine: 1, endLine: 1 },
+      },
+      {
+        id: crypto.randomUUID(),
+        vector: [0, 1, 0, 0],
+        payload: { filePath: "AI_Companion/dump.json", fileHash: "h-dump", codeChunk: "{}", startLine: 1, endLine: 1 },
+      },
+      {
+        id: crypto.randomUUID(),
+        vector: [0, 0, 1, 0],
+        payload: { filePath: "other/other.py", fileHash: "h-other", codeChunk: "x = 1", startLine: 1, endLine: 1 },
+      },
+    ])
+    await wsStore.markIndexingComplete()
+    await wsStore.close()
+
+    try {
+      await provideTestInstance({
+        directory: tmp.path,
+        fn: async () => {
+          const created = await KiloIndexing.createDatabase({
+            name: "AI Companion Scoped",
+            includePaths: ["AI_Companion"],
+            startNow: false,
+          })
+          expect(created.collection.id).toMatch(/^col-[0-9a-f]{12}$/)
+          expect(created.message).toContain("auto-sliced")
+          expect(created.message).toContain("zero re-embedding")
+
+          const unitId = `unit:${computeLanceDBName(subDir, profile)}`
+          const unitEntry = created.databases.find((d) => d.id === unitId)
+          expect(unitEntry?.chunkCount).toBe(1) // dump.json skipped via fileExtensions
+          expect(unitEntry?.fileCount).toBe(1)
+          expect(unitEntry?.complete).toBe(true)
+
+          const colEntry = created.databases.find((d) => d.id === created.collection.id)
+          expect(colEntry?.chunkCount).toBe(1)
+          expect(colEntry?.complete).toBe(true)
+
+          await KiloIndexing.runDatabaseAction({ id: created.collection.id, action: "delete" })
+        },
+      })
+    } finally {
+      await fs.rm(lancedbDir, { recursive: true, force: true }).catch(() => undefined)
+      await fs.rm(path.join(root, computeCacheFilename(tmp.path, profile)), { force: true }).catch(() => undefined)
+      await fs.rm(path.join(root, computeCacheFilename(subDir, profile)), { force: true }).catch(() => undefined)
+    }
+  }, 30_000)
 })

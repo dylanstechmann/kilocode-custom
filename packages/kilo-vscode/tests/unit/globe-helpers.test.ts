@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test"
 import {
   buildOverrideForDatabase,
+  findAutoSlicePreview,
   formatDiskBytes,
   isDatabaseActiveForTab,
   validateMergeSelection,
@@ -110,5 +111,80 @@ describe("Globe Vector Database Manager helpers", () => {
     expect(state.handleMessage({ type: "action", action: "globeButtonClicked" })).toBe(true)
     expect(state.globeOpen()).toBe(false)
     expect(closedCount).toBe(1)
+  })
+
+  it("detects when Create DB can auto-slice locally from an existing Whole Workspace or ancestor DB", () => {
+    const whole = makeDb({
+      id: "unit:ws-1234",
+      name: "Whole Workspace (workspace)",
+      kind: "unit",
+      workspacePath: "/workspace",
+      includePaths: [],
+      provider: "openai-compatible",
+      modelId: "Qwen/Qwen3-Embedding-8B",
+      dimension: 1024,
+      chunkCount: 50000,
+    })
+    const existingProjA = makeDb({
+      id: "unit:projA-1234",
+      name: "projA",
+      kind: "unit",
+      workspacePath: "/workspace/projA",
+      includePaths: ["projA"],
+      provider: "openai-compatible",
+      modelId: "Qwen/Qwen3-Embedding-8B",
+      dimension: 1024,
+      chunkCount: 400,
+    })
+
+    // Sliceable single folder from Whole Workspace
+    const preview = findAutoSlicePreview({
+      databases: [whole, existingProjA],
+      includePaths: ["projB"],
+      provider: "openai-compatible",
+      modelId: "Qwen/Qwen3-Embedding-8B",
+      dimension: 1024,
+    })
+    expect(preview).toEqual({
+      sourceNames: ["Whole Workspace (workspace)"],
+      sliceableCount: 1,
+      alreadyIndexedCount: 0,
+    })
+
+    // Already-indexed folder needs no slicing
+    expect(
+      findAutoSlicePreview({
+        databases: [whole, existingProjA],
+        includePaths: ["projA"],
+        provider: "openai-compatible",
+        modelId: "Qwen/Qwen3-Embedding-8B",
+        dimension: 1024,
+      }),
+    ).toBeNull()
+
+    // Nested folder slices from closest ancestor unit DB first
+    const nested = findAutoSlicePreview({
+      databases: [whole, existingProjA],
+      includePaths: ["projA/sub"],
+      provider: "openai-compatible",
+      modelId: "Qwen/Qwen3-Embedding-8B",
+      dimension: 1024,
+    })
+    expect(nested).toEqual({
+      sourceNames: ["projA"],
+      sliceableCount: 1,
+      alreadyIndexedCount: 0,
+    })
+
+    // Mismatched dimension does not advertise auto-slice
+    expect(
+      findAutoSlicePreview({
+        databases: [whole],
+        includePaths: ["projB"],
+        provider: "openai-compatible",
+        modelId: "Qwen/Qwen3-Embedding-8B",
+        dimension: 4096,
+      }),
+    ).toBeNull()
   })
 })

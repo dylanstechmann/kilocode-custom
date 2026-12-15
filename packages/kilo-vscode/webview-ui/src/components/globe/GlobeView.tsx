@@ -21,6 +21,7 @@ import type {
 } from "../../types/messages"
 import {
   buildOverrideForDatabase,
+  findAutoSlicePreview,
   formatDiskBytes,
   isDatabaseActiveForTab,
   validateMergeSelection,
@@ -74,11 +75,12 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
   const [createWholeWorkspace, setCreateWholeWorkspace] = createSignal(false)
   const [createPaths, setCreatePaths] = createSignal<string[]>([])
   const [customPath, setCustomPath] = createSignal("")
-  const [createProvider, setCreateProvider] = createSignal<IndexingProvider>("openrouter")
+  const [createProvider, setCreateProvider] = createSignal<IndexingProvider>("openai-compatible")
   const [createModel, setCreateModel] = createSignal("")
   const [createDimension, setCreateDimension] = createSignal("")
   const [createWatcherMode, setCreateWatcherMode] = createSignal<IndexingWatcherMode>("live")
   const [createStartNow, setCreateStartNow] = createSignal(true)
+  const [createTouched, setCreateTouched] = createSignal(false)
 
   // Merge panel state
   const [showMerge, setShowMerge] = createSignal(false)
@@ -105,10 +107,33 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
   const seedCreateDefaults = () => {
     const base = tabConfig?.importedBaseConfig().indexing
     if (base?.provider) setCreateProvider(base.provider)
-    if (base?.model) setCreateModel(base.model)
-    if (base?.dimension) setCreateDimension(String(base.dimension))
+    setCreateModel(base?.model ?? "")
+    setCreateDimension(base?.dimension ? String(base.dimension) : "")
     if (base?.watcherMode) setCreateWatcherMode(base.watcherMode)
+    setCreateTouched(false)
   }
+
+  // Keep Create DB defaults aligned when imported base config arrives asynchronously after mount.
+  createEffect(() => {
+    const base = tabConfig?.importedBaseConfig().indexing
+    if (!base || createTouched()) return
+    if (base.provider) setCreateProvider(base.provider)
+    if (base.model !== undefined) setCreateModel(base.model ?? "")
+    if (base.dimension !== undefined) setCreateDimension(base.dimension ? String(base.dimension) : "")
+    if (base.watcherMode) setCreateWatcherMode(base.watcherMode)
+  })
+
+  const createAutoSlicePreview = createMemo(() => {
+    if (createWholeWorkspace()) return null
+    const dimNum = Number(createDimension().trim())
+    return findAutoSlicePreview({
+      databases: databases(),
+      includePaths: createPaths(),
+      provider: createProvider(),
+      modelId: createModel(),
+      dimension: Number.isInteger(dimNum) && dimNum > 0 ? dimNum : undefined,
+    })
+  })
 
   onMount(() => {
     seedCreateDefaults()
@@ -412,7 +437,11 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                   current={PROVIDERS.find((p) => p.value === createProvider())}
                   value={(item) => item.value}
                   label={(item) => item.label}
-                  onSelect={(item) => item && setCreateProvider(item.value)}
+                  onSelect={(item) => {
+                    if (!item) return
+                    setCreateTouched(true)
+                    setCreateProvider(item.value)
+                  }}
                   variant="secondary"
                   size="small"
                 />
@@ -421,16 +450,22 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                 <label class="globe-label">Embedding Model</label>
                 <TextField
                   value={createModel()}
-                  placeholder="e.g. qwen/qwen3-embedding-8b"
-                  onInput={(e: InputEvent) => setCreateModel((e.currentTarget as HTMLInputElement).value)}
+                  placeholder="e.g. Qwen/Qwen3-Embedding-8B"
+                  onInput={(e: InputEvent) => {
+                    setCreateTouched(true)
+                    setCreateModel((e.currentTarget as HTMLInputElement).value)
+                  }}
                 />
               </div>
               <div class="globe-field">
                 <label class="globe-label">Dimension (optional)</label>
                 <TextField
                   value={createDimension()}
-                  placeholder="Auto (e.g. 4096)"
-                  onInput={(e: InputEvent) => setCreateDimension((e.currentTarget as HTMLInputElement).value)}
+                  placeholder="Auto (e.g. 1024)"
+                  onInput={(e: InputEvent) => {
+                    setCreateTouched(true)
+                    setCreateDimension((e.currentTarget as HTMLInputElement).value)
+                  }}
                 />
               </div>
               <div class="globe-field">
@@ -440,12 +475,28 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                   current={WATCHER_MODES.find((w) => w.value === createWatcherMode())}
                   value={(item) => item.value}
                   label={(item) => item.label}
-                  onSelect={(item) => item && setCreateWatcherMode(item.value)}
+                  onSelect={(item) => {
+                    if (!item) return
+                    setCreateTouched(true)
+                    setCreateWatcherMode(item.value)
+                  }}
                   variant="secondary"
                   size="small"
                 />
               </div>
             </div>
+
+            <Show when={createAutoSlicePreview()}>
+              {(preview) => (
+                <div class="globe-banner globe-banner--info" role="status">
+                  <span>
+                    Auto-slice ready: {preview().sliceableCount} selected folder
+                    {preview().sliceableCount === 1 ? "" : "s"} will be copied locally from{" "}
+                    <strong>{preview().sourceNames.join(", ")}</strong> with zero re-embedding.
+                  </span>
+                </div>
+              )}
+            </Show>
 
             <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
               <Switch checked={createStartNow()} onChange={setCreateStartNow}>

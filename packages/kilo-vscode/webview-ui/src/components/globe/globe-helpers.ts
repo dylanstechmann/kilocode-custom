@@ -75,3 +75,81 @@ export function validateMergeSelection(
   }
   return { ok: true }
 }
+
+export interface AutoSlicePreview {
+  sourceNames: string[]
+  sliceableCount: number
+  alreadyIndexedCount: number
+}
+
+/**
+ * Predicts whether creating a scoped subfolder database in Globe will auto-slice
+ * locally from an existing matching-profile Whole Workspace or ancestor database
+ * without re-embedding via the API.
+ */
+export function findAutoSlicePreview(input: {
+  databases: readonly VectorDatabaseEntry[]
+  includePaths: readonly string[]
+  provider: string
+  modelId: string
+  dimension?: number
+}): AutoSlicePreview | null {
+  const paths = normalizeIncludePaths(input.includePaths) ?? []
+  if (paths.length === 0) return null
+
+  const trimmedModel = input.modelId.trim()
+  const matchesProfile = (db: VectorDatabaseEntry): boolean => {
+    if (db.provider !== input.provider) return false
+    if (trimmedModel && db.modelId && db.modelId !== trimmedModel) return false
+    if (input.dimension && input.dimension > 0 && db.dimension > 0 && db.dimension !== input.dimension) return false
+    return true
+  }
+
+  const populatedUnits = input.databases.filter(
+    (db) => db.kind === "unit" && db.chunkCount > 0 && matchesProfile(db),
+  )
+  const populatedWholeSources = input.databases.filter(
+    (db) => db.kind !== "virtual" && db.includePaths.length === 0 && db.chunkCount > 0 && matchesProfile(db),
+  )
+
+  const indexedUnitPaths = new Set<string>()
+  for (const unit of populatedUnits) {
+    if (unit.includePaths.length === 1) indexedUnitPaths.add(unit.includePaths[0]!)
+  }
+
+  let sliceableCount = 0
+  let alreadyIndexedCount = 0
+  const sourceNames = new Set<string>()
+
+  for (const rel of paths) {
+    if (indexedUnitPaths.has(rel)) {
+      alreadyIndexedCount += 1
+      continue
+    }
+    // Check closest ancestor unit first (for nested paths like a/b), then whole-workspace source.
+    const segments = rel.split("/")
+    let matchedSource: VectorDatabaseEntry | undefined
+    for (let depth = segments.length - 1; depth >= 1; depth -= 1) {
+      const ancestor = segments.slice(0, depth).join("/")
+      const ancestorDb = populatedUnits.find((db) => db.includePaths.length === 1 && db.includePaths[0] === ancestor)
+      if (ancestorDb) {
+        matchedSource = ancestorDb
+        break
+      }
+    }
+    if (!matchedSource && populatedWholeSources.length > 0) {
+      matchedSource = populatedWholeSources[0]
+    }
+    if (matchedSource) {
+      sliceableCount += 1
+      sourceNames.add(matchedSource.name)
+    }
+  }
+
+  if (sliceableCount === 0) return null
+  return {
+    sourceNames: [...sourceNames],
+    sliceableCount,
+    alreadyIndexedCount,
+  }
+}

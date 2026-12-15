@@ -13,7 +13,10 @@ import type { EmbedderProvider } from "./indexing/interfaces/manager"
 import { FILE_EXTENSION_PATTERN, normalizeFileExtensions } from "./file-extensions"
 
 export {
+  CODEBASE_INDEX_DEFAULTS,
+  DEFAULT_MAX_SEARCH_RESULTS,
   DEFAULT_SCANNER_CONCURRENCY,
+  DEFAULT_SEARCH_MIN_SCORE,
   DEFAULT_VECTOR_STORE,
   DEFAULT_WATCHER_DEBOUNCE_MS,
   MAX_SCANNER_CONCURRENCY,
@@ -161,8 +164,8 @@ export const IndexingConfig = z
       .min(0)
       .max(1)
       .optional()
-      .describe("Minimum similarity score for search results (default: 0.4)"),
-    searchMaxResults: z.number().int().positive().optional().describe("Maximum number of search results (default: 50)"),
+      .describe("Minimum similarity score for search results (default: 0.35)"),
+    searchMaxResults: z.number().int().positive().optional().describe("Maximum number of search results (default: 30)"),
     embeddingBatchSize: z
       .number()
       .int()
@@ -174,7 +177,7 @@ export const IndexingConfig = z
       .int()
       .positive()
       .optional()
-      .describe("Maximum retry attempts for failed embedding batches (default: 3)"),
+      .describe("Maximum retry attempts for failed embedding batches (default: 5)"),
     scannerBatchConcurrency: z
       .number()
       .int()
@@ -199,7 +202,7 @@ export const IndexingConfig = z
       .max(MAX_WATCHER_DEBOUNCE_MS)
       .nullable()
       .optional()
-      .describe("Debounce delay in milliseconds for incremental file-watcher updates (default: 1500)"),
+      .describe("Debounce delay in milliseconds for incremental file-watcher updates (default: 5000)"),
     watcherMode: z
       .enum(watcherModes)
       .nullable()
@@ -304,16 +307,16 @@ export const IndexingSchema = Schema.Struct({
     }),
   ).annotate({ description: "LanceDB vector store options" }),
   searchMinScore: Schema.optional(Score).annotate({
-    description: "Minimum similarity score for search results (default: 0.4)",
+    description: "Minimum similarity score for search results (default: 0.35)",
   }),
   searchMaxResults: Schema.optional(PositiveInt).annotate({
-    description: "Maximum number of search results (default: 50)",
+    description: "Maximum number of search results (default: 30)",
   }),
   embeddingBatchSize: Schema.optional(PositiveInt).annotate({
     description: "Number of code segments per embedding batch (default: 150)",
   }),
   scannerMaxBatchRetries: Schema.optional(PositiveInt).annotate({
-    description: "Maximum retry attempts for failed embedding batches (default: 3)",
+    description: "Maximum retry attempts for failed embedding batches (default: 5)",
   }),
   scannerBatchConcurrency: Schema.optional(ScannerConcurrency).annotate({
     description: `Maximum concurrent embedding requests during directory scans (default: ${DEFAULT_SCANNER_CONCURRENCY})`,
