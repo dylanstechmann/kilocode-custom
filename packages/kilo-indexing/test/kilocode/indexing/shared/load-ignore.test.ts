@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdir, mkdtemp, rm, writeFile } from "fs/promises"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import fs, { mkdir, mkdtemp, rm, writeFile } from "fs/promises"
 import { tmpdir } from "os"
 import path from "path"
 import { loadIgnore } from "../../../../src/indexing/shared/load-ignore"
@@ -299,5 +299,54 @@ describe("loadIgnore", () => {
     expect(ig.ignores("generated/out.ts")).toBe(true)
     expect(ig.ignores("keep.secret.ts")).toBe(false)
     expect(ig.ignores("src/app.ts")).toBe(false)
+  })
+
+  test("retries transient EIO errors when reading .gitignore", async () => {
+    const ignoreFile = path.join(root, ".gitignore")
+    await writeFile(ignoreFile, "dist/\n.godot/\n")
+
+    const realReadFile = fs.readFile.bind(fs)
+    let attempts = 0
+    const spy = spyOn(fs, "readFile").mockImplementation(((filePath: Parameters<typeof fs.readFile>[0], ...rest: unknown[]) => {
+      if (String(filePath) === ignoreFile && attempts < 2) {
+        attempts += 1
+        const err = Object.assign(new Error(`EIO: i/o error, open '${ignoreFile}'`), { code: "EIO" })
+        return Promise.reject(err)
+      }
+      if (String(filePath) === ignoreFile) attempts += 1
+      return (realReadFile as (...args: unknown[]) => ReturnType<typeof fs.readFile>)(filePath, ...rest)
+    }) as typeof fs.readFile)
+
+    try {
+      const ig = await loadIgnore(root)
+      expect(attempts).toBe(3)
+      expect(ig.ignores("dist/out.ts")).toBe(true)
+      expect(ig.ignores(".godot/cache.bin")).toBe(true)
+      expect(ig.ignores("src/main.ts")).toBe(false)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  test("does not retry permanent permission errors when reading .gitignore", async () => {
+    const ignoreFile = path.join(root, ".gitignore")
+    await writeFile(ignoreFile, "dist/\n")
+
+    let attempts = 0
+    const spy = spyOn(fs, "readFile").mockImplementation(((filePath: Parameters<typeof fs.readFile>[0]) => {
+      if (String(filePath) === ignoreFile) {
+        attempts += 1
+        const err = Object.assign(new Error(`EACCES: permission denied, open '${ignoreFile}'`), { code: "EACCES" })
+        return Promise.reject(err)
+      }
+      return Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" }))
+    }) as typeof fs.readFile)
+
+    try {
+      await expect(loadIgnore(root)).rejects.toThrow("EACCES")
+      expect(attempts).toBe(1)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

@@ -44,6 +44,7 @@ import { sanitizeErrorMessage } from "../shared/validation-helpers"
 import { EmbeddingProblem } from "../shared/embedding-problem"
 import type { IgnoreMatcher } from "../shared/load-ignore"
 import { isBinary } from "../shared/is-binary"
+import { withFsRetry } from "../shared/fs-retry"
 
 const log = Log.create({ service: "file-watcher" })
 
@@ -439,7 +440,7 @@ export class FileWatcher implements IFileWatcher {
         if (children.length || !this.shouldIndex(event.path)) events.delete(event.path)
         continue
       }
-      const info = await stat(event.path).catch((err: NodeJS.ErrnoException) => {
+      const info = await withFsRetry(() => stat(event.path)).catch((err: NodeJS.ErrnoException) => {
         if (err.code === "ENOENT" || err.code === "ENOTDIR") return
         throw err
       })
@@ -449,16 +450,18 @@ export class FileWatcher implements IFileWatcher {
       }
       events.delete(event.path)
       if (!this.shouldIndex(event.path, true)) continue
-      const files = await glob("**/*", {
-        cwd: event.path,
-        absolute: true,
-        nodir: true,
-        dot: true,
-        ignore: {
-          ignored: (entry) => !this.shouldIndex(entry.fullpath(), entry.isDirectory()),
-          childrenIgnored: (entry) => !this.shouldIndex(entry.fullpath(), true),
-        },
-      })
+      const files = await withFsRetry(() =>
+        glob("**/*", {
+          cwd: event.path,
+          absolute: true,
+          nodir: true,
+          dot: true,
+          ignore: {
+            ignored: (entry) => !this.shouldIndex(entry.fullpath(), entry.isDirectory()),
+            childrenIgnored: (entry) => !this.shouldIndex(entry.fullpath(), true),
+          },
+        }),
+      )
       const current = new Set(files)
       for (const file of known) {
         if (file.startsWith(event.path + path.sep) && !current.has(file)) {
@@ -749,7 +752,7 @@ export class FileWatcher implements IFileWatcher {
       }
 
       const cached = this.cacheManager.getHash(event.path)
-      const hash = await readFile(event.path, "utf-8")
+      const hash = await withFsRetry(() => readFile(event.path, "utf-8"))
         .then((content) => createHash("sha256").update(content).digest("hex"))
         .catch(() => undefined)
       if (cached && hash === cached) {
@@ -899,7 +902,7 @@ export class FileWatcher implements IFileWatcher {
       }
 
       // Check file size
-      const fileStat = await stat(filePath)
+      const fileStat = await withFsRetry(() => stat(filePath))
       if (fileStat.size > MAX_FILE_SIZE_BYTES) {
         return {
           path: filePath,
@@ -909,7 +912,7 @@ export class FileWatcher implements IFileWatcher {
       }
 
       // Read file content
-      const bytes = await readFile(filePath)
+      const bytes = await withFsRetry(() => readFile(filePath))
       if (isBinary(bytes)) {
         this.cacheManager.deleteHash(filePath)
         return {

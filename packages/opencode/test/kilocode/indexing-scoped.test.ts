@@ -523,4 +523,95 @@ describe("Design 2 pooled subfolder & per-tab scoped indexing", () => {
       },
     })
   })
+
+  test("automatically retries transient EIO initialization failures and recovers to Complete", async () => {
+    let attempts = 0
+    IndexingWorker.override(() => ({
+      async init() {
+        attempts += 1
+        if (attempts === 1) {
+          throw new Error("EIO: i/o error, open '/workspace/projA/.gitignore'")
+        }
+        return { state: "Complete", message: "Indexed", processedFiles: 4, totalFiles: 4, percent: 100 }
+      },
+      async search() {
+        return []
+      },
+      async dispose() {},
+    }))
+
+    await using tmp = await tmpdir({
+      git: true,
+      config: baseCfg,
+      init: async (dir) => {
+        await fs.mkdir(path.join(dir, "projA"), { recursive: true })
+        await Bun.write(path.join(dir, "projA", "a.ts"), "export const a = 1\n")
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmp.path
+
+    await provideTestInstance({
+      directory: tmp.path,
+      fn: async () => {
+        const deadline = performance.now() + 4_000
+        let finalStatus = await KiloIndexing.current(undefined, { includePaths: ["projA"] } as never)
+        while (finalStatus.state !== "Complete" && performance.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25))
+          finalStatus = await KiloIndexing.current(undefined, { includePaths: ["projA"] } as never)
+        }
+        expect(attempts).toBe(2)
+        expect(finalStatus.state).toBe("Complete")
+      },
+    })
+  })
+
+  test("rescan reboots a unit whose initial boot failed instead of returning the stale error", async () => {
+    let attempts = 0
+    IndexingWorker.override(() => ({
+      async init() {
+        attempts += 1
+        if (attempts === 1) {
+          throw new Error("temporary embedder outage")
+        }
+        return { state: "Complete", message: "Indexed", processedFiles: 3, totalFiles: 3, percent: 100 }
+      },
+      async search() {
+        return []
+      },
+      async rescan() {
+        return { state: "Complete", message: "Rescanned", processedFiles: 3, totalFiles: 3, percent: 100 }
+      },
+      async dispose() {},
+    }))
+
+    await using tmp = await tmpdir({
+      git: true,
+      config: baseCfg,
+      init: async (dir) => {
+        await fs.mkdir(path.join(dir, "projA"), { recursive: true })
+        await Bun.write(path.join(dir, "projA", "a.ts"), "export const a = 1\n")
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmp.path
+
+    await provideTestInstance({
+      directory: tmp.path,
+      fn: async () => {
+        const deadline = performance.now() + 2_000
+        let status = await KiloIndexing.current(undefined, { includePaths: ["projA"] } as never)
+        while (status.state !== "Error" && performance.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10))
+          status = await KiloIndexing.current(undefined, { includePaths: ["projA"] } as never)
+        }
+        expect(status.state).toBe("Error")
+        expect(attempts).toBe(1)
+
+        const recovered = await KiloIndexing.rescan(undefined, { includePaths: ["projA"] } as never)
+        expect(attempts).toBe(2)
+        expect(recovered.state).toBe("Complete")
+        const after = await KiloIndexing.current(undefined, { includePaths: ["projA"] } as never)
+        expect(after.state).toBe("Complete")
+      },
+    })
+  })
 })

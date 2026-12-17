@@ -12,6 +12,7 @@ import {
   compactVectorDatabase,
   deleteVectorDatabaseFiles,
   discoverVectorDatabases,
+  isTransientFsError,
   mergeVectorDatabases,
   pruneVectorDatabase,
   readCollections,
@@ -85,6 +86,8 @@ const ACCOUNT_CHECK_MS = 1_000
 const CATALOG_TIMEOUT_MS = 10_000
 const EMBEDDING_PREPARATION_TIMEOUT_MS = 25_000
 const EMBEDDING_REQUEST_TIMEOUT_MS = 600_000
+const TRANSIENT_INIT_RETRY_MAX_ATTEMPTS = 3
+const TRANSIENT_INIT_RETRY_BASE_MS = 500
 
 function accountProblem(err: unknown) {
   if (err instanceof EmbeddingProblem) return err
@@ -430,6 +433,7 @@ export namespace KiloIndexing {
     entry?: Entry
     disposed?: boolean
     controller: AbortController
+    retryTimer?: ReturnType<typeof setTimeout>
     managed?: {
       revision?: string
       attempt: number
@@ -941,7 +945,12 @@ export namespace KiloIndexing {
       warnings: () => [],
       scope() {},
       publish,
-      rescan: async () => current(),
+      rescan: async () => {
+        if (!hit.disposed && (current().state === "Error" || hit.retryTimer)) {
+          return rebootUnit(hit, 0)
+        }
+        return current()
+      },
       async dispose() {},
     }
   }
@@ -986,6 +995,18 @@ export namespace KiloIndexing {
       if (!allowed(realpathSync.native(dir))) return track(hit, await inert(hit, () => unsafeRoot()))
     } catch (err) {
       log.warn("indexing directory resolution failed", { err, workspacePath: dir })
+      if (isTransientFsError(err) && attempt < TRANSIENT_INIT_RETRY_MAX_ATTEMPTS) {
+        const retrying: Status = {
+          state: "In Progress",
+          message: "Temporary filesystem I/O error while initializing; retrying...",
+          processedFiles: 0,
+          totalFiles: 0,
+          percent: 0,
+        }
+        const entry = track(hit, await inert(hit, () => retrying))
+        scheduleTransientInitRetry(hit, attempt, err)
+        return entry
+      }
       return track(hit, await inert(hit, () => failed(err)))
     }
     const effective = await resolveEffectiveConfig(
@@ -1233,10 +1254,16 @@ export namespace KiloIndexing {
       scope: (workspaceID) => workspaces.add(workspaceID),
       publish: () => report(),
       async rescan() {
-        if (disposed || !base.engine?.rescan) return current()
-        const next = await base.engine.rescan()
-        if (!hit.managed?.problem) status(next)
-        return next
+        if (disposed) return current()
+        if (base.engine?.rescan) {
+          const next = await base.engine.rescan()
+          if (!hit.managed?.problem) status(next)
+          return next
+        }
+        if (current().state === "Error" || hit.retryTimer) {
+          return rebootUnit(hit, 0)
+        }
+        return current()
       },
       async dispose() {
         if (disposed) return
@@ -1343,6 +1370,19 @@ export namespace KiloIndexing {
         log.warn("failed to dispose failed project indexing worker", { err: disposeErr, workspacePath: dir })
       })
       base.engine = undefined
+      if (isTransientFsError(err) && attempt < TRANSIENT_INIT_RETRY_MAX_ATTEMPTS) {
+        const retrying: Status = {
+          state: "In Progress",
+          message: "Temporary filesystem I/O error while initializing; retrying...",
+          processedFiles: 0,
+          totalFiles: 0,
+          percent: 0,
+        }
+        status(retrying)
+        await report(retrying)
+        scheduleTransientInitRetry(hit, attempt, err)
+        return base
+      }
       const next = failed(err)
       status(next)
       log.error("project indexing initialization failed", {
@@ -1363,10 +1403,66 @@ export namespace KiloIndexing {
     return base
   }
 
+  function specFromCache(hit: Cache): UnitSpec {
+    return {
+      key: hit.key,
+      workspaceDir: hit.workspaceDir,
+      unitDir: hit.unitDir,
+      relPath: hit.relPath,
+      ancestorRoot: hit.ancestorRoot,
+      baseline: hit.baseline,
+      isDefault: hit.isDefault,
+      isDefaultConfig: hit.isDefaultConfig,
+      watcherMode: hit.watcherMode,
+      sessionOverride: hit.sessionOverride,
+      openRouterProviderSort: hit.openRouterProviderSort,
+      fingerprint: hit.fingerprint ?? "",
+    }
+  }
+
+  async function rebootUnit(hit: Cache, attempt = 0): Promise<Status> {
+    if (hit.disposed || units.get(hit.key) !== hit) {
+      const live = units.get(hit.key)
+      return live?.entry?.current() ?? hit.entry?.current() ?? disabledIndexingStatus()
+    }
+    const replacement = startUnit(specFromCache(hit), hit.instance, attempt, retire(hit))
+    const entry = await replacement.promise
+    entry.scope(WorkspaceContext.workspaceID)
+    await entry.publish()
+    return entry.current()
+  }
+
+  function scheduleTransientInitRetry(hit: Cache, attempt: number, err: unknown) {
+    if (hit.disposed || units.get(hit.key) !== hit) return
+    const delay = TRANSIENT_INIT_RETRY_BASE_MS * 3 ** attempt
+    log.warn("transient filesystem error during indexing init; scheduling retry", {
+      err,
+      workspacePath: hit.unitDir,
+      attempt: attempt + 1,
+      maxAttempts: TRANSIENT_INIT_RETRY_MAX_ATTEMPTS,
+      delayMs: delay,
+    })
+    clearTimeout(hit.retryTimer)
+    hit.retryTimer = setTimeout(
+      Instance.bind(async () => {
+        hit.retryTimer = undefined
+        if (hit.disposed || units.get(hit.key) !== hit) return
+        const replacement = startUnit(specFromCache(hit), hit.instance, attempt + 1, retire(hit))
+        await replacement.promise
+          .then((entry) => entry.publish())
+          .catch((retryErr) => log.error("failed to retry project indexing initialization", { err: retryErr }))
+      }),
+      delay,
+    )
+    hit.retryTimer.unref?.()
+  }
+
   function retire(hit: Cache) {
     hit.disposed = true
     hit.controller.abort()
     clearTimeout(hit.managed?.timer)
+    clearTimeout(hit.retryTimer)
+    hit.retryTimer = undefined
     return hit.entry?.dispose()
   }
 
@@ -1444,20 +1540,7 @@ export namespace KiloIndexing {
           return
         }
         const replacement = startUnit(
-          {
-            key: hit.key,
-            workspaceDir: hit.workspaceDir,
-            unitDir: hit.unitDir,
-            relPath: hit.relPath,
-            ancestorRoot: hit.ancestorRoot,
-            baseline: hit.baseline,
-            isDefault: hit.isDefault,
-            isDefaultConfig: hit.isDefaultConfig,
-            watcherMode: hit.watcherMode,
-            sessionOverride: hit.sessionOverride,
-            openRouterProviderSort: hit.openRouterProviderSort,
-            fingerprint: hit.fingerprint ?? "",
-          },
+          specFromCache(hit),
           hit.instance,
           changed ? 0 : Math.min(managed.attempt + 1, 5),
           retire(hit),
@@ -2413,6 +2496,10 @@ export namespace KiloIndexing {
           message = `Started rescan for "${target.name}".`
         } else {
           for (const item of caches) {
+            if (item.entry && !item.entry.engine && (item.entry.current().state === "Error" || item.retryTimer)) {
+              void rebootUnit(item, 0).catch((err) => log.error("failed to restart database indexing", { err, id: target.id }))
+              continue
+            }
             void item.promise.catch((err) => log.error("failed to start database indexing", { err, id: target.id }))
           }
           message = `Started indexing "${target.name}".`

@@ -37,6 +37,7 @@ import { EmbeddingProblem } from "../shared/embedding-problem"
 import type { IndexingTelemetryMeta, IndexingTelemetryMode, IndexingTelemetryReporter } from "../interfaces/telemetry"
 import type { IgnoreMatcher } from "../shared/load-ignore"
 import { isBinary } from "../shared/is-binary"
+import { withFsRetry } from "../shared/fs-retry"
 import { ScanScheduler, type ScanTicket } from "../shared/worker-scheduler"
 
 const log = Log.create({ service: "indexing-scanner" })
@@ -202,18 +203,20 @@ export class DirectoryScanner implements IDirectoryScanner {
     log.info("starting directory scan", { workspacePath: scanWorkspace })
 
     // Get all files recursively, filtering out ignored directories via glob
-    const allPaths = await glob("**/*", {
-      cwd: directoryPath,
-      absolute: true,
-      nodir: true,
-      dot: false,
-      ignore: FileIgnore.globs(),
-      // Keep ignore matching case-sensitive on every platform. FileIgnore.match()
-      // compares path segments exactly, so the macOS/Windows nocase default would
-      // prune valid sources (e.g. src/Build/Main.ts) that match() keeps.
-      nocase: false,
-      maxDepth: Infinity,
-    })
+    const allPaths = await withFsRetry(() =>
+      glob("**/*", {
+        cwd: directoryPath,
+        absolute: true,
+        nodir: true,
+        dot: false,
+        ignore: FileIgnore.globs(),
+        // Keep ignore matching case-sensitive on every platform. FileIgnore.match()
+        // compares path segments exactly, so the macOS/Windows nocase default would
+        // prune valid sources (e.g. src/Build/Main.ts) that match() keeps.
+        nocase: false,
+        maxDepth: Infinity,
+      }),
+    )
 
     // Filter by supported extensions, ignore patterns, and excluded directories
     const supportedPaths = allPaths.filter((filePath) => {
@@ -373,7 +376,7 @@ export class DirectoryScanner implements IDirectoryScanner {
 
         try {
           // Check file size
-          const stats = await stat(filePath)
+          const stats = await withFsRetry(() => stat(filePath))
           if (this._cancelled) {
             return
           }
@@ -384,7 +387,7 @@ export class DirectoryScanner implements IDirectoryScanner {
           }
 
           // Read file content using fs/promises
-          const bytes = await readFile(filePath)
+          const bytes = await withFsRetry(() => readFile(filePath))
           if (isBinary(bytes)) {
             skippedCount++
             return

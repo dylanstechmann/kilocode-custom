@@ -31,6 +31,7 @@ export {
   type VectorDatabaseKind,
 } from "./vector-store/database-manager"
 export { resolveEmbeddingProfile, getEmbeddingProfileKey, type EmbeddingProfile } from "./embedding-profile"
+export { isTransientFsError, withFsRetry } from "./shared/fs-retry"
 export { Emitter, type Disposable } from "./runtime"
 
 export type { ICodeIndexManager, IndexProgressUpdate, EmbedderProvider } from "./interfaces/manager"

@@ -1,8 +1,13 @@
 import fs from "fs/promises"
 import { glob } from "glob"
 import ignore, { type Ignore } from "ignore"
+import pLimit from "p-limit"
 import path from "path"
 import { FileIgnore } from "../../file/ignore"
+import { withFsRetry } from "./fs-retry"
+import { ScanScheduler } from "./worker-scheduler"
+
+const IGNORE_READ_CONCURRENCY = 8
 
 const files = [".gitignore", ".kilocodeignore"] as const
 const order = new Map(files.map((name, index) => [name, index]))
@@ -51,7 +56,7 @@ function relative(root: string, filePath: string): string | undefined {
 }
 
 async function read(filePath: string): Promise<string | undefined> {
-  return fs.readFile(filePath, "utf8").catch((err) => {
+  return withFsRetry(() => fs.readFile(filePath, "utf8")).catch((err) => {
     if (notFound(err)) {
       return undefined
     }
@@ -281,40 +286,49 @@ async function readAncestorEntries(ancestorRoot: string, relFromAncestor: string
 
 export async function loadIgnore(root: string, ancestorRoot?: string): Promise<IgnoreMatcher> {
   const relFromAncestor = ancestorRoot ? relative(ancestorRoot, root) : undefined
-  const paths = await glob("**/{.gitignore,.kilocodeignore}", {
-    cwd: root,
-    absolute: true,
-    nodir: true,
-    dot: true,
-    ignore: discovery(),
-    maxDepth: Infinity,
+  // Pace ignore-file discovery and reads across simultaneously booting folder units
+  // so multi-folder tabs do not stampede bind mounts (e.g. WSL2/Docker 9p) into EIO.
+  const entries = await ScanScheduler.fsWalk(async () => {
+    const paths = await withFsRetry(() =>
+      glob("**/{.gitignore,.kilocodeignore}", {
+        cwd: root,
+        absolute: true,
+        nodir: true,
+        dot: true,
+        ignore: discovery(),
+        maxDepth: Infinity,
+      }),
+    )
+
+    const readLimit = pLimit(IGNORE_READ_CONCURRENCY)
+    return Promise.all(
+      paths.map((filePath) =>
+        readLimit(async () => {
+          const rel = relative(root, filePath)
+          if (!rel) {
+            return
+          }
+          if (FileIgnore.match(rel)) {
+            return
+          }
+
+          const dir = toPosix(path.dirname(rel))
+          const name = path.basename(rel)
+          if (!order.has(name as (typeof files)[number])) {
+            return
+          }
+
+          const txt = await read(filePath)
+
+          return {
+            dir: dir === "." ? "" : dir,
+            name,
+            txt,
+          }
+        }),
+      ),
+    )
   })
-
-  const entries = await Promise.all(
-    paths.map(async (filePath) => {
-      const rel = relative(root, filePath)
-      if (!rel) {
-        return
-      }
-      if (FileIgnore.match(rel)) {
-        return
-      }
-
-      const dir = toPosix(path.dirname(rel))
-      const name = path.basename(rel)
-      if (!order.has(name as (typeof files)[number])) {
-        return
-      }
-
-      const txt = await read(filePath)
-
-      return {
-        dir: dir === "." ? "" : dir,
-        name,
-        txt,
-      }
-    }),
-  )
 
   const sorted = entries
     .filter((entry): entry is Entry => Boolean(entry))

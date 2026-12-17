@@ -1,6 +1,7 @@
 import { readFile } from "fs/promises"
 import path from "path"
 import ignore, { type Ignore } from "ignore"
+import { withFsRetry } from "../indexing/shared/fs-retry"
 
 const names = [".gitignore", ".kilocodeignore"] as const
 
@@ -11,7 +12,7 @@ const names = [".gitignore", ".kilocodeignore"] as const
 export async function loadRootIgnore(root: string): Promise<Ignore> {
   const matcher = ignore()
   for (const name of names) {
-    const text = await readFile(path.join(root, name), "utf8").catch(() => undefined)
+    const text = await withFsRetry(() => readFile(path.join(root, name), "utf8")).catch(() => undefined)
     if (text?.trim()) matcher.add(text)
   }
   return matcher

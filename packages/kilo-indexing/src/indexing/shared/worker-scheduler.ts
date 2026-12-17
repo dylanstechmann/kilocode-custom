@@ -9,6 +9,7 @@ import pLimit from "p-limit"
  * Limits here are module-level, so they apply per worker thread (one module instance per worker).
  */
 export const MAX_CONCURRENT_SCANS = 2
+export const MAX_CONCURRENT_FS_WALKS = 2
 export const GLOBAL_PARSE_CONCURRENCY = 8
 export const GLOBAL_EMBEDDING_CONCURRENCY = 24
 
@@ -18,6 +19,7 @@ type Waiter = {
   notify?: (ahead: number) => void
 }
 
+const fsWalkLimit = pLimit(MAX_CONCURRENT_FS_WALKS)
 const parseLimit = pLimit(GLOBAL_PARSE_CONCURRENCY)
 const embeddingLimit = pLimit(GLOBAL_EMBEDDING_CONCURRENCY)
 const waiting: Waiter[] = []
@@ -80,6 +82,10 @@ export const ScanScheduler = {
         notifyQueue()
       },
     }
+  },
+
+  fsWalk<T>(task: () => Promise<T>): Promise<T> {
+    return fsWalkLimit(task)
   },
 
   parse<T>(task: () => Promise<T>): Promise<T> {

@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { ScanScheduler, MAX_CONCURRENT_SCANS, type ScanTicket } from "../../../src/indexing/shared/worker-scheduler"
+import {
+  ScanScheduler,
+  MAX_CONCURRENT_SCANS,
+  MAX_CONCURRENT_FS_WALKS,
+  type ScanTicket,
+} from "../../../src/indexing/shared/worker-scheduler"
 
 const tickets: ScanTicket[] = []
 const releases: Array<() => void> = []
@@ -77,5 +82,22 @@ describe("ScanScheduler", () => {
     expect(results.reduce((sum, value) => sum + value, 0)).toBe(40)
     expect(peak).toBeLessThanOrEqual(8)
     expect(await ScanScheduler.embed(async () => "ok")).toBe("ok")
+  })
+
+  test("fsWalk limiter paces concurrent filesystem walks across initializing units", async () => {
+    let running = 0
+    let peak = 0
+    const work = () =>
+      ScanScheduler.fsWalk(async () => {
+        running += 1
+        peak = Math.max(peak, running)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        running -= 1
+        return 1
+      })
+    const results = await Promise.all(Array.from({ length: 12 }, work))
+    expect(results.reduce((sum, value) => sum + value, 0)).toBe(12)
+    expect(MAX_CONCURRENT_FS_WALKS).toBe(2)
+    expect(peak).toBeLessThanOrEqual(MAX_CONCURRENT_FS_WALKS)
   })
 })
