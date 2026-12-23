@@ -78,3 +78,7 @@ packages/app/.artifacts/
 packages/opencode/.artifacts/
 /out/
 **/allure-results/
+
+# Local custom extension backup artifacts (uploaded as release assets)
+/custom-kilo-code-*.vsix
+/custom-kilo-code-*.vsix.sha256

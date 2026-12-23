@@ -1,0 +1,14 @@
+{
+  "sourceBranch": "custom/dev-build",
+  "sourceCommit": "7c60b98bd0f8032c7509af539b520d979e512810",
+  "extensionBaseVersion": "7.8.44",
+  "installedBuildIdentity": "7.8.44-snapshot+7c60b98bd0.dylan-stechmann",
+  "credentialsIncluded": false,
+  "credentialPlaceholderPrefix": "REPLACE_WITH_",
+  "settingsExcluded": [
+    "authentication databases and application credential stores",
+    "session history and conversation transcripts",
+    "Agent Manager UI state",
+    "old configuration backup files"
+  ]
+}

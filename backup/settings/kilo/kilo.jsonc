@@ -1,0 +1,631 @@
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  "reasoning_display": "preview",
+  "terminal_command_display": "collapsed",
+  "code_edit_display": "collapsed",
+  "mcp_tool_display": "collapsed",
+  "experimental": {
+    "code_mode": true,
+    "openTelemetry": false,
+    "batch_tool": true,
+    "continue_loop_on_deny": true
+  },
+  "mcp": {
+    "blender": {
+      "type": "local",
+      "command": [
+        "/home/vscode/.local/bin/mcp-for-blender"
+      ],
+      "environment": {
+        "BLENDER_HOST": "192.168.65.254",
+        "BLENDER_PORT": "9876",
+        "DISABLE_TELEMETRY": "true"
+      },
+      "enabled": true,
+      "timeout": 30000
+    },
+    "machine-cad": {
+      "type": "local",
+      "command": [
+        "/home/vscode/.local/share/machine-cad-venv/bin/python",
+        "-m",
+        "machine_cad.mcp_server"
+      ],
+      "environment": {
+        "PYTHONPATH": "/workspace/machine-cad-agent/src",
+        "MACHINE_CAD_ROOT": "/workspace/machine-cad-agent",
+        "MUJOCO_GL": "osmesa",
+        "PYTHONDONTWRITEBYTECODE": "1"
+      },
+      "enabled": true,
+      "timeout": 120000
+    },
+    "playwright": {
+      "type": "local",
+      "command": [
+        "npx",
+        "--yes",
+        "@playwright/mcp@0.0.83",
+        "--headless",
+        "--no-sandbox",
+        "--executable-path",
+        "/home/vscode/.cache/ms-playwright/chromium_headless_shell-1247/chrome-headless-shell-linux64/chrome-headless-shell",
+        "--isolated",
+        "--block-service-workers",
+        "--output-dir",
+        "/tmp/kilo-playwright"
+      ],
+      "environment": {},
+      "enabled": true,
+      "timeout": 60000
+    },
+    "context7": {
+      "type": "local",
+      "command": [
+        "npx",
+        "-y",
+        "@upstash/context7-mcp"
+      ],
+      "environment": {},
+      "enabled": true,
+      "timeout": 30000
+    },
+    "exa": {
+      "type": "remote",
+      "url": "https://mcp.exa.ai/mcp",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_EXA_API_KEY"
+      },
+      "enabled": true,
+      "timeout": 30000
+    },
+    "jina": {
+      "type": "remote",
+      "url": "https://mcp.jina.ai/v1?exclude_tools=primer,search_jina_blog,deduplicate_strings,search_ssrn",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_JINA_API_KEY"
+      },
+      "enabled": true,
+      "timeout": 30000
+    },
+    "brave-search": {
+      "type": "local",
+      "command": [
+        "npx",
+        "-y",
+        "@brave/brave-search-mcp-server"
+      ],
+      "environment": {
+        "BRAVE_API_KEY": "REPLACE_WITH_BRAVE_SEARCH_API_KEY"
+      },
+      "enabled": true,
+      "timeout": 30000
+    },
+    "brave-answers": {
+      "type": "local",
+      "command": [
+        "npx",
+        "-y",
+        "@brave/brave-search-mcp-server"
+      ],
+      "environment": {
+        "BRAVE_API_KEY": "REPLACE_WITH_BRAVE_ANSWERS_API_KEY"
+      },
+      "enabled": true,
+      "timeout": 300000
+    },
+    "firecrawl": {
+      "type": "local",
+      "command": [
+        "npx",
+        "-y",
+        "firecrawl-mcp"
+      ],
+      "environment": {
+        "FIRECRAWL_API_KEY": "REPLACE_WITH_FIRECRAWL_API_KEY"
+      },
+      "enabled": true,
+      "timeout": 30000
+    },
+    "web": {
+      "type": "local",
+      "command": [
+        "python3",
+        "/workspace/.agent-tools/mcp/web_mcp.py"
+      ],
+      "environment": {},
+      "enabled": true,
+      "timeout": 30000
+    },
+    "fal": {
+      "type": "remote",
+      "url": "https://mcp.fal.ai/mcp-relay",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_FAL_API_KEY"
+      },
+      "enabled": true,
+      "timeout": 300000
+    },
+    "github": {
+      "type": "local",
+      "command": [
+        "/workspace/agent-toolbox/mcp/gh_mcp.sh"
+      ],
+      "environment": {},
+      "enabled": false,
+      "timeout": 180000
+    },
+    "colab": {
+      "type": "local",
+      "command": [
+        "/usr/bin/python3",
+        "/workspace/.agent-tools/mcp/colab_mcp.py"
+      ],
+      "environment": {},
+      "enabled": true,
+      "timeout": 3600000
+    }
+  },
+  "web_search": true,
+  "username": "kilo",
+  "indexing": {
+    "enabled": false,
+    "provider": "openai-compatible",
+    "openrouter": {
+      "apiKey": "REPLACE_WITH_OPENROUTER_API_KEY"
+    },
+    "openai-compatible": {
+      "baseUrl": "https://api.deepinfra.com/v1/openai",
+      "apiKey": "REPLACE_WITH_DEEPINFRA_API_KEY"
+    },
+    "model": "Qwen/Qwen3-Embedding-8B",
+    "dimension": 1024,
+    "fileExtensions": [
+      ".bash",
+      ".c",
+      ".cjs",
+      ".cpp",
+      ".css",
+      ".gd",
+      ".h",
+      ".hpp",
+      ".html",
+      ".js",
+      ".jsx",
+      ".m",
+      ".md",
+      ".mjs",
+      ".ps1",
+      ".py",
+      ".scad",
+      ".sdf",
+      ".sh",
+      ".sql",
+      ".toml",
+      ".ts",
+      ".tsx",
+      ".xml",
+      ".yaml",
+      ".yml"
+    ],
+    "searchMinScore": 0.35,
+    "searchMaxResults": 30,
+    "embeddingBatchSize": 150,
+    "scannerBatchConcurrency": 20,
+    "scannerMaxBatchRetries": 5,
+    "watcherDebounceMs": 5000
+  },
+  "compaction": {
+    "threshold_percent": 30
+  },
+  "model": "refuseless_openai_compatible/kimi-k3.1-pro-abliterated",
+  "agent": {
+    "orchestrator": {},
+    "compaction": {}
+  },
+  "permission": {
+    "bash": "allow",
+    "browser_open": "allow",
+    "doom_loop": "allow",
+    "external_directory": {
+      "/home/vscode/.gemini/antigravity/brain/6fbb6831-af0f-4cea-9af8-ac019341c260/*": "allow"
+    }
+  },
+  "remote_control": true,
+  "share": "auto",
+  "subagent_variant_overrides": {
+    "cline-pass/cline-pass/kimi-k3": "high",
+    "cline-pass/cline-pass/qwen3.8-max": "xhigh",
+    "moonshotai/kimi-k3.1-pro": "high",
+    "kilo/moonshotai/kimi-k3.1-pro": "max",
+    "openrouter/google/gemini-4-argon": "medium",
+    "novita-ai/deepseek/deepseek-v4-pro": "max",
+    "openrouter/google/gemini-4-carbon": "high",
+    "openrouter/google/gemini-4-hydrogen": "xhigh",
+    "openrouter/z-ai/glm-5.3": "high",
+    "fireworks-ai/accounts/fireworks/models/kimi-k3p1-pro": "medium",
+    "openrouter/moonshotai/kimi-k3.1-pro": "high",
+    "prime/moonshotai/kimi-k3.1-pro": "high",
+    "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b": "high",
+    "wandb/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B": "high",
+    "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017": "max",
+    "prime/google/gemini-4-carbon": "high",
+    "prime/google/gemini-4-neon": "xhigh",
+    "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash": "max",
+    "google/gemini-4-neon": "high",
+    "openrouter/deepseek/deepseek-v4.1-flash": "high",
+    "openrouter/minimax/minimax-m4": "max",
+    "cline-pass/cline-pass/kimi-k3.1-pro": "max",
+    "venice/minimax-m4": "max",
+    "venice/deepseek-v4-1-flash-1017-uncensored": "max",
+    "open_uncensored/kimi-k3.1-pro-uncensored": "medium",
+    "nvidia/moonshotai/kimi-k3.1-pro": "max",
+    "refuseless/deepseek-v4.1-flash-abliterated": "max",
+    "refuseless_openai_compatible/deepseek-v4.1-flash-abliterated": "max",
+    "refuseless_openai_compatible/deepseek-v4.1-flash-abliterated-fast": "max",
+    "refuseless_openai_compatible/kimi-k3.1-pro-abliterated": "high"
+  },
+  "disabled_providers": [],
+  "provider": {
+    "open_uncensored": {
+      "name": "OpenUncensored",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "https://api.openuncensored.com/v1"
+      },
+      "models": {
+        "abliterated-large-flash": {
+          "name": "abliterated-large-flash",
+          "reasoning": true
+        },
+        "abliterated-large-v2": {
+          "name": "abliterated-large-v2",
+          "reasoning": true
+        },
+        "abliterated-model": {
+          "name": "abliterated-model",
+          "reasoning": true
+        },
+        "aion-labs-aion-3-0": {
+          "name": "aion-labs-aion-3-0",
+          "reasoning": true
+        },
+        "aion-labs-aion-3-0-mini": {
+          "name": "aion-labs-aion-3-0-mini",
+          "reasoning": true
+        },
+        "aion-labs-aion-3-5": {
+          "name": "aion-labs-aion-3-5",
+          "reasoning": true
+        },
+        "aion-labs-aion-3-5-mini": {
+          "name": "aion-labs-aion-3-5-mini",
+          "reasoning": true
+        },
+        "aion-rp-llama-3.1-8b": {
+          "name": "aion-rp-llama-3.1-8b",
+          "reasoning": true
+        },
+        "cyberheabsy": {
+          "name": "cyberheabsy",
+          "reasoning": true
+        },
+        "cydonia-24b-v4.1": {
+          "name": "cydonia-24b-v4.1",
+          "reasoning": true
+        },
+        "deepseek-r1-distill-qwen-32b-abliterated": {
+          "name": "deepseek-r1-distill-qwen-32b-abliterated",
+          "reasoning": true
+        },
+        "deepseek-v4-pro-qwen3.5-9b-uncensored-heretic": {
+          "name": "deepseek-v4-pro-qwen3.5-9b-uncensored-heretic",
+          "reasoning": true
+        },
+        "deepseek-v4.1-flash-0910-uncensored": {
+          "name": "deepseek-v4.1-flash-0910-uncensored",
+          "reasoning": true
+        },
+        "deepseek-v4.1-flash-0910-uncensored-thinking": {
+          "name": "deepseek-v4.1-flash-0910-uncensored-thinking",
+          "reasoning": true
+        },
+        "deepseek-v4.1-flash-1017-heretic": {
+          "name": "deepseek-v4.1-flash-1017-heretic",
+          "reasoning": true
+        },
+        "deepseek-v4.1-flash-1017-heretic-thinking": {
+          "name": "deepseek-v4.1-flash-1017-heretic-thinking",
+          "reasoning": true
+        },
+        "deepseek-v4.1-flash-1017-uncensored": {
+          "name": "deepseek-v4.1-flash-1017-uncensored",
+          "reasoning": true
+        },
+        "deepseek-v4.1-flash-1017-uncensored-thinking": {
+          "name": "deepseek-v4.1-flash-1017-uncensored-thinking",
+          "reasoning": true
+        },
+        "deepseek-v4.1-flash-uncensored": {
+          "name": "deepseek-v4.1-flash-uncensored",
+          "reasoning": true
+        },
+        "deepseek-v4.1-flash-uncensored-thinking": {
+          "name": "deepseek-v4.1-flash-uncensored-thinking",
+          "reasoning": true
+        },
+        "ergo-uncensored": {
+          "name": "ergo-uncensored",
+          "reasoning": true
+        },
+        "gemma-4-26b-a4b-it-chimeraxheretic": {
+          "name": "gemma-4-26b-a4b-it-chimeraxheretic",
+          "reasoning": true
+        },
+        "gemma-4-26b-a4b-uncensored": {
+          "name": "gemma-4-26b-a4b-uncensored",
+          "reasoning": true
+        },
+        "gemma-4-31b-cognitive-unshackled": {
+          "name": "gemma-4-31b-cognitive-unshackled",
+          "reasoning": true
+        },
+        "gemma-4-31b-gembrain-uncensored-heretic": {
+          "name": "gemma-4-31b-gembrain-uncensored-heretic",
+          "reasoning": true
+        },
+        "gemma-4-31b-sdft-heretic-rp": {
+          "name": "gemma-4-31b-sdft-heretic-rp",
+          "reasoning": true
+        },
+        "gemma-4-uncensored": {
+          "name": "gemma-4-uncensored",
+          "reasoning": true
+        },
+        "glm-4.6-derestricted-v5": {
+          "name": "glm-4.6-derestricted-v5",
+          "reasoning": true
+        },
+        "glm-5.3-flash-apex-abliterated": {
+          "name": "glm-5.3-flash-apex-abliterated",
+          "reasoning": true
+        },
+        "glm-5.3-flash-uncensored": {
+          "name": "glm-5.3-flash-uncensored",
+          "reasoning": true
+        },
+        "glm-5.3-uncensored": {
+          "name": "glm-5.3-uncensored",
+          "reasoning": true
+        },
+        "grayline-qwen3-8b": {
+          "name": "grayline-qwen3-8b",
+          "reasoning": true
+        },
+        "hermes-4-405b": {
+          "name": "hermes-4-405b",
+          "reasoning": true
+        },
+        "hy4-uncensored": {
+          "name": "hy4-uncensored",
+          "reasoning": true
+        },
+        "inkling-2-mini-uncensored": {
+          "name": "inkling-2-mini-uncensored",
+          "reasoning": true
+        },
+        "inkling-2-small-uncensored": {
+          "name": "inkling-2-small-uncensored",
+          "reasoning": true
+        },
+        "kimi-k3.1-pro-uncensored": {
+          "name": "kimi-k3.1-pro-uncensored",
+          "reasoning": true
+        },
+        "l3-lunaris-8b": {
+          "name": "l3-lunaris-8b",
+          "reasoning": true
+        },
+        "l3.1-euryale-70b": {
+          "name": "l3.1-euryale-70b",
+          "reasoning": true
+        },
+        "ling-3.1-flash-uncensored": {
+          "name": "ling-3.1-flash-uncensored",
+          "reasoning": true
+        },
+        "magnum-v4-72b": {
+          "name": "magnum-v4-72b",
+          "reasoning": true
+        },
+        "meta-llama-3-70b-instruct-abliterated-v3.5": {
+          "name": "meta-llama-3-70b-instruct-abliterated-v3.5",
+          "reasoning": true
+        },
+        "mimo-v2.6-flash-abliterated": {
+          "name": "mimo-v2.6-flash-abliterated",
+          "reasoning": true
+        },
+        "mimo-v2.6-flash-uncensored": {
+          "name": "mimo-v2.6-flash-uncensored",
+          "reasoning": true
+        },
+        "mimo-v2.6-flash-uncensored-thinking": {
+          "name": "mimo-v2.6-flash-uncensored-thinking",
+          "reasoning": true
+        },
+        "mythomax-l2-13b": {
+          "name": "mythomax-l2-13b",
+          "reasoning": true
+        },
+        "neuraldaredevil-8b-abliterated": {
+          "name": "neuraldaredevil-8b-abliterated",
+          "reasoning": true
+        },
+        "olafangensan-glm-4.7-flash-heretic": {
+          "name": "olafangensan-glm-4.7-flash-heretic",
+          "reasoning": true
+        },
+        "qwen3.5-27b-blossom-v6.4-derestricted": {
+          "name": "qwen3.5-27b-blossom-v6.4-derestricted",
+          "reasoning": true
+        },
+        "qwen3.5-27b-bluestar-v3-derestricted": {
+          "name": "qwen3.5-27b-bluestar-v3-derestricted",
+          "reasoning": true
+        },
+        "qwen3.6-35b-a3b-uncensored": {
+          "name": "qwen3.6-35b-a3b-uncensored",
+          "reasoning": true
+        },
+        "qwen3.8-27b-uncensored": {
+          "name": "qwen3.8-27b-uncensored",
+          "reasoning": true
+        },
+        "qwen3.8-27b-uncensored-fast": {
+          "name": "qwen3.8-27b-uncensored-fast",
+          "reasoning": true
+        },
+        "qwen3.8-27b-uncensored-thinking": {
+          "name": "qwen3.8-27b-uncensored-thinking",
+          "reasoning": true
+        },
+        "qwen4-35b-a3b-uncensored": {
+          "name": "qwen4-35b-a3b-uncensored",
+          "reasoning": true
+        },
+        "qwen4-35b-a3b-uncensored-thinking": {
+          "name": "qwen4-35b-a3b-uncensored-thinking",
+          "reasoning": true
+        },
+        "remm-slerp-l2-13b": {
+          "name": "remm-slerp-l2-13b",
+          "reasoning": true
+        },
+        "skyfall-36b-v2": {
+          "name": "skyfall-36b-v2",
+          "reasoning": true
+        },
+        "unslopnemo-12b": {
+          "name": "unslopnemo-12b",
+          "reasoning": true
+        },
+        "venice-uncensored": {
+          "name": "venice-uncensored",
+          "reasoning": true
+        },
+        "venice-uncensored-role-play": {
+          "name": "venice-uncensored-role-play",
+          "reasoning": true
+        },
+        "weaver": {
+          "name": "weaver",
+          "reasoning": true
+        }
+      }
+    },
+    "refuseless_openai_compatible": {
+      "name": "refuselessOpenAIcompatible",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "https://api.refuseless.com/v1"
+      },
+      "models": {
+        "deepseek-v4.1-flash-abliterated": {
+          "name": "deepseek-v4.1-flash-abliterated",
+          "reasoning": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ]
+          }
+        },
+        "deepseek-v4.1-flash-abliterated-fast": {
+          "name": "deepseek-v4.1-flash-abliterated-fast",
+          "reasoning": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ]
+          }
+        },
+        "deepseek-v4.1-flash-fast": {
+          "name": "deepseek-v4.1-flash-fast",
+          "reasoning": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ]
+          }
+        },
+        "ergo-1.0": {
+          "name": "ergo-1.0",
+          "reasoning": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ]
+          }
+        },
+        "glm-5.3-abliterated": {
+          "name": "glm-5.3-abliterated",
+          "reasoning": true
+        },
+        "glm-5.3-flash-abliterated": {
+          "name": "glm-5.3-flash-abliterated",
+          "reasoning": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ]
+          }
+        },
+        "kimi-k3.1-pro": {
+          "name": "kimi-k3.1-pro",
+          "reasoning": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ]
+          }
+        },
+        "kimi-k3.1-pro-abliterated": {
+          "name": "kimi-k3.1-pro-abliterated",
+          "reasoning": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ]
+          }
+        },
+        "minimax-m3.1-flash": {
+          "name": "minimax-m3.1-flash",
+          "reasoning": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ]
+          }
+        },
+        "qwen4-35b-abliterated": {
+          "name": "qwen4-35b-abliterated",
+          "reasoning": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

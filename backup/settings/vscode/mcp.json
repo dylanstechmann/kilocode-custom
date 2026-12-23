@@ -1,0 +1,56 @@
+{
+  "servers": {
+    "github": {
+      "type": "stdio",
+      "command": "/workspace/agent-toolbox/mcp/gh_mcp.sh",
+      "args": [],
+      "env": {}
+    },
+    "context7": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp"],
+      "env": {}
+    },
+    "playwright": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "--yes",
+        "@playwright/mcp@latest",
+        "--headless",
+        "--no-sandbox",
+        "--isolated"
+      ],
+      "env": {}
+    },
+    "blender": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["mcp-for-blender"],
+      "env": {
+        "BLENDER_HOST": "192.168.65.254",
+        "BLENDER_PORT": "9876",
+        "DISABLE_TELEMETRY": "true"
+      }
+    },
+    "scholar": {
+      "type": "stdio",
+      "command": "sh",
+      "args": [
+        "${workspaceFolder}/agent-toolbox/mcp/launch.sh",
+        "scholar_mcp.py"
+      ],
+      "env": {}
+    },
+    "web": {
+      "type": "stdio",
+      "command": "sh",
+      "args": [
+        "${workspaceFolder}/agent-toolbox/mcp/launch.sh",
+        "web_mcp.py"
+      ],
+      "env": {}
+    }
+  }
+}

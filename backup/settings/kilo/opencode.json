@@ -1,0 +1,7 @@
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  "plugin": [
+    "opencode-models-discovery",
+    "git:github.com/Kilo-Org/kilo-marketplace-test-plugin"
+  ]
+}
