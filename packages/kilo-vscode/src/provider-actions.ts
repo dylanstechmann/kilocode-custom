@@ -76,15 +76,23 @@ export async function fetchProviderData(client: KiloClient, dir: string) {
   const storedKeys: Record<string, StoredProviderKey> = {}
   const all = response.all.map((item) => {
     const raw = item as Record<string, unknown>
+    const options = record(raw.options) ? raw.options : undefined
+    const baseURL = options && typeof options.baseURL === "string" ? options.baseURL : undefined
     if (typeof raw.id === "string" && typeof raw.key === "string" && raw.key) {
       authStates[raw.id] = "api"
       // Retain the key on the extension side so model fetches for an existing
       // provider can authenticate without the webview ever seeing the secret
       // (#10139). Only providers with a configured baseURL are retained — the
       // fetch handler requires a URL match before applying a stored key.
-      const options = record(raw.options) ? raw.options : undefined
-      const baseURL = options && typeof options.baseURL === "string" ? options.baseURL : undefined
       if (baseURL) storedKeys[raw.id] = { key: raw.key, baseURL }
+    } else if (
+      typeof raw.id === "string" &&
+      baseURL &&
+      options &&
+      typeof options.apiKey === "string" &&
+      options.apiKey.trim()
+    ) {
+      storedKeys[raw.id] = { key: options.apiKey.trim(), baseURL }
     }
     if (!("key" in raw)) return item
     const next = { ...raw }
@@ -156,6 +164,7 @@ export async function fetchCustomModels(
   options: () => Parameters<typeof fetchOpenAIModels>[0] & {
     providerID: unknown
     storedKeys: Record<string, StoredProviderKey>
+    hydrateStoredKeys?: () => Promise<Record<string, StoredProviderKey>>
   },
 ) {
   const unavailable = () => new FetchModelsError(byokUnavailable)
@@ -165,7 +174,12 @@ export async function fetchCustomModels(
   const error = byokError(status)
   if (error) throw new FetchModelsError(error)
   const opts = options()
-  const key = opts.apiKey ?? resolveStoredKey(opts.storedKeys, opts.providerID, opts.baseURL)
+  let key = opts.apiKey ?? resolveStoredKey(opts.storedKeys, opts.providerID, opts.baseURL)
+  if (!key && !opts.apiKey && typeof opts.providerID === "string" && opts.providerID && opts.hydrateStoredKeys) {
+    const hydrated = await opts.hydrateStoredKeys().catch(() => ({}))
+    if (!current()) throw unavailable()
+    key = resolveStoredKey(hydrated, opts.providerID, opts.baseURL)
+  }
   const models = await fetchOpenAIModels({ baseURL: opts.baseURL, apiKey: key, headers: opts.headers })
   if (!current()) throw unavailable()
   return models

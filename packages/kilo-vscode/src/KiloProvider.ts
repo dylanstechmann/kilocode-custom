@@ -3831,6 +3831,12 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         apiKey: typeof msg.apiKey === "string" ? msg.apiKey : undefined,
         providerID: msg.providerID,
         storedKeys: this.storedProviderKeys,
+        hydrateStoredKeys: async () => {
+          if (!client) return {}
+          const { storedKeys } = await fetchProviderData(client, dir)
+          if (current()) this.storedProviderKeys = { ...this.storedProviderKeys, ...storedKeys }
+          return storedKeys
+        },
         headers: msg.headers && typeof msg.headers === "object" ? (msg.headers as Record<string, string>) : undefined,
       }))
       this.postMessage({ type: "customProviderModelsFetched", requestId: rid, models })

@@ -26,6 +26,20 @@ const ModelModalitiesSchema = z.object({
 
 export type ModelModalities = z.infer<typeof ModelModalitiesSchema>
 
+const ModelLimitSchema = z
+  .object({
+    context: z.number().int().positive().optional(),
+    input: z.number().int().positive().optional(),
+    output: z.number().int().positive().optional(),
+  })
+  .strict()
+  .refine(
+    (value) => value.context !== undefined || value.input !== undefined || value.output !== undefined,
+    "At least one token limit must be specified",
+  )
+
+export type ModelLimit = z.infer<typeof ModelLimitSchema>
+
 export const CustomProviderConfigSchema = z
   .object({
     npm: z.enum(CUSTOM_PROVIDER_PACKAGES).default(CUSTOM_PROVIDER_PACKAGE),
@@ -51,6 +65,7 @@ export const CustomProviderConfigSchema = z
             name: z.string().trim().min(1).max(200),
             reasoning: z.boolean().optional(),
             modalities: ModelModalitiesSchema.optional(),
+            limit: ModelLimitSchema.optional(),
             variants: z.record(z.string().trim().min(1), VariantConfigSchema).optional(),
           })
           .strict(),
@@ -69,7 +84,13 @@ export type SanitizedProviderConfig = {
   }
   models: Record<
     string,
-    { name: string; reasoning?: true; modalities?: ModelModalities; variants?: Record<string, VariantConfig> }
+    {
+      name: string
+      reasoning?: true
+      modalities?: ModelModalities
+      limit?: ModelLimit
+      variants?: Record<string, VariantConfig>
+    }
   >
 }
 
@@ -142,6 +163,7 @@ export function normalizeCustomProviderConfig(
           name: model.name.trim(),
           ...(model.reasoning ? { reasoning: true as const } : {}),
           ...(model.modalities ? { modalities: model.modalities } : {}),
+          ...(model.limit ? { limit: model.limit } : {}),
           ...(model.variants && Object.keys(model.variants).length > 0 ? { variants: model.variants } : {}),
         },
       ]),
@@ -161,6 +183,7 @@ export function sanitizeCustomProviderConfig(provider: unknown): { value: Saniti
 
 type AnyRecord = Record<string, unknown>
 type VariantPatch = Partial<{ [Key in keyof VariantConfig]: VariantConfig[Key] | null }>
+type LimitPatch = Partial<{ [Key in keyof ModelLimit]: ModelLimit[Key] | null }>
 type ProviderPatch = Omit<SanitizedProviderConfig, "models"> & {
   models: Record<
     string,
@@ -168,6 +191,7 @@ type ProviderPatch = Omit<SanitizedProviderConfig, "models"> & {
       name: string
       reasoning?: true | null
       modalities?: ModelModalities | null
+      limit?: ModelLimit | LimitPatch | null
       variants?: Record<string, VariantConfig | VariantPatch | null>
     }
   >
@@ -175,6 +199,43 @@ type ProviderPatch = Omit<SanitizedProviderConfig, "models"> & {
 
 function isRecord(v: unknown): v is AnyRecord {
   return !!v && typeof v === "object" && !Array.isArray(v)
+}
+
+function patchModelVariants(
+  oldModel: AnyRecord,
+  newVariantsRaw: Record<string, VariantConfig | VariantPatch | null> | undefined,
+): Record<string, VariantConfig | VariantPatch | null> | undefined {
+  const oldVariants = isRecord(oldModel.variants) ? oldModel.variants : {}
+  const newVariants = isRecord(newVariantsRaw) ? newVariantsRaw : {}
+  const changes: Record<string, VariantPatch | null> = {}
+  for (const [name, oldVariant] of Object.entries(oldVariants)) {
+    if (!(name in newVariants)) {
+      changes[name] = null
+      continue
+    }
+    const newVariant = newVariants[name]
+    if (!isRecord(oldVariant) || !isRecord(newVariant)) continue
+    const removed = Object.keys(oldVariant).filter((key) => !(key in newVariant))
+    if (removed.length === 0) continue
+    const nulls = Object.fromEntries(removed.map((key) => [key, null]))
+    changes[name] = { ...newVariant, ...nulls } as VariantPatch
+  }
+  return Object.keys(changes).length > 0 ? { ...newVariants, ...changes } : newVariantsRaw
+}
+
+function patchModelLimit(
+  oldLimit: unknown,
+  newLimit: ModelLimit | LimitPatch | null | undefined,
+): ModelLimit | LimitPatch | null | undefined {
+  if (oldLimit !== undefined && newLimit === undefined) return null
+  if (!isRecord(oldLimit) || !isRecord(newLimit)) return newLimit
+  const removed: LimitPatch = {}
+  for (const field of ["context", "output"] as const) {
+    if (oldLimit[field] !== undefined && newLimit[field] === undefined) {
+      removed[field] = null
+    }
+  }
+  return Object.keys(removed).length > 0 ? { ...newLimit, ...removed } : newLimit
 }
 
 /**
@@ -197,27 +258,14 @@ export function withCustomProviderDeletions(existing: unknown, next: SanitizedPr
     const oldModel = oldModels[id]
     const newModel = patched[id]
     if (!isRecord(oldModel) || !isRecord(newModel)) continue
-    const oldVariants = isRecord(oldModel.variants) ? oldModel.variants : {}
-    const newVariants = isRecord(newModel.variants) ? newModel.variants : {}
-    const changes: Record<string, VariantPatch | null> = {}
-    for (const [name, oldVariant] of Object.entries(oldVariants)) {
-      if (!(name in newVariants)) {
-        changes[name] = null
-        continue
-      }
-      const newVariant = newVariants[name]
-      if (!isRecord(oldVariant) || !isRecord(newVariant)) continue
-      const removed = Object.keys(oldVariant).filter((key) => !(key in newVariant))
-      if (removed.length === 0) continue
-      const nulls = Object.fromEntries(removed.map((key) => [key, null]))
-      changes[name] = { ...newVariant, ...nulls } as VariantPatch
-    }
-    const variants = Object.keys(changes).length > 0 ? { ...newVariants, ...changes } : newModel.variants
+    const variants = patchModelVariants(oldModel, newModel.variants)
+    const limitPatch = patchModelLimit(oldModel.limit, newModel.limit)
     patched[id] = {
       ...newModel,
       ...(variants ? { variants } : {}),
       ...(oldModel.reasoning !== undefined && newModel.reasoning === undefined ? { reasoning: null } : {}),
       ...(oldModel.modalities !== undefined && newModel.modalities === undefined ? { modalities: null } : {}),
+      ...(limitPatch !== undefined ? { limit: limitPatch } : {}),
     }
   }
 

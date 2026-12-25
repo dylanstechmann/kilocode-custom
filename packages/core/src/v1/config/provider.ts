@@ -134,20 +134,24 @@ export const Model = Schema.Struct({
     }),
   ),
   limit: Schema.optional(
-    Schema.Struct({
-      context: Schema.Finite,
-      input: Schema.optional(Schema.Finite),
-      output: Schema.Finite,
-    }),
-  ),
+    Schema.NullOr(
+      Schema.Struct({
+        context: Schema.optional(Schema.NullOr(Schema.Finite)),
+        input: Schema.optional(Schema.NullOr(Schema.Finite)),
+        output: Schema.optional(Schema.NullOr(Schema.Finite)),
+      }),
+    ),
+  ), // kilocode_change - allow partial limits and null sentinels for custom providers
   modalities: Schema.optional(
-    Schema.Struct({
-      input: Schema.optional(Schema.mutable(Schema.Array(Schema.Literals(["text", "audio", "image", "video", "pdf"])))),
-      output: Schema.optional(
-        Schema.mutable(Schema.Array(Schema.Literals(["text", "audio", "image", "video", "pdf"]))),
-      ),
-    }),
-  ),
+    Schema.NullOr(
+      Schema.Struct({
+        input: Schema.optional(Schema.mutable(Schema.Array(Schema.Literals(["text", "audio", "image", "video", "pdf"])))),
+        output: Schema.optional(
+          Schema.mutable(Schema.Array(Schema.Literals(["text", "audio", "image", "video", "pdf"]))),
+        ),
+      }),
+    ),
+  ), // kilocode_change - allow null sentinel so removed modalities can be deleted via stripNulls on save
   experimental: Schema.optional(Schema.Boolean),
   status: Schema.optional(ModelStatus),
   provider: Schema.optional(

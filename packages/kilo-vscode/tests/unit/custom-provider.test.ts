@@ -224,6 +224,57 @@ describe("sanitizeCustomProviderConfig", () => {
     })
   })
 
+  it("preserves full and partial custom model token limits", () => {
+    const result = sanitizeCustomProviderConfig({
+      name: "Fetched Provider",
+      options: { baseURL: "https://example.com/v1" },
+      models: {
+        "glm-5.4-abliterated": {
+          name: "glm-5.4-abliterated",
+          limit: { context: 1048576, output: 131072 },
+        },
+        "context-only-model": {
+          name: "Context Only",
+          limit: { context: 1000000 },
+        },
+      },
+    })
+
+    expect(result).toEqual({
+      value: {
+        npm: "@ai-sdk/openai-compatible",
+        name: "Fetched Provider",
+        options: { baseURL: "https://example.com/v1" },
+        models: {
+          "glm-5.4-abliterated": {
+            name: "glm-5.4-abliterated",
+            limit: { context: 1048576, output: 131072 },
+          },
+          "context-only-model": {
+            name: "Context Only",
+            limit: { context: 1000000 },
+          },
+        },
+      },
+    })
+  })
+
+  it("rejects empty or non-positive model token limits", () => {
+    const empty = sanitizeCustomProviderConfig({
+      name: "Bad Limit",
+      options: { baseURL: "https://example.com/v1" },
+      models: { "model-1": { name: "Model One", limit: {} } },
+    })
+    expect("error" in empty).toBe(true)
+
+    const zero = sanitizeCustomProviderConfig({
+      name: "Bad Limit",
+      options: { baseURL: "https://example.com/v1" },
+      models: { "model-1": { name: "Model One", limit: { context: 0 } } },
+    })
+    expect("error" in zero).toBe(true)
+  })
+
   it("rejects unknown fields", () => {
     const result = sanitizeCustomProviderConfig({
       name: "Bad Provider",
@@ -316,5 +367,25 @@ describe("withCustomProviderDeletions", () => {
     const result = withCustomProviderDeletions(existing, baseNext)
     const models = result.models as Record<string, unknown>
     expect(models.gone).toBeNull()
+  })
+
+  it("emits null sentinels when model token limits are cleared or narrowed", () => {
+    const existing = {
+      models: {
+        keep: { name: "Keep", limit: { context: 1048576, output: 131072 } },
+        cleared: { name: "Cleared", limit: { context: 128000, output: 16384 } },
+      },
+    }
+    const next = {
+      ...baseNext,
+      models: {
+        keep: { name: "Keep", limit: { context: 1048576 } },
+        cleared: { name: "Cleared" },
+      },
+    } as typeof baseNext
+    const result = withCustomProviderDeletions(existing, next)
+    const models = result.models as Record<string, { limit?: unknown }>
+    expect(models.keep.limit).toEqual({ context: 1048576, output: null })
+    expect(models.cleared.limit).toBeNull()
   })
 })

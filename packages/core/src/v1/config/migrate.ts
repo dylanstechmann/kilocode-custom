@@ -295,11 +295,14 @@ function migrateModel(info: typeof ConfigProviderV1.Model.Type, packageName?: st
     // kilocode_change end
     cost: costs,
     disabled: info.status === "deprecated" ? true : undefined,
-    limit: info.limit && {
-      context: int(info.limit.context),
-      input: info.limit.input === undefined ? undefined : int(info.limit.input),
-      output: int(info.limit.output),
-    },
+    limit:
+      info.limit == null
+        ? undefined
+        : {
+            context: info.limit.context == null ? undefined : int(info.limit.context),
+            input: info.limit.input == null ? undefined : int(info.limit.input),
+            output: info.limit.output == null ? undefined : int(info.limit.output),
+          },
   }
 }
 

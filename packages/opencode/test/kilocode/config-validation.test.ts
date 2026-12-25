@@ -232,4 +232,38 @@ probe
       }),
     { git: true },
   )
+
+  test("validates custom provider models with partial token limits and null deletion sentinels", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const filepath = path.join(tmp.path, "kilo.json")
+    await Filesystem.write(
+      filepath,
+      JSON.stringify({
+        provider: {
+          custom_openai: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Custom OpenAI",
+            options: { baseURL: "https://example.com/v1" },
+            models: {
+              "context-only": {
+                name: "Context Only",
+                limit: { context: 1000000 },
+              },
+              "cleared-limit": {
+                name: "Cleared Limit",
+                limit: null,
+                modalities: null,
+              },
+            },
+          },
+        },
+      }),
+    )
+
+    const result = await provideTestInstance({
+      directory: tmp.path,
+      fn: () => check(filepath),
+    })
+    expect(result).toContain("validated successfully")
+  })
 })

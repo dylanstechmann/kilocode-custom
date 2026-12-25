@@ -61,6 +61,49 @@ describe("fetchCustomModels", () => {
       await server.stop(true)
     }
   })
+
+  it("hydrates stored provider keys on demand when the cached map is empty", async () => {
+    const requests: string[] = []
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/permission/policy") {
+          return Response.json({ status: "personal" } satisfies PermissionManagedState)
+        }
+        requests.push(req.headers.get("Authorization") ?? "")
+        return Response.json({
+          data: [{ id: "glm-5.4-abliterated", context_length: 1048576, max_output_tokens: 131072 }],
+        })
+      },
+    })
+    const client = createKiloClient({ baseUrl: server.url.origin })
+    let hydrated = 0
+    try {
+      const models = await fetchCustomModels(
+        client,
+        "/project",
+        () => true,
+        () => ({
+          baseURL: server.url.origin,
+          apiKey: undefined,
+          providerID: "refuseless_openai_compatible",
+          storedKeys: {},
+          hydrateStoredKeys: async () => {
+            hydrated += 1
+            return { refuseless_openai_compatible: { key: "sk-hydrated", baseURL: server.url.origin } }
+          },
+        }),
+      )
+      expect(hydrated).toBe(1)
+      expect(requests).toEqual(["Bearer sk-hydrated"])
+      expect(models).toEqual([
+        { id: "glm-5.4-abliterated", name: "glm-5.4-abliterated", limit: { context: 1048576, output: 131072 } },
+      ])
+    } finally {
+      await server.stop(true)
+    }
+  })
 })
 
 function createCtx(existing: ExistingGlobal = { disabled_providers: [] }, merged: ExistingGlobal = existing) {
@@ -488,6 +531,48 @@ describe("saveCustomProvider", () => {
 
     expect(calls.config).toHaveLength(1)
     expect(calls.config[0].config.disabled_providers).toEqual(["openai"])
+  })
+
+  it("saves fetched models that include token limits without failing validation", async () => {
+    const { ctx, calls, setCachedConfig } = createCtx()
+    const payload = {
+      npm: "@ai-sdk/openai-compatible",
+      name: "Refuseless",
+      options: { baseURL: "https://api.refuseless.com/v1" },
+      models: {
+        "glm-5.4-abliterated": {
+          name: "glm-5.4-abliterated",
+          limit: { context: 1048576, output: 131072 },
+        },
+        "context-only": {
+          name: "context-only",
+          limit: { context: 1000000 },
+        },
+      },
+    }
+
+    await saveCustomProvider(ctx, "req", "refuseless_openai_compatible", payload, undefined, false, null, setCachedConfig)
+
+    expect(calls.config).toHaveLength(1)
+    const saved = (
+      calls.config[0].config.provider as Record<
+        string,
+        { models: Record<string, { name: string; limit?: { context?: number; output?: number } }> }
+      >
+    ).refuseless_openai_compatible
+    expect(saved.models["glm-5.4-abliterated"]).toEqual({
+      name: "glm-5.4-abliterated",
+      limit: { context: 1048576, output: 131072 },
+    })
+    expect(saved.models["context-only"]).toEqual({
+      name: "context-only",
+      limit: { context: 1000000 },
+    })
+    expect(calls.posts).toContainEqual({
+      type: "providerConnected",
+      requestId: "req",
+      providerID: "refuseless_openai_compatible",
+    })
   })
 })
 
