@@ -819,8 +819,10 @@ const CustomProviderDialog = (props: CustomProviderDialogProps) => {
                   <div
                     style={{
                       display: "flex",
+                      "flex-wrap": "wrap",
                       "justify-content": "space-between",
                       "align-items": "center",
+                      gap: "8px",
                     }}
                   >
                     <span
@@ -899,7 +901,7 @@ const CustomProviderDialog = (props: CustomProviderDialogProps) => {
                   </div>
 
                   {/* Actions */}
-                  <div style={{ display: "flex", gap: "8px", "margin-top": "4px" }}>
+                  <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px", "margin-top": "4px" }}>
                     <Button type="button" size="small" variant="primary" onClick={addSelected} disabled={count() === 0}>
                       {language.t("provider.custom.models.fetch.add", { count: String(count()) })}
                     </Button>
@@ -921,8 +923,8 @@ const CustomProviderDialog = (props: CustomProviderDialogProps) => {
             </label>
             <For each={form.headers}>
               {(h, i) => (
-                <div style={{ display: "flex", gap: "8px", "align-items": "start" }}>
-                  <div style={{ flex: 1 }}>
+                <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px", "align-items": "start" }}>
+                  <div style={{ flex: "1 1 120px", "min-width": 0 }}>
                     <TextField
                       label={language.t("provider.custom.headers.key.label")}
                       hideLabel
@@ -933,7 +935,7 @@ const CustomProviderDialog = (props: CustomProviderDialogProps) => {
                       error={errors.headers[i()]?.key}
                     />
                   </div>
-                  <div style={{ flex: 1 }}>
+                  <div style={{ flex: "1 1 120px", "min-width": 0 }}>
                     <TextField
                       label={language.t("provider.custom.headers.value.label")}
                       hideLabel

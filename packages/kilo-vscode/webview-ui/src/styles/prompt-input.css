@@ -1147,6 +1147,7 @@ body.vscode-reduce-motion .prompt-issues-menu {
 
 .indexing-popover-label-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -1206,13 +1207,14 @@ body.vscode-reduce-motion .prompt-issues-menu {
 
 .indexing-popover-inline {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 
 .indexing-popover-input,
 .indexing-popover-select {
-  flex: 1;
+  flex: 1 1 120px;
   min-width: 0;
   padding: 4px 6px;
   border-radius: 4px;
@@ -1228,6 +1230,7 @@ body.vscode-reduce-motion .prompt-issues-menu {
 
 .indexing-popover-segmented {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
@@ -1249,11 +1252,19 @@ body.vscode-reduce-motion .prompt-issues-menu {
 
 .indexing-popover-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   padding-top: 8px;
   border-top: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.2)));
+}
+
+@media (pointer: coarse) {
+  .indexing-popover-pill,
+  .indexing-popover-chip {
+    min-height: 36px;
+  }
 }
 
 .indexing-popover-footer-left {

@@ -233,7 +233,13 @@ const OpenRouterRoutingSection: Component = () => {
               />
             </div>
 
-            <div style={{ display: "grid", "grid-template-columns": "1fr 1fr", gap: "8px" }}>
+            <div
+              style={{
+                display: "grid",
+                "grid-template-columns": "repeat(auto-fit, minmax(min(130px, 100%), 1fr))",
+                gap: "8px",
+              }}
+            >
               <TextField
                 label="Min Throughput (tok/s)"
                 placeholder={thresholdPlaceholder("preferred_min_throughput", "e.g. 50")}

@@ -52,6 +52,13 @@
   display: none;
 }
 
+@media (pointer: coarse) {
+  .sidebar-top-bar [data-component="icon-button"] {
+    min-width: 36px;
+    min-height: 36px;
+  }
+}
+
 .chat-messages-wrapper {
   position: relative;
   flex: 1;

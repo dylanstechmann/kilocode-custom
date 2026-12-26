@@ -975,6 +975,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       state: this.connectionState,
       ...(this.connectionState === "error" && {
         error: getErrorMessage(error) || "Connection to CLI backend lost. Retry to reconnect.",
+        ...(error instanceof ServerStartupError && {
+          userMessage: error.userMessage,
+          userDetails: error.userDetails,
+        }),
       }),
     })
   }

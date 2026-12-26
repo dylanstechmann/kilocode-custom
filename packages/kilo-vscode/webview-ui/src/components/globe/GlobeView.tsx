@@ -498,7 +498,15 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
               )}
             </Show>
 
-            <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
+            <div
+              style={{
+                display: "flex",
+                "flex-wrap": "wrap",
+                "align-items": "center",
+                "justify-content": "space-between",
+                gap: "8px",
+              }}
+            >
               <Switch checked={createStartNow()} onChange={setCreateStartNow}>
                 Start indexing immediately
               </Switch>

@@ -1,4 +1,5 @@
 import * as vscode from "vscode"
+import { isLinuxContainer } from "./browser-runtime"
 
 const INTEGRATED_BROWSER = "kilo-code.new.agentManager.browser"
 const BROWSER_AUTOMATION = "kilo-code.new.browserAutomation"
@@ -14,9 +15,12 @@ export function integratedBrowserUseSystemChrome(): boolean {
   return vscode.workspace.getConfiguration(INTEGRATED_BROWSER).get("useSystemChrome", true)
 }
 
-export function integratedBrowserFallback(remote = vscode.env.remoteName): boolean {
+export function integratedBrowserFallback(
+  remote = vscode.env.remoteName,
+  container = remote === undefined && isLinuxContainer(),
+): boolean {
   return (
-    remote === "wsl" &&
+    (remote === "wsl" || remote === "dev-container" || container) &&
     vscode.workspace.getConfiguration(INTEGRATED_BROWSER).inspect<boolean>("useSystemChrome")?.globalValue == null
   )
 }

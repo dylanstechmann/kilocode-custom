@@ -76,8 +76,8 @@ export function ModelCard(props: ModelCardProps) {
       }}
     >
       {/* Model id + name + remove */}
-      <div style={{ display: "flex", gap: "8px", "align-items": "flex-end" }}>
-        <div style={{ flex: 1 }}>
+      <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px", "align-items": "flex-end" }}>
+        <div style={{ flex: "1 1 140px", "min-width": 0 }}>
           <TextField
             label={props.t("provider.custom.models.id.label")}
             placeholder={props.t("provider.custom.models.id.placeholder")}
@@ -87,7 +87,7 @@ export function ModelCard(props: ModelCardProps) {
             error={props.errors.id}
           />
         </div>
-        <div style={{ flex: 1 }}>
+        <div style={{ flex: "1 1 140px", "min-width": 0 }}>
           <TextField
             label={props.t("provider.custom.models.name.label")}
             placeholder={props.t("provider.custom.models.name.placeholder")}
@@ -110,8 +110,8 @@ export function ModelCard(props: ModelCardProps) {
 
       {/* Optional context window & max output token limits */}
       <Show when={props.onChangeContextLimit || props.onChangeOutputLimit}>
-        <div style={{ display: "flex", gap: "8px", "align-items": "flex-start" }}>
-          <div style={{ flex: 1 }}>
+        <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px", "align-items": "flex-start" }}>
+          <div style={{ flex: "1 1 140px", "min-width": 0 }}>
             <TextField
               type="number"
               min="1"
@@ -124,7 +124,7 @@ export function ModelCard(props: ModelCardProps) {
               error={props.errors.contextLimit}
             />
           </div>
-          <div style={{ flex: 1 }}>
+          <div style={{ flex: "1 1 140px", "min-width": 0 }}>
             <TextField
               type="number"
               min="1"

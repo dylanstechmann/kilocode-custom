@@ -42,15 +42,18 @@ describe("Integrated Browser Chrome preference", () => {
     expect(integratedBrowserUseSystemChrome()).toBe(true)
   })
 
-  test("allows fallback only in WSL without an explicit preference", () => {
+  test("allows fallback in WSL, dev-container, or Linux container without an explicit preference", () => {
     config({})
-    expect(integratedBrowserFallback("wsl")).toBe(true)
-    expect(integratedBrowserFallback("ssh-remote")).toBe(false)
-    expect(integratedBrowserFallback("dev-container")).toBe(false)
-    expect(integratedBrowserFallback("local")).toBe(false)
+    expect(integratedBrowserFallback("wsl", false)).toBe(true)
+    expect(integratedBrowserFallback("dev-container", false)).toBe(true)
+    expect(integratedBrowserFallback(undefined, true)).toBe(true)
+    expect(integratedBrowserFallback("ssh-remote", false)).toBe(false)
+    expect(integratedBrowserFallback("local", false)).toBe(false)
     for (const current of [true, false]) {
       config({ current })
-      expect(integratedBrowserFallback("wsl")).toBe(false)
+      expect(integratedBrowserFallback("wsl", false)).toBe(false)
+      expect(integratedBrowserFallback("dev-container", false)).toBe(false)
+      expect(integratedBrowserFallback(undefined, true)).toBe(false)
     }
     expect(writes).toEqual([])
   })

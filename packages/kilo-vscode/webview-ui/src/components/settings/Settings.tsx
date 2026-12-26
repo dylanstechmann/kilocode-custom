@@ -401,7 +401,7 @@ const Settings: Component<SettingsProps> = (props) => {
             Back
           </Button>
         </Show>
-        <div style={{ display: "flex", "align-items": "center", gap: "8px", flex: 1, "min-width": 0 }}>
+        <div style={{ display: "flex", "align-items": "center", gap: "8px", flex: "1 1 140px", "min-width": 0 }}>
           <h2 style={{ "font-size": "var(--kilo-font-size-16)", "font-weight": "600", margin: 0 }}>
             {tabConfig?.isPerTab ? "Tab Settings" : language.t("sidebar.settings")}
           </h2>
@@ -675,7 +675,14 @@ const Settings: Component<SettingsProps> = (props) => {
               <div class="settings-save-bar-error">
                 <div
                   class="settings-save-bar-error-header"
+                  tabIndex={0}
                   onClick={() => setErrorExpanded((v) => !v)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault()
+                      setErrorExpanded((v) => !v)
+                    }
+                  }}
                   role="button"
                   aria-expanded={errorExpanded()}
                 >

@@ -2,6 +2,7 @@ import { type ChildProcess } from "child_process"
 import { spawn } from "../../util/process"
 import * as crypto from "crypto"
 import * as fs from "fs"
+import * as os from "os"
 import * as path from "path"
 import * as vscode from "vscode"
 import { resolveLocalBwrapEnv, resolveTreeSitterEnv } from "./cli-resources"
@@ -15,11 +16,214 @@ export interface ServerInstance {
   process: ChildProcess
 }
 
+export interface ServerDiscoveryInfo {
+  pid: number
+  childPid: number | undefined
+  port: number
+  username: "kilo"
+  password: string
+  directory: string
+  startedAt: string
+}
+
 const STARTUP_TIMEOUT_SECONDS = 30
 const STARTUP_OUTPUT_LIMIT = 1024
 
 type WorkspaceFolderLike = { uri: { fsPath: string } }
 type ServerExitListener = (code: number | null, signal: NodeJS.Signals | null) => void
+
+export interface ServerManagerDeps {
+  spawn?: typeof spawn
+  stateDir?: string
+  kill?: (pid: number, signal?: NodeJS.Signals | number) => boolean | void
+}
+
+function isAsciiLocale(value: string | undefined): boolean {
+  if (!value) return false
+  const trimmed = value.trim()
+  return /^(?:C|POSIX)(?:\.(?:US-)?ASCII)?$/i.test(trimmed)
+}
+
+export function resolveLocaleEnv(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...env }
+  const utf8Fallback = platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8"
+  if (!next.LANG || next.LANG.trim() === "" || isAsciiLocale(next.LANG)) {
+    next.LANG = utf8Fallback
+  }
+  if (isAsciiLocale(next.LC_ALL)) {
+    delete next.LC_ALL
+  }
+  if (isAsciiLocale(next.LC_CTYPE)) {
+    delete next.LC_CTYPE
+  }
+  return next
+}
+
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/\bKILO_SERVER_PASSWORD=[^\s"']+/g, "KILO_SERVER_PASSWORD=[REDACTED]")
+    .replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[REDACTED]")
+    .replace(/(Authorization:\s*Bearer\s+)\S+/gi, "$1[REDACTED]")
+}
+
+export function resolveKiloStateDir(env: NodeJS.ProcessEnv = process.env): string {
+  const stateHome = env.XDG_STATE_HOME?.trim() ? path.resolve(env.XDG_STATE_HOME.trim()) : path.join(os.homedir(), ".local", "state")
+  return path.join(stateHome, "kilo")
+}
+
+export function isPidAlive(
+  pid: unknown,
+  killFn: (pid: number, signal?: NodeJS.Signals | number) => boolean | void = process.kill,
+): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false
+  try {
+    killFn(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== "ESRCH"
+  }
+}
+
+export function ensureSecureStateDir(dirPath: string): boolean {
+  try {
+    if (!fs.existsSync(dirPath)) {
+      fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 })
+    }
+    const stat = fs.lstatSync(dirPath)
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      console.warn("[Kilo New] ServerManager: Refusing unsafe non-directory or symlink state directory:", dirPath)
+      return false
+    }
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+      console.warn("[Kilo New] ServerManager: Refusing state directory not owned by current user:", dirPath)
+      return false
+    }
+    if ((stat.mode & 0o777) !== 0o700) {
+      fs.chmodSync(dirPath, 0o700)
+      const rechecked = fs.lstatSync(dirPath)
+      if ((rechecked.mode & 0o777) !== 0o700) {
+        console.warn("[Kilo New] ServerManager: State directory permissions are not 0700:", dirPath)
+        return false
+      }
+    }
+    return true
+  } catch (err) {
+    console.warn("[Kilo New] ServerManager: Failed to prepare secure state directory:", err)
+    return false
+  }
+}
+
+export function pruneStaleDiscoveryFiles(
+  dirPath: string,
+  killFn: (pid: number, signal?: NodeJS.Signals | number) => boolean | void = process.kill,
+): void {
+  let entries: string[]
+  try {
+    entries = fs.readdirSync(dirPath)
+  } catch {
+    return
+  }
+
+  for (const name of entries) {
+    const fullPath = path.join(dirPath, name)
+    let entryStat: fs.Stats
+    try {
+      entryStat = fs.lstatSync(fullPath)
+    } catch {
+      continue
+    }
+    if (entryStat.isSymbolicLink() || !entryStat.isFile()) continue
+
+    const tmpMatch = name.match(/^\.vscode-server-(\d+)\..+\.tmp$/)
+    if (tmpMatch) {
+      const pid = Number.parseInt(tmpMatch[1]!, 10)
+      if (!isPidAlive(pid, killFn)) {
+        try {
+          fs.unlinkSync(fullPath)
+        } catch {
+          // Ignore races
+        }
+      }
+      continue
+    }
+
+    if (!/^vscode-server-\d+\.json$/.test(name)) continue
+    let remove = false
+    try {
+      const raw = fs.readFileSync(fullPath, "utf8")
+      const parsed = JSON.parse(raw) as { pid?: unknown; childPid?: unknown }
+      if (!isPidAlive(parsed?.pid, killFn) && !isPidAlive(parsed?.childPid, killFn)) {
+        remove = true
+      }
+    } catch {
+      remove = true
+    }
+
+    if (remove) {
+      try {
+        fs.unlinkSync(fullPath)
+      } catch {
+        // Ignore unlink races
+      }
+    }
+  }
+}
+
+export function writeDiscoveryFile(
+  dirPath: string,
+  info: ServerDiscoveryInfo,
+  killFn: (pid: number, signal?: NodeJS.Signals | number) => boolean | void = process.kill,
+): string | undefined {
+  if (!ensureSecureStateDir(dirPath)) return undefined
+  pruneStaleDiscoveryFiles(dirPath, killFn)
+
+  const targetPath = path.join(dirPath, `vscode-server-${info.pid}.json`)
+  const tmpPath = path.join(dirPath, `.vscode-server-${info.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`)
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(info, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    })
+    fs.chmodSync(tmpPath, 0o600)
+    fs.renameSync(tmpPath, targetPath)
+    return targetPath
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath)
+    } catch {
+      // Ignore cleanup errors
+    }
+    console.warn("[Kilo New] ServerManager: Failed to write server discovery file:", err)
+    return undefined
+  }
+}
+
+export function removeDiscoveryFile(filePath: string | null | undefined, expectedChildPid?: number): void {
+  if (!filePath) return
+  try {
+    const stat = fs.lstatSync(filePath)
+    if (stat.isSymbolicLink() || !stat.isFile()) return
+    if (expectedChildPid !== undefined) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as { childPid?: unknown }
+        if (parsed.childPid !== undefined && parsed.childPid !== expectedChildPid) {
+          return
+        }
+      } catch {
+        // If unreadable/corrupt, remove it anyway if owned by our PID filename
+      }
+    }
+    fs.unlinkSync(filePath)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      console.warn("[Kilo New] ServerManager: Failed to remove server discovery file:", err)
+    }
+  }
+}
 
 export function resolveServerCwd(folders: readonly WorkspaceFolderLike[] | undefined, storage: string): string {
   return folders?.[0]?.uri.fsPath ?? storage
@@ -46,11 +250,14 @@ export function resolveClaudeMigrationEnv(env: NodeJS.ProcessEnv, enabled: boole
 export class ServerManager {
   private instance: ServerInstance | null = null
   private startupPromise: Promise<ServerInstance> | null = null
+  private discoveryFile: string | null = null
+  private discoveryChildPid: number | undefined
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly onExit?: ServerExitListener,
     private readonly env?: () => Promise<Record<string, string>>,
+    private readonly deps: ServerManagerDeps = {},
   ) {}
 
   /**
@@ -108,7 +315,7 @@ export class ServerManager {
     const folders = vscode.workspace.workspaceFolders
     const spawnCwd = resolveServerCwd(folders, this.context.globalStorageUri.fsPath)
     ensureServerCwd(spawnCwd)
-    const inheritedEnv = { ...process.env, ...extraEnv }
+    const inheritedEnv = resolveLocaleEnv({ ...process.env, ...extraEnv })
     return new Promise((resolve, reject) => {
       console.log("[Kilo New] ServerManager: 🎬 Spawning CLI process:", cliPath, ["serve", "--port", "0"])
       const cfg = vscode.workspace.getConfiguration("kilo-code.new")
@@ -134,51 +341,54 @@ export class ServerManager {
       // All three are overridable by the user's environment.
       const extraCaCerts = cfg.get<string>("extraCaCerts", "").trim()
       const proxyStrictSSL = vscode.workspace.getConfiguration("http").get<boolean>("proxyStrictSSL", true)
-      const serverProcess = spawn(cliPath, ["serve", "--port", "0"], {
+      const spawnEnv = resolveLocaleEnv({
+        NODE_USE_SYSTEM_CA: "1",
+        ...(extraCaCerts && { NODE_EXTRA_CA_CERTS: extraCaCerts }),
+        ...(!proxyStrictSSL && { NODE_TLS_REJECT_UNAUTHORIZED: "0" }),
+        ...resolveManagedServerEnv(process.env),
+        // VS Code's http.proxy / http.noProxy settings are not reflected in
+        // process.env, so spawned children bypass the user's configured proxy
+        // and fail behind corporate firewalls. Forward them as the standard
+        // HTTP_PROXY / HTTPS_PROXY / NO_PROXY env vars that Bun's fetch and
+        // most HTTP clients already respect.
+        ...buildProxyEnv(),
+        // Force mimalloc (the allocator Bun ships with) to return freed pages
+        // to the OS immediately instead of retaining them in its arenas.
+        // Without this, Bun.spawn's piped stdio accumulates ~2 MB of native
+        // RSS per call on Windows, causing the Agent Manager (which polls git
+        // once per second per worktree) to reach multi-GB RSS in minutes.
+        // See oven-sh/bun#18265 and Jarred's workaround note in #21560.
+        MIMALLOC_PURGE_DELAY: "0",
+        KILO_SERVER_PASSWORD: password,
+        // The CLI watches this PID and exits if the extension host is hard-killed without a
+        // chance to run dispose(), so it is never orphaned. See parent-watchdog.ts.
+        KILO_PARENT_PID: String(process.pid),
+        KILO_CLIENT: "vscode",
+        KILO_ENABLE_QUESTION_TOOL: "true",
+        KILOCODE_FEATURE: "vscode-extension",
+        ...indexingEnv,
+        ...organizationEnv(this.context.workspaceState.get(WORKSPACE_ORGANIZATION_KEY)),
+        KILO_APP_NAME: "kilo-code",
+        KILO_EDITOR_NAME: vscode.env.appName,
+        KILO_PLATFORM: "vscode",
+        KILO_MACHINE_ID: vscode.env.machineId,
+        KILO_APP_VERSION: this.context.extension.packageJSON.version,
+        KILO_VSCODE_VERSION: vscode.version,
+        KILOCODE_VERSION: this.context.extension.packageJSON.version,
+        KILOCODE_EDITOR_NAME: `${vscode.env.appName} ${vscode.version}`,
+        ...(!claudeCompat && { KILO_DISABLE_CLAUDE_CODE: "true" }),
+        ...resolveTreeSitterEnv(this.context.extensionPath),
+        ...bwrapEnv,
+        ...extraEnv,
+        KILO_TELEMETRY_HOST_DISABLED: vscode.env.isTelemetryEnabled ? "0" : "1",
+        KILO_EXPERIMENTAL_CLAUDE_MIGRATION: claudeMigration,
+      })
+      delete spawnEnv.KILO_CLI_TOKEN_ISSUER
+
+      const spawnImpl = this.deps.spawn ?? spawn
+      const serverProcess = spawnImpl(cliPath, ["serve", "--port", "0"], {
         cwd: spawnCwd,
-        env: {
-          NODE_USE_SYSTEM_CA: "1",
-          ...(extraCaCerts && { NODE_EXTRA_CA_CERTS: extraCaCerts }),
-          ...(!proxyStrictSSL && { NODE_TLS_REJECT_UNAUTHORIZED: "0" }),
-          ...resolveManagedServerEnv(process.env),
-          // VS Code's http.proxy / http.noProxy settings are not reflected in
-          // process.env, so spawned children bypass the user's configured proxy
-          // and fail behind corporate firewalls. Forward them as the standard
-          // HTTP_PROXY / HTTPS_PROXY / NO_PROXY env vars that Bun's fetch and
-          // most HTTP clients already respect.
-          ...buildProxyEnv(),
-          // Force mimalloc (the allocator Bun ships with) to return freed pages
-          // to the OS immediately instead of retaining them in its arenas.
-          // Without this, Bun.spawn's piped stdio accumulates ~2 MB of native
-          // RSS per call on Windows, causing the Agent Manager (which polls git
-          // once per second per worktree) to reach multi-GB RSS in minutes.
-          // See oven-sh/bun#18265 and Jarred's workaround note in #21560.
-          MIMALLOC_PURGE_DELAY: "0",
-          KILO_SERVER_PASSWORD: password,
-          // The CLI watches this PID and exits if the extension host is hard-killed without a
-          // chance to run dispose(), so it is never orphaned. See parent-watchdog.ts.
-          KILO_PARENT_PID: String(process.pid),
-          KILO_CLIENT: "vscode",
-          KILO_ENABLE_QUESTION_TOOL: "true",
-          KILOCODE_FEATURE: "vscode-extension",
-          ...indexingEnv,
-          ...organizationEnv(this.context.workspaceState.get(WORKSPACE_ORGANIZATION_KEY)),
-          KILO_APP_NAME: "kilo-code",
-          KILO_EDITOR_NAME: vscode.env.appName,
-          KILO_PLATFORM: "vscode",
-          KILO_MACHINE_ID: vscode.env.machineId,
-          KILO_APP_VERSION: this.context.extension.packageJSON.version,
-          KILO_VSCODE_VERSION: vscode.version,
-          KILOCODE_VERSION: this.context.extension.packageJSON.version,
-          KILOCODE_EDITOR_NAME: `${vscode.env.appName} ${vscode.version}`,
-          ...(!claudeCompat && { KILO_DISABLE_CLAUDE_CODE: "true" }),
-          ...resolveTreeSitterEnv(this.context.extensionPath),
-          ...bwrapEnv,
-          ...extraEnv,
-          KILO_CLI_TOKEN_ISSUER: undefined,
-          KILO_TELEMETRY_HOST_DISABLED: vscode.env.isTelemetryEnabled ? "0" : "1",
-          KILO_EXPERIMENTAL_CLAUDE_MIGRATION: claudeMigration,
-        },
+        env: spawnEnv,
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       })
@@ -189,7 +399,7 @@ export class ServerManager {
       const stderrLines: string[] = []
 
       serverProcess.stdout?.on("data", (data: Buffer) => {
-        const chunk = data.toString()
+        const chunk = redactSecrets(data.toString())
         console.log("[Kilo New] ServerManager: 📥 CLI Server stdout:", chunk)
 
         const state = scanServerPort(output, chunk, STARTUP_OUTPUT_LIMIT)
@@ -198,18 +408,36 @@ export class ServerManager {
         if (port !== null && !resolved) {
           resolved = true
           console.log("[Kilo New] ServerManager: 🎯 Port detected:", port)
+          const stateDir = this.deps.stateDir ?? resolveKiloStateDir(spawnEnv)
+          const written = writeDiscoveryFile(
+            stateDir,
+            {
+              pid: process.pid,
+              childPid: serverProcess.pid,
+              port,
+              username: "kilo",
+              password,
+              directory: spawnCwd,
+              startedAt: new Date().toISOString(),
+            },
+            this.deps.kill,
+          )
+          if (written) {
+            this.discoveryFile = written
+            this.discoveryChildPid = serverProcess.pid
+          }
           resolve({ port, password, process: serverProcess })
         }
       })
 
       serverProcess.stderr?.on("data", (data: Buffer) => {
-        const errorOutput = data.toString()
+        const errorOutput = redactSecrets(data.toString())
         console.error("[Kilo New] ServerManager: ⚠️ CLI Server stderr:", errorOutput)
         stderrLines.push(errorOutput)
       })
 
       serverProcess.on("error", (err: NodeJS.ErrnoException) => {
-        console.error("[Kilo New] ServerManager: ❌ Process error:", err)
+        console.error("[Kilo New] ServerManager: ❌ Process error:", redactSecrets(err.message))
         if (!resolved) {
           const spawnErr = err as NodeJS.ErrnoException & { spawnargs?: string[] }
           const code = err.code || err.name || "UNKNOWN"
@@ -229,6 +457,11 @@ export class ServerManager {
 
       serverProcess.on("exit", (code, signal) => {
         console.warn("[Kilo New] ServerManager: 🛑 Process exited:", { code, signal })
+        if (this.discoveryChildPid === serverProcess.pid) {
+          removeDiscoveryFile(this.discoveryFile, serverProcess.pid)
+          this.discoveryFile = null
+          this.discoveryChildPid = undefined
+        }
         if (this.instance?.process === serverProcess) {
           this.instance = null
           this.onExit?.(code, signal)
@@ -242,7 +475,7 @@ export class ServerManager {
         }
       })
 
-      setTimeout(() => {
+      const startupTimer = setTimeout(() => {
         if (!resolved) {
           console.error(`[Kilo New] ServerManager: ⏰ Server startup timeout (${STARTUP_TIMEOUT_SECONDS}s)`)
           ServerManager.killProcess(serverProcess)
@@ -254,6 +487,8 @@ export class ServerManager {
           reject(new ServerStartupError(userMessage, userDetails))
         }
       }, STARTUP_TIMEOUT_SECONDS * 1000)
+      startupTimer.unref?.()
+      serverProcess.on("exit", () => clearTimeout(startupTimer))
     })
   }
 
@@ -287,6 +522,10 @@ export class ServerManager {
   }
 
   dispose(): void {
+    removeDiscoveryFile(this.discoveryFile, this.discoveryChildPid)
+    this.discoveryFile = null
+    this.discoveryChildPid = undefined
+
     if (!this.instance) {
       return
     }
@@ -391,6 +630,45 @@ export function buildProxyEnv(): Record<string, string> {
   return env
 }
 
+const SANDBOX_FAILURE_PATTERN =
+  /bwrap|bubblewrap|setting up uid map|unprivileged[_ ]userns|CLONE_NEWUSER|No usable sandbox|user namespaces.*disabled|Operation not permitted.*(?:namespace|sandbox)/i
+
+function diagnosticHint(detailsText: string, cliPath?: string): { message?: string; hint?: string } {
+  if (SANDBOX_FAILURE_PATTERN.test(detailsText)) {
+    return {
+      message:
+        "Container sandbox unavailable: Linux user namespaces are restricted in this environment. Disable sandboxing in Kilo Settings > Sandboxing or configure KILO_BWRAP_PATH.",
+      hint: "Hint: Unprivileged containers often disallow bubblewrap user namespaces. Disable sandboxing in Settings > Sandboxing or run with user namespaces enabled.",
+    }
+  }
+  if (/error while loading shared libraries:\s*([^\s:]+)/i.test(detailsText)) {
+    const lib = detailsText.match(/error while loading shared libraries:\s*([^\s:]+)/i)?.[1]
+    return {
+      message: `CLI binary is missing required system library (${lib}). Install the missing runtime package in this container.`,
+      hint: `Hint: Install the container system package providing ${lib} and retry.`,
+    }
+  }
+  if (/Code:\s*EACCES|\bEACCES\b|Permission denied/i.test(detailsText)) {
+    return {
+      message: `CLI binary is not executable${cliPath ? ` (${cliPath})` : ""}. Check file permissions or noexec mount flags.`,
+      hint: cliPath ? `Hint: Verify \`chmod +x "${cliPath}"\` and that the extension directory is not mounted noexec.` : undefined,
+    }
+  }
+  if (/Code:\s*ENOENT|\bENOENT\b/i.test(detailsText)) {
+    return {
+      message: `CLI binary or dynamic loader was not found${cliPath ? ` (${cliPath})` : ""}. Reinstall or rebuild the extension.`,
+      hint: "Hint: Run `bun run --cwd packages/kilo-vscode snapshot:install` or reinstall the VSIX.",
+    }
+  }
+  if (/\bEADDRINUSE\b|address already in use/i.test(detailsText)) {
+    return {
+      message: "Local CLI server port could not be bound (address already in use). Retry to allocate a new port.",
+      hint: "Hint: Retry the connection; `kilo serve --port 0` will select another ephemeral port.",
+    }
+  }
+  return {}
+}
+
 export function toErrorMessage(
   error: string,
   stderrLines: string[],
@@ -400,23 +678,29 @@ export function toErrorMessage(
   userDetails: string
   error: string
 } {
-  let lines = stderrLines.flatMap((line) => line.split("\n"))
+  let lines = stderrLines.flatMap((line) => line.split("\n")).map(redactSecrets)
 
-  const errorLine = lines.map(stripAnsi).find((line) => /Error:\s+/.test(line))
-  const userMessage = errorLine
-    ? errorLine.match(/Error:\s+(.+)/)![1].trim()
-    : stripAnsi([...lines].reverse().find((line) => line.trim() !== "") ?? error).trim()
-
-  lines = [error, ...lines]
+  const sanitizedError = redactSecrets(error)
+  lines = [sanitizedError, ...lines]
   if (cliPath && cliPath.trim() !== "") {
     lines = [`CLI path: ${cliPath}`, ...lines]
   }
 
-  const detailsText = lines.map(stripAnsi).join("\n").trim()
+  const rawDetails = lines.map(stripAnsi).join("\n").trim()
+  const hintInfo = diagnosticHint(rawDetails, cliPath)
+
+  const stderrOnly = stderrLines.flatMap((line) => line.split("\n")).map(redactSecrets)
+  const errorLine = stderrOnly.map(stripAnsi).find((line) => /Error:\s+/.test(line))
+  const defaultMessage = errorLine
+    ? errorLine.match(/Error:\s+(.+)/)![1].trim()
+    : stripAnsi([...stderrOnly].reverse().find((line) => line.trim() !== "") ?? sanitizedError).trim()
+
+  const userMessage = hintInfo.message ?? defaultMessage
+  const detailsText = hintInfo.hint ? `${rawDetails}\n${hintInfo.hint}` : rawDetails
 
   return {
     userMessage,
     userDetails: detailsText,
-    error,
+    error: sanitizedError,
   }
 }

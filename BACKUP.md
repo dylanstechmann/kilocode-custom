@@ -1,27 +1,32 @@
 # Custom Kilo Code backup
 
-This private repository preserves the owner's modified Kilo Code source and configuration.
+This private repository preserves a personal hobby and learning fork of [Kilo Code](https://github.com/Kilo-Org/kilocode) (built on [OpenCode](https://github.com/anomalyco/opencode)), along with sanitized configuration and workflow notes. Changes in this fork include AI-assisted development and automated test/build verification; live VS Code extension host behavior after a window reload is verified separately by the owner.
 
-## Preserved version
+## Upstream credits
+
+- Upstream project: [Kilo-Org/kilocode](https://github.com/Kilo-Org/kilocode) (MIT)
+- Core runtime foundation: OpenCode (`@opencode-ai/*`) and open-source workspace dependencies
+
+## Preserved branch & release naming
 
 - Source branch: `custom/dev-build`
-- Source commit: `7c60b98bd0f8032c7509af539b520d979e512810`
 - Extension base version: `7.8.44`
-- Installed build identity: `7.8.44-snapshot+7c60b98bd0.dylan-stechmann`
+- Snapshot install identity: `7.8.44-snapshot+<shortsha>.dylan-stechmann` (built to `/tmp/kilo-vscode-snapshots/kilo-vscode-snapshot-<shortsha>-dylan-stechmann.vsix`)
+- Release asset naming: `custom-kilo-code-<version>-<shortsha>.vsix` and `custom-kilo-code-<version>-<shortsha>.vsix.sha256` (e.g. `custom-kilo-code-7.8.44-<shortsha>.vsix`), matched to `HEAD` on `custom/dev-build`.
 
-The Git history contains the complete customized source. The `backup/` directory contains settings, custom skills, and a settings restore helper. The matching VSIX is stored as a private GitHub release asset so it can be reinstalled without rebuilding.
+The Git history contains the complete customized source (including container Playwright Chromium fallback + gated sandbox detection, UTF-8 locale normalization, container sandbox diagnostics, `0600` live `kilo serve` discovery lifecycle, and narrow-sidebar/accessibility UI fixes). The `backup/` directory contains sanitized settings, custom skills, and a settings restore helper. Matching release `.vsix` + `.sha256` artifacts are uploaded as private GitHub release assets on `dylanstechmann/kilocode-custom` (and ignored from Git via `.gitignore`).
 
 ## Recover after a VS Code extension update
 
-1. Open this repository's **Releases** page and download the custom VSIX and its `.sha256` file.
-2. Verify the download with `sha256sum -c <checksum-file>` in the download directory.
+1. Open this repository's **Releases** page on `dylanstechmann/kilocode-custom` and download `custom-kilo-code-<version>-<shortsha>.vsix` and its `.sha256` checksum file.
+2. Verify the download with `sha256sum -c custom-kilo-code-<version>-<shortsha>.vsix.sha256` in the download directory.
 3. Reinstall it using your VS Code CLI:
 
    ```bash
-   code --install-extension /path/to/custom-kilo-code.vsix --force
+   code --force --install-extension /path/to/custom-kilo-code-<version>-<shortsha>.vsix
    ```
 
-4. Fully restart VS Code. Do not run this while an important extension-host operation is active.
+4. Reload or restart VS Code when convenient (do not run a reload while an important extension-host operation is active).
 
 If automatic updates replace the custom build again, repeat these steps. You can also disable automatic extension updates in VS Code; the available per-extension controls depend on the VS Code version.
 
@@ -39,16 +44,25 @@ The helper saves any files it would replace under `~/.local/share/kilocode-custo
 
 Restart Kilo/VS Code after restoration. Re-authenticate through each provider's normal application flow rather than adding credentials to this repository.
 
-## Rebuild instead of using the VSIX
+## Rebuild & package from source
 
 With Bun and the repository dependencies installed:
 
 ```bash
+export PATH="$HOME/.bun/bin:$PATH"
 git checkout custom/dev-build
 bun install
-bun run --cwd packages/kilo-vscode package
-cd packages/kilo-vscode
-bunx vsce package --out ../../custom-kilo-code.vsix
+bun run --cwd packages/kilo-vscode typecheck
+bun run --cwd packages/kilo-vscode build:check:production
+
+# Stage-install snapshot without reloading VS Code:
+bun run --cwd packages/kilo-vscode snapshot:install
+
+# Package matching release VSIX + SHA-256 at repo root:
+SHORT_SHA="$(git rev-parse --short HEAD)"
+VERSION="$(bun -e 'console.log(require("./packages/kilo-vscode/package.json").version)')"
+(cd packages/kilo-vscode && bunx vsce package --no-dependencies --skip-license -o "../../custom-kilo-code-${VERSION}-${SHORT_SHA}.vsix")
+sha256sum "custom-kilo-code-${VERSION}-${SHORT_SHA}.vsix" > "custom-kilo-code-${VERSION}-${SHORT_SHA}.vsix.sha256"
 ```
 
-The source commit and packaged VSIX should remain matched. Do not publish this private backup or its machine-specific configuration publicly without reviewing it first.
+The source commit (`git rev-parse --short HEAD`) and packaged VSIX should remain matched. Do not push to upstream `origin` (`Kilo-Org/kilocode.git`); push personal fork updates only to `backup` (`dylanstechmann/kilocode-custom.git`).

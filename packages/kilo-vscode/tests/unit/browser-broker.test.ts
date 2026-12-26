@@ -673,6 +673,12 @@ describe("BrowserBroker", () => {
     const broker = new BrowserBroker({
       log: () => {},
       fallback: () => true,
+      runtime: {
+        platform: "linux",
+        userNamespaceSandbox: true,
+        systemChromeAvailable: true,
+        playwrightExecutablePath: null,
+      },
       launch: async (config) => {
         configs.push(config)
         if (config.channel === "chrome") throw new Error("Chromium distribution 'chrome' is not found")
@@ -692,6 +698,51 @@ describe("BrowserBroker", () => {
     expect(configs.at(0)?.channel).toBe("chrome")
     expect(configs.at(1)).toEqual({ ...configs.at(0), channel: undefined })
     expect(configs.at(1)).toMatchObject({ chromiumSandbox: true, headless: true })
+  })
+
+  test("falls back to installed Playwright Chromium with --no-sandbox in unprivileged container when Chrome is absent", async () => {
+    const configs: Array<Parameters<NonNullable<BrowserBrokerOptions["launch"]>>[0]> = []
+    const logs: string[] = []
+    const broker = new BrowserBroker({
+      log: (...args) => logs.push(args.map(String).join(" ")),
+      useSystemChrome: () => true,
+      fallback: () => true,
+      runtime: {
+        platform: "linux",
+        existsSync: (p) => p === "/.dockerenv",
+        userNamespaceSandbox: false,
+        systemChromeAvailable: false,
+        playwrightExecutablePath: "/home/vscode/.cache/ms-playwright/chromium-1247/chrome-linux64/chrome",
+      },
+      launch: async (config) => {
+        configs.push(config)
+        return {
+          newContext: async () => ({
+            close: async () => undefined,
+            newPage: async () => ({
+              url: () => "http://localhost:3000/",
+              title: async () => "Container App",
+              screenshot: async () => Buffer.from("jpeg"),
+              off: () => undefined,
+              on: () => undefined,
+              mainFrame: () => undefined,
+              goto: async () => ({ status: () => 200 }),
+            }),
+          }),
+          close: async () => undefined,
+        }
+      },
+      network,
+    })
+    brokers.push(broker)
+    const state = await broker.open({ sessionId: "container-fallback", directory: "/tmp/project" }, "http://localhost:3000/")
+    expect(state.status).toBe("ready")
+    expect(configs).toHaveLength(1)
+    expect(configs[0]?.channel).toBeUndefined()
+    expect(configs[0]?.executablePath).toBe("/home/vscode/.cache/ms-playwright/chromium-1247/chrome-linux64/chrome")
+    expect(configs[0]?.chromiumSandbox).toBe(false)
+    expect(configs[0]?.args).toContain("--no-sandbox")
+    expect(logs.some((line) => line.includes("Falling back to installed Playwright Chromium"))).toBe(true)
   })
 
   test("reports missing Chromium after fallback and retries both runtimes", async () => {

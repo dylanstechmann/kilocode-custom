@@ -46,6 +46,7 @@ import { handleIdeEnrollmentUri } from "./ide-enrollment"
 
 let agentManager: AgentManagerProvider | undefined
 let caffeination: CaffeinationService | undefined
+let activeConnectionService: KiloConnectionService | undefined
 let shuttingDown = false
 
 const RESTORE_KEY = "kilo.workbench.restore"
@@ -96,6 +97,7 @@ export async function activate(context: vscode.ExtensionContext) {
     () => browserBroker.env(),
     (dir): Promise<void> => browserAutomationService.ready(dir),
   )
+  activeConnectionService = connectionService
 
   // One MCP OAuth sign-in service for the whole extension (sidebar, Kilo tabs, Settings, Marketplace).
   // Initialize it eagerly so its MCP OAuth URL subscriptions and `onUrl`
@@ -997,12 +999,20 @@ export async function activate(context: vscode.ExtensionContext) {
       provider.dispose()
       notebookBridge.dispose()
       connectionService.dispose()
+      if (activeConnectionService === connectionService) activeConnectionService = undefined
     },
   })
 }
 
 export async function deactivate() {
   shuttingDown = true
+  try {
+    activeConnectionService?.dispose()
+  } catch (error) {
+    console.warn("[Kilo New] Connection service shutdown failed:", error)
+  } finally {
+    activeConnectionService = undefined
+  }
   const results = await Promise.allSettled([caffeination?.dispose(), agentManager?.shutdown()])
   for (const result of results) {
     if (result.status === "rejected") console.warn("[Kilo New] Extension shutdown failed:", result.reason)

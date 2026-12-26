@@ -13,7 +13,12 @@ import {
 } from "playwright-core"
 import { BrowserDevtools } from "./browser-devtools"
 import { capture as element, locate } from "./browser-element"
-import { options } from "./browser-runtime"
+import {
+  type BrowserRuntimeProbe,
+  findPlaywrightChromium,
+  hasSystemChrome,
+  options,
+} from "./browser-runtime"
 import { BrowserStream } from "./browser-stream"
 import { BrowserNetwork } from "./browser-network"
 import { BrowserProxy, UNREACHABLE } from "./browser-proxy"
@@ -88,6 +93,7 @@ export interface BrowserBrokerOptions {
   launch?: (options: LaunchOptions) => Promise<BrowserContextFactory>
   useSystemChrome?: () => boolean
   fallback?: () => boolean
+  runtime?: BrowserRuntimeProbe
   network?: (
     page: Page,
     options: Parameters<typeof BrowserNetwork.attach>[1],
@@ -843,32 +849,52 @@ export class BrowserBroker {
     let system = this.opts.useSystemChrome?.() !== false
     const starting = (async () => {
       const port = this.opts.launch ? undefined : await reserve()
-      const base = options(system, port)
+      const probe = this.opts.runtime
+      const canFallback = this.opts.fallback?.() === true
+      const probeRuntime = !this.opts.launch || probe !== undefined
+      if (system && canFallback && probeRuntime && !hasSystemChrome(process.env, probe)) {
+        const playwright = findPlaywrightChromium(process.env, probe)
+        if (playwright) {
+          system = false
+          this.opts.log(
+            `Google Chrome was not found. Falling back to installed Playwright Chromium (${playwright.executablePath}).`,
+          )
+        }
+      }
+      const base = options(system, port, process.env, probe)
       const gateway = await BrowserProxy.start("deny")
       this.proxies.add(gateway)
       this.gateway = gateway
       this.available()
-      const config: LaunchOptions = {
-        ...base,
+      const buildConfig = (runtimeOptions: LaunchOptions): LaunchOptions => ({
+        ...runtimeOptions,
         proxy: gateway.proxy,
         ignoreDefaultArgs: ["--disable-popup-blocking"],
         args: [
-          ...(base.args ?? []).filter((arg) => arg !== "--no-proxy-server"),
+          ...(runtimeOptions.args ?? []).filter((arg) => arg !== "--no-proxy-server"),
           "--force-device-scale-factor=2",
           "--disable-quic",
           "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
           "--webrtc-ip-handling-policy=disable_non_proxied_udp",
           "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         ],
-      }
+      })
+      const config = buildConfig(base)
       const launch = (config: LaunchOptions): Promise<BrowserContextFactory> =>
         this.opts.launch?.(config) ?? chromium.launch(config)
       const browser = await launch(config).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error)
-        if (!system || !this.opts.fallback?.() || !MISSING.test(detail)) throw error
+        if (!system || !canFallback || !MISSING.test(detail)) throw error
         system = false
-        this.opts.log("Chrome is not installed in WSL. Trying Playwright Chromium.")
-        return launch({ ...config, channel: undefined })
+        const fallbackConfig = probeRuntime
+          ? buildConfig(options(false, port, process.env, probe))
+          : { ...config, channel: undefined }
+        this.opts.log(
+          fallbackConfig.executablePath
+            ? `Chrome is not installed. Trying installed Playwright Chromium (${fallbackConfig.executablePath}).`
+            : "Chrome is not installed. Trying Playwright Chromium.",
+        )
+        return launch(fallbackConfig)
       })
       this.debugging = ("debugging" in browser ? browser.debugging : undefined) ?? port
       this.browser = browser

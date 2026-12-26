@@ -10,11 +10,28 @@
 .startup-error-header {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
-  padding: 8px 10px;
+  padding: 6px 10px;
+  min-width: 0;
+}
+
+.startup-error-toggle {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 160px;
+  min-width: 0;
   cursor: pointer;
   user-select: none;
-  min-width: 0;
+  border-radius: 3px;
+}
+
+.startup-error-toggle:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 2px;
 }
 
 .startup-error-title {
@@ -43,16 +60,31 @@
 
 .startup-error-retry {
   background: none;
-  border: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
   color: var(--vscode-textLink-foreground);
   cursor: pointer;
   font-size: var(--kilo-font-size-11);
-  padding: 0;
+  font-weight: 500;
+  padding: 3px 8px;
   flex-shrink: 0;
 }
 
 .startup-error-retry:hover {
   text-decoration: underline;
+  background: var(--surface-interactive-hover, rgba(128, 128, 128, 0.14));
+}
+
+.startup-error-retry:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
+}
+
+@media (pointer: coarse) {
+  .startup-error-toggle,
+  .startup-error-retry {
+    min-height: 44px;
+  }
 }
 
 .startup-error-details {

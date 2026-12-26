@@ -270,6 +270,13 @@
   pointer-events: auto;
 }
 
+@media (hover: none) {
+  .session-tab-bar .am-tab-close-wrap {
+    opacity: 0.75;
+    pointer-events: auto;
+  }
+}
+
 .session-tab-switcher-wrap {
   display: flex;
   align-items: center;

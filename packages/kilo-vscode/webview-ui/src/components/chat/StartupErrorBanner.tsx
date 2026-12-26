@@ -23,22 +23,22 @@ export const StartupErrorBanner: Component<StartupErrorBannerProps> = (props) =>
   }
 
   return (
-    <div class="startup-error-banner">
-      <div class="startup-error-header" onClick={() => setExpanded((v) => !v)} role="button" aria-expanded={expanded()}>
-        <span class={`startup-error-chevron${expanded() ? " startup-error-chevron-expanded" : ""}`}>
-          <Icon name="chevron-right" size="small" />
-        </span>
-        <span class="startup-error-title">
-          {language.t("error.startup.title")}: <span class="startup-error-firstline">{props.errorMessage}</span>
-        </span>
+    <div class="startup-error-banner" role="alert">
+      <div class="startup-error-header">
         <button
-          class="startup-error-retry"
-          onClick={(e) => {
-            e.stopPropagation()
-            retry()
-          }}
-          aria-label={language.t("common.retry")}
+          type="button"
+          class="startup-error-toggle"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded()}
         >
+          <span class={`startup-error-chevron${expanded() ? " startup-error-chevron-expanded" : ""}`}>
+            <Icon name="chevron-right" size="small" />
+          </span>
+          <span class="startup-error-title">
+            {language.t("error.startup.title")}: <span class="startup-error-firstline">{props.errorMessage}</span>
+          </span>
+        </button>
+        <button type="button" class="startup-error-retry" onClick={retry} aria-label={language.t("common.retry")}>
           {language.t("common.retry")}
         </button>
       </div>

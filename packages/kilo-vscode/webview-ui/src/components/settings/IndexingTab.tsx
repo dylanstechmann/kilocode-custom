@@ -558,8 +558,16 @@ const IndexingTab: Component = () => {
       {/* Project / Subfolder Scope Card */}
       <Card>
         <div style={{ padding: "12px 0", display: "flex", "flex-direction": "column", gap: "10px" }}>
-          <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
-            <div style={{ display: "flex", "flex-direction": "column", gap: "2px" }}>
+          <div
+            style={{
+              display: "flex",
+              "flex-wrap": "wrap",
+              "align-items": "center",
+              "justify-content": "space-between",
+              gap: "8px",
+            }}
+          >
+            <div style={{ display: "flex", "flex-direction": "column", gap: "2px", flex: "1 1 180px", "min-width": 0 }}>
               <span style={{ "font-size": "var(--kilo-font-size-13)", "font-weight": "500" }}>
                 Indexed Project Subfolders (this tab)
               </span>
@@ -572,7 +580,7 @@ const IndexingTab: Component = () => {
                 Pick only the subfolder(s) you want indexed in this tab instead of crawling the entire workspace.
               </span>
             </div>
-            <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+            <div style={{ display: "flex", "flex-wrap": "wrap", gap: "6px", "align-items": "center" }}>
               <Button size="small" variant="ghost" onClick={refreshSubfoldersForTab}>
                 Refresh
               </Button>
@@ -602,7 +610,7 @@ const IndexingTab: Component = () => {
             <div
               style={{
                 display: "grid",
-                "grid-template-columns": "repeat(auto-fill, minmax(200px, 1fr))",
+                "grid-template-columns": "repeat(auto-fill, minmax(min(200px, 100%), 1fr))",
                 gap: "6px",
                 "max-height": "220px",
                 "overflow-y": "auto",
@@ -654,8 +662,8 @@ const IndexingTab: Component = () => {
             </div>
           </Show>
 
-          <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
-            <div style={{ flex: 1 }}>
+          <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px", "align-items": "center" }}>
+            <div style={{ flex: "1 1 160px", "min-width": 0 }}>
               <TextField
                 value={customPath()}
                 placeholder="Add nested subfolder (e.g. uniStemCourseSimulators/app)"
