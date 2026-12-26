@@ -134,7 +134,13 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 100%;
   padding: 8px 10px;
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
   user-select: none;
   min-width: 0;
@@ -250,7 +256,7 @@
     overflow-x: hidden;
   }
 
-  [data-slot="settings-row-input"] {
+  [data-slot="settings-row"] [data-slot="settings-row-input"] {
     max-width: 100%;
   }
 }

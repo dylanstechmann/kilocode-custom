@@ -98,7 +98,7 @@ const OpenRouterRoutingSection: Component = () => {
           gap: "12px",
         }}
       >
-        <div style={{ display: "flex", "flex-direction": "column", gap: "2px", flex: "1", "min-width": "180px" }}>
+        <div style={{ display: "flex", "flex-direction": "column", gap: "2px", flex: "1", "min-width": "min(180px, 100%)" }}>
           <span style={{ "font-size": "var(--kilo-font-size-13)", "font-weight": "500", color: "var(--vscode-foreground)" }}>
             Provider Sorting
           </span>

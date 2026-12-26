@@ -349,4 +349,140 @@ describe("ServerManager live discovery file", () => {
       logSpy.mockRestore()
     }
   })
+
+  it("terminates an in-flight startServer() process and writes no discovery file when dispose() is called", async () => {
+    const root = makeTempDir("kilo-sm-inflight-dispose-")
+    const extDir = path.join(root, "ext")
+    const workspaceDir = path.join(root, "workspace")
+    const storageDir = path.join(root, "storage")
+    const stateDir = path.join(root, "state", "kilo")
+    fs.mkdirSync(workspaceDir, { recursive: true })
+    Object.defineProperty(vscode.workspace, "workspaceFolders", {
+      configurable: true,
+      get: () => [{ uri: { fsPath: workspaceDir } }],
+    })
+    const binName = process.platform === "win32" ? "kilo.exe" : "kilo"
+    const cliPath = path.join(extDir, "bin", binName)
+    fs.mkdirSync(path.dirname(cliPath), { recursive: true })
+    fs.writeFileSync(cliPath, "fake-cli", { mode: 0o755 })
+
+    const errSpy = spyOn(console, "error").mockImplementation(() => {})
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
+    const logSpy = spyOn(console, "log").mockImplementation(() => {})
+
+    const killCalls: Array<NodeJS.Signals | number | undefined> = []
+    let spawnedProc: ReturnType<typeof createFakeProcess> | undefined
+    let spawnCount = 0
+    let markSpawned!: () => void
+    const spawnedReady = new Promise<void>((resolve) => {
+      markSpawned = resolve
+    })
+
+    try {
+      const manager = new ServerManager(createFakeContext(extDir, storageDir), undefined, undefined, {
+        stateDir,
+        kill: () => true,
+        spawn: (() => {
+          spawnCount += 1
+          const proc = createFakeProcess(61001)
+          proc.kill = (sig) => {
+            killCalls.push(sig)
+            return true
+          }
+          spawnedProc = proc
+          markSpawned()
+          return proc
+        }) as unknown as typeof import("../../src/util/process").spawn,
+      })
+
+      const startPromise = manager.getServer()
+      await spawnedReady
+      expect(spawnedProc).toBeDefined()
+      expect(spawnCount).toBe(1)
+
+      // Dispose while startServer() has not yet emitted a listening port
+      manager.dispose()
+      expect(killCalls).toEqual(["SIGTERM"])
+
+      // Late stdout port line after dispose must NOT write a discovery file or resolve
+      spawnedProc!.stdout.write("kilo server listening on http://127.0.0.1:42000\n")
+      spawnedProc!.exitCode = 0
+      spawnedProc!.emit("exit", 0, "SIGTERM")
+
+      let caught: unknown
+      try {
+        await startPromise
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as Error).message).toContain("disposed")
+      expect(manager.getInstance()).toBeNull()
+
+      const discoveryPath = path.join(stateDir, `vscode-server-${process.pid}.json`)
+      expect(fs.existsSync(discoveryPath)).toBe(false)
+
+      // Calling getServer() after dispose() rejects without spawning
+      await expect(manager.getServer()).rejects.toThrow("disposed")
+      expect(spawnCount).toBe(1)
+    } finally {
+      errSpy.mockRestore()
+      warnSpy.mockRestore()
+      logSpy.mockRestore()
+    }
+  })
+
+  it("caps stderrLines at the last 100 lines during startup failure", async () => {
+    const root = makeTempDir("kilo-sm-stderr-cap-")
+    const extDir = path.join(root, "ext")
+    const workspaceDir = path.join(root, "workspace")
+    const storageDir = path.join(root, "storage")
+    const stateDir = path.join(root, "state", "kilo")
+    fs.mkdirSync(workspaceDir, { recursive: true })
+    Object.defineProperty(vscode.workspace, "workspaceFolders", {
+      configurable: true,
+      get: () => [{ uri: { fsPath: workspaceDir } }],
+    })
+    const binName = process.platform === "win32" ? "kilo.exe" : "kilo"
+    const cliPath = path.join(extDir, "bin", binName)
+    fs.mkdirSync(path.dirname(cliPath), { recursive: true })
+    fs.writeFileSync(cliPath, "fake-cli", { mode: 0o755 })
+
+    const errSpy = spyOn(console, "error").mockImplementation(() => {})
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
+    const logSpy = spyOn(console, "log").mockImplementation(() => {})
+
+    try {
+      const manager = new ServerManager(createFakeContext(extDir, storageDir), undefined, undefined, {
+        stateDir,
+        spawn: (() => {
+          const proc = createFakeProcess(62001)
+          queueMicrotask(() => {
+            const lines = Array.from({ length: 150 }, (_, i) => `stderr-line-${i + 1}`)
+            proc.stderr.write(`${lines.join("\n")}\n`)
+            proc.exitCode = 1
+            proc.emit("exit", 1, null)
+          })
+          return proc
+        }) as unknown as typeof import("../../src/util/process").spawn,
+      })
+
+      let caught: unknown
+      try {
+        await manager.getServer()
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(ServerStartupError)
+      const details = (caught as ServerStartupError).userDetails
+      expect(details).not.toContain("stderr-line-1\n")
+      expect(details).not.toContain("stderr-line-50\n")
+      expect(details).toContain("stderr-line-51")
+      expect(details).toContain("stderr-line-150")
+    } finally {
+      errSpy.mockRestore()
+      warnSpy.mockRestore()
+      logSpy.mockRestore()
+    }
+  })
 })

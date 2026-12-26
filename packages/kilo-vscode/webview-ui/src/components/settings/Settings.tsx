@@ -673,17 +673,10 @@ const Settings: Component<SettingsProps> = (props) => {
           <Show when={saveError()}>
             {(err) => (
               <div class="settings-save-bar-error">
-                <div
+                <button
+                  type="button"
                   class="settings-save-bar-error-header"
-                  tabIndex={0}
                   onClick={() => setErrorExpanded((v) => !v)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault()
-                      setErrorExpanded((v) => !v)
-                    }
-                  }}
-                  role="button"
                   aria-expanded={errorExpanded()}
                 >
                   <span
@@ -697,7 +690,7 @@ const Settings: Component<SettingsProps> = (props) => {
                     {language.t("settings.saveBar.saveFailed")}:{" "}
                     <span class="settings-save-bar-error-firstline">{saveErrorText(err(), language.t)}</span>
                   </span>
-                </div>
+                </button>
                 {/* Outside the expander: a button inside `role="button"` is presentational to AT.
                     Always rendered: a staged edit must not hide the only way to clear the error. */}
                 <div class="settings-save-bar-error-actions">

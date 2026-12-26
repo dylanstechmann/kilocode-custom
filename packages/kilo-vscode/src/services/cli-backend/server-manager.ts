@@ -28,6 +28,7 @@ export interface ServerDiscoveryInfo {
 
 const STARTUP_TIMEOUT_SECONDS = 30
 const STARTUP_OUTPUT_LIMIT = 1024
+const MAX_STDERR_LINES = 100
 
 type WorkspaceFolderLike = { uri: { fsPath: string } }
 type ServerExitListener = (code: number | null, signal: NodeJS.Signals | null) => void
@@ -250,6 +251,9 @@ export function resolveClaudeMigrationEnv(env: NodeJS.ProcessEnv, enabled: boole
 export class ServerManager {
   private instance: ServerInstance | null = null
   private startupPromise: Promise<ServerInstance> | null = null
+  private pendingProcess: ChildProcess | null = null
+  private abortStartup: (() => void) | null = null
+  private disposed = false
   private discoveryFile: string | null = null
   private discoveryChildPid: number | undefined
 
@@ -273,6 +277,9 @@ export class ServerManager {
    */
   async getServer(): Promise<ServerInstance> {
     console.log("[Kilo New] ServerManager: 🔍 getServer called")
+    if (this.disposed) {
+      throw new Error("ServerManager has been disposed")
+    }
     if (this.instance) {
       console.log("[Kilo New] ServerManager: ♻️ Returning existing instance:", { port: this.instance.port })
       return this.instance
@@ -286,7 +293,15 @@ export class ServerManager {
     console.log("[Kilo New] ServerManager: 🚀 Starting new server instance...")
     this.startupPromise = this.startServer()
     try {
-      this.instance = await this.startupPromise
+      const server = await this.startupPromise
+      if (this.disposed) {
+        this.terminateProcess(server.process)
+        removeDiscoveryFile(this.discoveryFile, server.process.pid)
+        this.discoveryFile = null
+        this.discoveryChildPid = undefined
+        throw new Error("ServerManager has been disposed")
+      }
+      this.instance = server
       console.log("[Kilo New] ServerManager: ✅ Server started successfully:", { port: this.instance.port })
       return this.instance
     } finally {
@@ -312,6 +327,9 @@ export class ServerManager {
     console.log("[Kilo New] ServerManager: 📄 CLI mode (octal):", (stat.mode & 0o777).toString(8))
 
     const extraEnv = await this.env?.()
+    if (this.disposed) {
+      throw new Error("ServerManager has been disposed")
+    }
     const folders = vscode.workspace.workspaceFolders
     const spawnCwd = resolveServerCwd(folders, this.context.globalStorageUri.fsPath)
     ensureServerCwd(spawnCwd)
@@ -385,6 +403,11 @@ export class ServerManager {
       })
       delete spawnEnv.KILO_CLI_TOKEN_ISSUER
 
+      if (this.disposed) {
+        reject(new Error("ServerManager has been disposed"))
+        return
+      }
+
       const spawnImpl = this.deps.spawn ?? spawn
       const serverProcess = spawnImpl(cliPath, ["serve", "--port", "0"], {
         cwd: spawnCwd,
@@ -392,21 +415,79 @@ export class ServerManager {
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       })
+      this.pendingProcess = serverProcess
       console.log("[Kilo New] ServerManager: 📦 Process spawned with PID:", serverProcess.pid)
 
       let resolved = false
       let output = ""
       const stderrLines: string[] = []
 
+      const startupTimer = setTimeout(() => {
+        if (!resolved) {
+          resolved = true
+          this.abortStartup = null
+          if (this.pendingProcess === serverProcess) {
+            this.pendingProcess = null
+          }
+          console.error(`[Kilo New] ServerManager: ⏰ Server startup timeout (${STARTUP_TIMEOUT_SECONDS}s)`)
+          ServerManager.killProcess(serverProcess)
+          const { userMessage, userDetails } = toErrorMessage(
+            t("server.startupTimeout", { seconds: STARTUP_TIMEOUT_SECONDS }),
+            stderrLines,
+            cliPath,
+          )
+          stderrLines.length = 0
+          reject(new ServerStartupError(userMessage, userDetails))
+        }
+      }, STARTUP_TIMEOUT_SECONDS * 1000)
+      startupTimer.unref?.()
+
+      this.abortStartup = () => {
+        if (resolved) return
+        resolved = true
+        this.abortStartup = null
+        clearTimeout(startupTimer)
+        stderrLines.length = 0
+        if (this.pendingProcess === serverProcess) {
+          this.pendingProcess = null
+        }
+        reject(new Error("ServerManager has been disposed"))
+      }
+
       serverProcess.stdout?.on("data", (data: Buffer) => {
         const chunk = redactSecrets(data.toString())
         console.log("[Kilo New] ServerManager: 📥 CLI Server stdout:", chunk)
 
+        if (resolved) return
+        if (this.disposed) {
+          resolved = true
+          this.abortStartup = null
+          clearTimeout(startupTimer)
+          stderrLines.length = 0
+          if (this.pendingProcess === serverProcess) {
+            this.pendingProcess = null
+          }
+          this.terminateProcess(serverProcess)
+          reject(new Error("ServerManager has been disposed"))
+          return
+        }
+
         const state = scanServerPort(output, chunk, STARTUP_OUTPUT_LIMIT)
         output = state.output
         const port = state.port
-        if (port !== null && !resolved) {
+        if (port !== null) {
           resolved = true
+          this.abortStartup = null
+          clearTimeout(startupTimer)
+          stderrLines.length = 0
+          if (this.pendingProcess === serverProcess) {
+            this.pendingProcess = null
+          }
+          if (this.disposed) {
+            this.terminateProcess(serverProcess)
+            reject(new Error("ServerManager has been disposed"))
+            return
+          }
           console.log("[Kilo New] ServerManager: 🎯 Port detected:", port)
           const stateDir = this.deps.stateDir ?? resolveKiloStateDir(spawnEnv)
           const written = writeDiscoveryFile(
@@ -433,12 +514,30 @@ export class ServerManager {
       serverProcess.stderr?.on("data", (data: Buffer) => {
         const errorOutput = redactSecrets(data.toString())
         console.error("[Kilo New] ServerManager: ⚠️ CLI Server stderr:", errorOutput)
-        stderrLines.push(errorOutput)
+        if (resolved) return
+        for (const line of errorOutput.split(/\r?\n/)) {
+          if (line === "") continue
+          stderrLines.push(line)
+        }
+        if (stderrLines.length > MAX_STDERR_LINES) {
+          stderrLines.splice(0, stderrLines.length - MAX_STDERR_LINES)
+        }
       })
 
       serverProcess.on("error", (err: NodeJS.ErrnoException) => {
         console.error("[Kilo New] ServerManager: ❌ Process error:", redactSecrets(err.message))
         if (!resolved) {
+          resolved = true
+          this.abortStartup = null
+          clearTimeout(startupTimer)
+          if (this.pendingProcess === serverProcess) {
+            this.pendingProcess = null
+          }
+          if (this.disposed) {
+            stderrLines.length = 0
+            reject(new Error("ServerManager has been disposed"))
+            return
+          }
           const spawnErr = err as NodeJS.ErrnoException & { spawnargs?: string[] }
           const code = err.code || err.name || "UNKNOWN"
           const header = t("server.spawnFailed", { code })
@@ -451,12 +550,17 @@ export class ServerManager {
             ...(Array.isArray(spawnErr.spawnargs) ? [`Spawn args: ${JSON.stringify(spawnErr.spawnargs)}`] : []),
           ]
           const { userMessage, userDetails } = toErrorMessage(header, [...lines, ...stderrLines], cliPath)
+          stderrLines.length = 0
           reject(new ServerStartupError(userMessage, userDetails))
         }
       })
 
       serverProcess.on("exit", (code, signal) => {
+        clearTimeout(startupTimer)
         console.warn("[Kilo New] ServerManager: 🛑 Process exited:", { code, signal })
+        if (this.pendingProcess === serverProcess) {
+          this.pendingProcess = null
+        }
         if (this.discoveryChildPid === serverProcess.pid) {
           removeDiscoveryFile(this.discoveryFile, serverProcess.pid)
           this.discoveryFile = null
@@ -467,28 +571,21 @@ export class ServerManager {
           this.onExit?.(code, signal)
         }
         if (!resolved) {
+          resolved = true
+          this.abortStartup = null
+          if (this.disposed) {
+            stderrLines.length = 0
+            reject(new Error("ServerManager has been disposed"))
+            return
+          }
           const msg = signal
             ? t("server.processSignaled", { signal })
             : t("server.processExited", { code: code ?? "unknown" })
           const { userMessage, userDetails } = toErrorMessage(msg, stderrLines, cliPath)
+          stderrLines.length = 0
           reject(new ServerStartupError(userMessage, userDetails))
         }
       })
-
-      const startupTimer = setTimeout(() => {
-        if (!resolved) {
-          console.error(`[Kilo New] ServerManager: ⏰ Server startup timeout (${STARTUP_TIMEOUT_SECONDS}s)`)
-          ServerManager.killProcess(serverProcess)
-          const { userMessage, userDetails } = toErrorMessage(
-            t("server.startupTimeout", { seconds: STARTUP_TIMEOUT_SECONDS }),
-            stderrLines,
-            cliPath,
-          )
-          reject(new ServerStartupError(userMessage, userDetails))
-        }
-      }, STARTUP_TIMEOUT_SECONDS * 1000)
-      startupTimer.unref?.()
-      serverProcess.on("exit", () => clearTimeout(startupTimer))
     })
   }
 
@@ -517,21 +614,15 @@ export class ServerManager {
         proc.kill(signal)
       }
     } catch {
-      // Process already gone — ignore
+      try {
+        proc.kill(signal)
+      } catch {
+        // Process already gone — ignore
+      }
     }
   }
 
-  dispose(): void {
-    removeDiscoveryFile(this.discoveryFile, this.discoveryChildPid)
-    this.discoveryFile = null
-    this.discoveryChildPid = undefined
-
-    if (!this.instance) {
-      return
-    }
-    const proc = this.instance.process
-    this.instance = null
-
+  private terminateProcess(proc: ChildProcess): void {
     console.log("[Kilo New] ServerManager: 🔴 Disposing — sending SIGTERM to process group, PID:", proc.pid)
     ServerManager.killProcess(proc, "SIGTERM")
 
@@ -544,8 +635,34 @@ export class ServerManager {
       }
     }, 5000)
     // unref so this timer doesn't prevent the extension host from exiting
-    timer.unref()
+    timer.unref?.()
     proc.on("exit", () => clearTimeout(timer))
+  }
+
+  dispose(): void {
+    this.disposed = true
+    removeDiscoveryFile(this.discoveryFile, this.discoveryChildPid)
+    this.discoveryFile = null
+    this.discoveryChildPid = undefined
+
+    const procs: ChildProcess[] = []
+    if (this.pendingProcess) {
+      procs.push(this.pendingProcess)
+      this.pendingProcess = null
+    }
+    if (this.instance) {
+      if (!procs.includes(this.instance.process)) {
+        procs.push(this.instance.process)
+      }
+      this.instance = null
+    }
+
+    this.abortStartup?.()
+    this.abortStartup = null
+
+    for (const proc of procs) {
+      this.terminateProcess(proc)
+    }
   }
 }
 
