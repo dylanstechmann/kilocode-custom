@@ -94,9 +94,16 @@ export async function fetchProviderData(client: KiloClient, dir: string) {
     ) {
       storedKeys[raw.id] = { key: options.apiKey.trim(), baseURL }
     }
-    if (!("key" in raw)) return item
+    const hasKey = "key" in raw
+    const hasOptionApiKey = options !== undefined && "apiKey" in options
+    if (!hasKey && !hasOptionApiKey) return item
     const next = { ...raw }
-    delete next.key
+    if (hasKey) delete next.key
+    if (hasOptionApiKey) {
+      const nextOptions = { ...options }
+      delete nextOptions.apiKey
+      next.options = nextOptions
+    }
     return next as (typeof response.all)[number]
   })
   delete authStates[KILO_PROVIDER_ID]
@@ -176,7 +183,13 @@ export async function fetchCustomModels(
   const opts = options()
   let key = opts.apiKey ?? resolveStoredKey(opts.storedKeys, opts.providerID, opts.baseURL)
   if (!key && !opts.apiKey && typeof opts.providerID === "string" && opts.providerID && opts.hydrateStoredKeys) {
-    const hydrated = await opts.hydrateStoredKeys().catch(() => ({}))
+    const hydrated = await opts.hydrateStoredKeys().catch((err: unknown) => {
+      console.warn(
+        "[Kilo New] fetchCustomModels: failed to hydrate stored provider keys:",
+        err instanceof Error ? err.message : String(err),
+      )
+      return {}
+    })
     if (!current()) throw unavailable()
     key = resolveStoredKey(hydrated, opts.providerID, opts.baseURL)
   }

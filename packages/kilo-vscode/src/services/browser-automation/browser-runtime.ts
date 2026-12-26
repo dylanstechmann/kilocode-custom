@@ -1,14 +1,13 @@
-import { spawnSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { chromium, type LaunchOptions } from "playwright-core"
+import { exec } from "../../util/process"
+import { isLinuxContainer, safeReadText, type ContainerProbe } from "./container"
 
-export interface BrowserRuntimeProbe {
-  platform?: NodeJS.Platform
-  env?: Record<string, string | undefined>
-  existsSync?: (filePath: string) => boolean
-  readFileSync?: (filePath: string, encoding: BufferEncoding) => string
+export { isLinuxContainer }
+
+export interface BrowserRuntimeProbe extends ContainerProbe {
   readdirSync?: (dirPath: string) => string[]
   userNamespaceSandbox?: boolean
   systemChromeAvailable?: boolean
@@ -24,33 +23,22 @@ const SYSTEM_CHROME_PATHS = [
 
 let cachedUserNamespaceSandbox: boolean | undefined
 
-function safeReadText(
-  filePath: string,
-  readFile: (p: string, enc: BufferEncoding) => string,
-): string | undefined {
+function effectiveEnv(
+  env: Record<string, string | undefined> = process.env,
+  probe?: BrowserRuntimeProbe,
+): Record<string, string | undefined> {
+  return probe?.env ?? env
+}
+
+async function readSysctl(filePath: string, probe?: BrowserRuntimeProbe): Promise<string | undefined> {
+  if (probe?.readFileSync) {
+    return safeReadText(filePath, probe.readFileSync)?.trim()
+  }
   try {
-    return readFile(filePath, "utf8")
+    return (await fs.promises.readFile(filePath, "utf8")).trim()
   } catch {
     return undefined
   }
-}
-
-export function isLinuxContainer(
-  probe?: Pick<BrowserRuntimeProbe, "platform" | "env" | "existsSync" | "readFileSync">,
-): boolean {
-  const platform = probe?.platform ?? process.platform
-  if (platform !== "linux") return false
-  const env = probe?.env ?? process.env
-  const exists = probe?.existsSync ?? fs.existsSync
-  const readFile = probe?.readFileSync ?? fs.readFileSync
-
-  if (exists("/.dockerenv") || exists("/run/.containerenv")) return true
-  if (env.container && env.container.trim() !== "") return true
-
-  const cgroup = safeReadText("/proc/1/cgroup", readFile) ?? safeReadText("/proc/self/cgroup", readFile)
-  if (cgroup && /(?:docker|containerd|kubepods|lxc|podman)/i.test(cgroup)) return true
-
-  return false
 }
 
 export function hasUserNamespaceSandbox(probe?: BrowserRuntimeProbe): boolean {
@@ -74,25 +62,51 @@ export function hasUserNamespaceSandbox(probe?: BrowserRuntimeProbe): boolean {
     return false
   }
 
+  return !isLinuxContainer(probe)
+}
+
+export async function probeUserNamespaceSandbox(probe?: BrowserRuntimeProbe): Promise<boolean> {
+  const platform = probe?.platform ?? process.platform
+  if (platform !== "linux") return true
+  if (probe?.userNamespaceSandbox !== undefined) return probe.userNamespaceSandbox
+
+  if (!probe && cachedUserNamespaceSandbox !== undefined) {
+    return cachedUserNamespaceSandbox
+  }
+
+  const unprivClone = await readSysctl("/proc/sys/kernel/unprivileged_userns_clone", probe)
+  if (unprivClone === "0") {
+    if (!probe) cachedUserNamespaceSandbox = false
+    return false
+  }
+  const maxUserNs = await readSysctl("/proc/sys/user/max_user_namespaces", probe)
+  if (maxUserNs === "0") {
+    if (!probe) cachedUserNamespaceSandbox = false
+    return false
+  }
+
   if (probe) {
     return !isLinuxContainer(probe)
   }
 
   let available = true
   try {
-    const res = spawnSync("unshare", ["-U", "true"], { stdio: "ignore", timeout: 1000 })
-    if (res.error) {
-      const code = (res.error as NodeJS.ErrnoException).code
-      available = code === "ENOENT" ? !isLinuxContainer() : false
-    } else {
-      available = res.status === 0
-    }
-  } catch {
-    available = !isLinuxContainer()
+    await exec("unshare", ["-U", "true"], { timeout: 1000 })
+    available = true
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    available = code === "ENOENT" ? !isLinuxContainer() : false
   }
 
   cachedUserNamespaceSandbox = available
   return available
+}
+
+export function isUnsandboxedPublicAllowed(
+  env: Record<string, string | undefined> = process.env,
+  probe?: BrowserRuntimeProbe,
+): boolean {
+  return effectiveEnv(env, probe).KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC?.trim() === "1"
 }
 
 export function hasSystemChrome(
@@ -102,8 +116,9 @@ export function hasSystemChrome(
   if (probe?.systemChromeAvailable !== undefined) return probe.systemChromeAvailable
   const platform = probe?.platform ?? process.platform
   const exists = probe?.existsSync ?? fs.existsSync
+  const runtimeEnv = effectiveEnv(env, probe)
   if (platform !== "linux") return true
-  if (env.CHROME_PATH && exists(env.CHROME_PATH)) return true
+  if (runtimeEnv.CHROME_PATH && exists(runtimeEnv.CHROME_PATH)) return true
   return SYSTEM_CHROME_PATHS.some((candidate) => exists(candidate))
 }
 
@@ -192,8 +207,9 @@ export function findPlaywrightChromium(
     return { executablePath: probe.playwrightExecutablePath, kind: "chromium" }
   }
 
+  const runtimeEnv = effectiveEnv(env, probe)
   const exists = probe?.existsSync ?? fs.existsSync
-  const envPath = env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim()
+  const envPath = runtimeEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim()
   if (envPath && exists(envPath)) {
     return { executablePath: envPath, kind: "chromium" }
   }
@@ -204,7 +220,7 @@ export function findPlaywrightChromium(
   }
 
   if ((probe?.platform ?? process.platform) !== "linux") return undefined
-  return findLinuxCachedChromium(env, probe, exists)
+  return findLinuxCachedChromium(runtimeEnv, probe, exists)
 }
 
 export function options(
@@ -213,8 +229,11 @@ export function options(
   env: Record<string, string | undefined> = process.env,
   probe?: BrowserRuntimeProbe,
 ): LaunchOptions {
-  const noSandbox = (probe?.platform ?? process.platform) === "linux" && !hasUserNamespaceSandbox(probe)
-  const resolved = !system ? findPlaywrightChromium(env, probe) : undefined
+  const runtimeEnv = effectiveEnv(env, probe)
+  const effectiveProbe = probe ? { ...probe, env: runtimeEnv } : { env: runtimeEnv }
+  const noSandbox =
+    (effectiveProbe.platform ?? process.platform) === "linux" && !hasUserNamespaceSandbox(effectiveProbe)
+  const resolved = !system ? findPlaywrightChromium(runtimeEnv, effectiveProbe) : undefined
   const shouldSetExecutable =
     resolved !== undefined &&
     (probe?.playwrightExecutablePath !== undefined ||
@@ -230,7 +249,7 @@ export function options(
     chromiumSandbox: !noSandbox,
     headless: true,
     env: Object.fromEntries(
-      Object.entries(env).filter(
+      Object.entries(runtimeEnv).filter(
         ([key, value]) =>
           typeof value === "string" &&
           !/proxy/i.test(key) &&

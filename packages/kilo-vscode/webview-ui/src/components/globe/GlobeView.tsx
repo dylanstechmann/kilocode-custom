@@ -13,12 +13,7 @@ import { useTabConfig } from "../../context/tab-config"
 import { formatIndexingLabel, indexingTone, useIndexing } from "../../context/indexing"
 import { COMPOSER } from "../../context/session-model-store"
 import { compactIndexingOverride } from "../../context/tab-config-utils"
-import type {
-  ExtensionMessage,
-  IndexingProvider,
-  IndexingWatcherMode,
-  VectorDatabaseEntry,
-} from "../../types/messages"
+import type { ExtensionMessage, IndexingProvider, IndexingWatcherMode, VectorDatabaseEntry } from "../../types/messages"
 import {
   buildOverrideForDatabase,
   findAutoSlicePreview,
@@ -514,7 +509,12 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                 <Button size="small" variant="ghost" onClick={() => setShowCreate(false)}>
                   Cancel
                 </Button>
-                <Button size="small" variant="primary" disabled={busyId() === "__create__"} onClick={handleCreateSubmit}>
+                <Button
+                  size="small"
+                  variant="primary"
+                  disabled={busyId() === "__create__"}
+                  onClick={handleCreateSubmit}
+                >
                   Create Database
                 </Button>
               </div>
@@ -738,7 +738,10 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                           </Button>
                         </Tooltip>
 
-                        <Tooltip value="Remove deleted files, lockfiles, and ignored paths, then compact" placement="top">
+                        <Tooltip
+                          value="Remove deleted files, lockfiles, and ignored paths, then compact"
+                          placement="top"
+                        >
                           <Button
                             size="small"
                             variant="ghost"

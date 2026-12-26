@@ -168,12 +168,15 @@ function serializeModel(m: ModelEntry): [string, Record<string, unknown>] {
   const entry: Record<string, unknown> = { name: m.name.trim() }
   const modes = modalities(m)
   const context = parseOptionalPositiveInt(m.contextLimit).value
+  const input =
+    typeof m.inputLimit === "number" && Number.isInteger(m.inputLimit) && m.inputLimit > 0 ? m.inputLimit : undefined
   const output = parseOptionalPositiveInt(m.outputLimit).value
   if (m.reasoning) entry.reasoning = true
   if (modes) entry.modalities = modes
-  if (context !== undefined || output !== undefined) {
+  if (context !== undefined || input !== undefined || output !== undefined) {
     entry.limit = {
       ...(context !== undefined ? { context } : {}),
+      ...(input !== undefined ? { input } : {}),
       ...(output !== undefined ? { output } : {}),
     }
   }

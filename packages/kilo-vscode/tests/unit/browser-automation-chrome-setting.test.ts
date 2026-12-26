@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import * as fs from "node:fs"
+import * as path from "node:path"
 import * as vscode from "vscode"
 import {
   integratedBrowserFallback,
@@ -42,11 +44,14 @@ describe("Integrated Browser Chrome preference", () => {
     expect(integratedBrowserUseSystemChrome()).toBe(true)
   })
 
-  test("allows fallback in WSL, dev-container, or Linux container without an explicit preference", () => {
+  test("allows fallback in WSL, dev-container, or Linux container regardless of remoteName without an explicit preference", () => {
     config({})
     expect(integratedBrowserFallback("wsl", false)).toBe(true)
     expect(integratedBrowserFallback("dev-container", false)).toBe(true)
     expect(integratedBrowserFallback(undefined, true)).toBe(true)
+    expect(integratedBrowserFallback("attached-container", true)).toBe(true)
+    expect(integratedBrowserFallback("ssh-remote", true)).toBe(true)
+    expect(integratedBrowserFallback("codespaces", true)).toBe(true)
     expect(integratedBrowserFallback("ssh-remote", false)).toBe(false)
     expect(integratedBrowserFallback("local", false)).toBe(false)
     for (const current of [true, false]) {
@@ -54,6 +59,7 @@ describe("Integrated Browser Chrome preference", () => {
       expect(integratedBrowserFallback("wsl", false)).toBe(false)
       expect(integratedBrowserFallback("dev-container", false)).toBe(false)
       expect(integratedBrowserFallback(undefined, true)).toBe(false)
+      expect(integratedBrowserFallback("attached-container", true)).toBe(false)
     }
     expect(writes).toEqual([])
   })
@@ -80,5 +86,14 @@ describe("Integrated Browser Chrome preference", () => {
     config({ previousWorkspace: false })
     await migrateIntegratedBrowserUseSystemChrome()
     expect(writes).toEqual([])
+  })
+
+  test("stays decoupled from playwright-core and browser-runtime", () => {
+    const src = fs.readFileSync(
+      path.resolve(import.meta.dir, "../../src/services/browser-automation/chrome-setting.ts"),
+      "utf8",
+    )
+    expect(src).not.toContain("playwright-core")
+    expect(src).not.toContain("./browser-runtime")
   })
 })

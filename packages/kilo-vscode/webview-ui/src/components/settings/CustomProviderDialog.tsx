@@ -62,7 +62,7 @@ type RawModel = {
   reasoning?: boolean
   modalities?: { input?: unknown; output?: unknown }
   variants?: Record<string, Record<string, unknown>>
-  limit?: { context?: unknown; output?: unknown }
+  limit?: { context?: unknown; input?: unknown; output?: unknown }
 }
 
 // Keep this aligned with the CLI provider schema; the UI only exposes image.
@@ -127,6 +127,10 @@ function initModels(cfg: ProviderConfig | undefined): ModelEntry[] {
     const modalities = modes(raw.modalities)
     const input = modalities.input ?? []
     const ctx = typeof raw.limit?.context === "number" && raw.limit.context > 0 ? String(raw.limit.context) : ""
+    const inputLimit =
+      typeof raw.limit?.input === "number" && Number.isInteger(raw.limit.input) && raw.limit.input > 0
+        ? raw.limit.input
+        : undefined
     const out = typeof raw.limit?.output === "number" && raw.limit.output > 0 ? String(raw.limit.output) : ""
     return {
       id,
@@ -136,6 +140,7 @@ function initModels(cfg: ProviderConfig | undefined): ModelEntry[] {
       modalities,
       variants: Object.entries(raw.variants ?? {}).map(parseVariant),
       contextLimit: ctx,
+      ...(inputLimit !== undefined ? { inputLimit } : {}),
       outputLimit: out,
     }
   })

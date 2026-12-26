@@ -91,7 +91,9 @@ function isRemoteSessionID(id: string | undefined): id is string {
   return Boolean(id && id !== COMPOSER && !id.startsWith("cloud:") && !/^(?:sidebar-)?pending:/.test(id))
 }
 
-function sharedCredentialFields(provider: ProviderId | undefined): Array<{ key: string; label: string; placeholder: string }> {
+function sharedCredentialFields(
+  provider: ProviderId | undefined,
+): Array<{ key: string; label: string; placeholder: string }> {
   if (provider === "kilo") return []
   if (provider === "openai") return [{ key: "apiKey", label: "API Key", placeholder: "sk-..." }]
   if (provider === "ollama") return [{ key: "baseUrl", label: "Base URL", placeholder: "http://localhost:11434" }]
@@ -139,7 +141,9 @@ const IndexingTab: Component = () => {
   const [extensionDraft, setExtensionDraft] = createSignal<string | undefined>(undefined)
   const [extensionError, setExtensionError] = createSignal<string | undefined>(undefined)
 
-  const scopeId = createMemo(() => tabConfig?.tabId() ?? session.currentSessionID() ?? session.draftSessionID() ?? COMPOSER)
+  const scopeId = createMemo(
+    () => tabConfig?.tabId() ?? session.currentSessionID() ?? session.draftSessionID() ?? COMPOSER,
+  )
   const override = createMemo(() => session.sessionIndexing(scopeId()))
   const baseIndexing = createMemo<IndexingConfig>(() => tabConfig?.importedBaseConfig().indexing ?? {})
   const hasOverride = createMemo(() => hasSessionIndexingOverride(override()))
@@ -421,7 +425,7 @@ const IndexingTab: Component = () => {
       setExtensionError(language.t("settings.indexing.fileExtensions.invalid", { extension: invalid }))
       return
     }
-    commitOverride({ fileExtensions: values.length > 0 ? parseFileExtensions(value) ?? null : null })
+    commitOverride({ fileExtensions: values.length > 0 ? (parseFileExtensions(value) ?? null) : null })
     setExtensionDraft(undefined)
     setExtensionError(undefined)
   }
@@ -432,14 +436,17 @@ const IndexingTab: Component = () => {
     const draftKey = `${group}.${key}`
     const draft = credentialDrafts()[draftKey]
     if (draft !== undefined) return draft
-    const value = (baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined)?.[key]
+    const value = (baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined)?.[
+      key
+    ]
     return value ?? ""
   }
 
   const saveSharedCredential = (group: ProviderId | "qdrant", key: string, value: string) => {
     const draftKey = `${group}.${key}`
     if (!(draftKey in credentialDrafts())) return
-    const current = (baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined) ?? {}
+    const current =
+      (baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined) ?? {}
     const trimmed = value.trim()
     const previous = (current[key] ?? "").trim()
     setCredentialDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== draftKey)))
@@ -476,10 +483,7 @@ const IndexingTab: Component = () => {
         )}
       </Show>
       <Card>
-        <SettingsRow
-          title={language.t("settings.indexing.status.title")}
-          description={effectiveStatus().message}
-        >
+        <SettingsRow title={language.t("settings.indexing.status.title")} description={effectiveStatus().message}>
           <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
             <span class={`indexing-status-badge indexing-status-badge--${effectiveTone()}`}>{effectiveLabel()}</span>
             <Show when={tabEnabled()}>
@@ -487,11 +491,7 @@ const IndexingTab: Component = () => {
                 Re-scan now
               </Button>
             </Show>
-            <Button
-              size="small"
-              variant="ghost"
-              onClick={() => vscode.postMessage({ type: "openGlobePanel" })}
-            >
+            <Button size="small" variant="ghost" onClick={() => vscode.postMessage({ type: "openGlobePanel" })}>
               Globe (All DBs)
             </Button>
           </div>

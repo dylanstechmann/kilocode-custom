@@ -232,7 +232,7 @@
     }
   },
   "remote_control": true,
-  "share": "auto",
+  "share": "manual",
   "subagent_variant_overrides": {
     "cline-pass/cline-pass/kimi-k3": "high",
     "cline-pass/cline-pass/qwen3.8-max": "xhigh",

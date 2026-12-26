@@ -266,4 +266,76 @@ describe("ConfigProviderPlugin.Plugin", () => {
       }),
     ),
   )
+
+  // kilocode_change start - partial migrated model limits project without overwriting required numeric defaults
+  it.effect("projects partial model token limits without failing ModelV2 validation", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const providerID = ProviderV2.ID.make("custom-partial")
+      const contextOnly = ModelV2.ID.make("context-only")
+      const outputOnly = ModelV2.ID.make("output-only")
+      const layered = ModelV2.ID.make("layered")
+      const config = Config.Service.of({
+        entries: () =>
+          Effect.succeed([
+            new Config.Document({
+              type: "document",
+              info: decode({
+                providers: {
+                  "custom-partial": {
+                    name: "Custom Partial",
+                    api: { type: "aisdk", package: "@ai-sdk/openai-compatible", url: "https://example.test/v1" },
+                    models: {
+                      "context-only": {
+                        name: "Context Only",
+                        limit: { context: 1000000 },
+                      },
+                      "output-only": {
+                        name: "Output Only",
+                        limit: { output: 16384 },
+                      },
+                      layered: {
+                        name: "Layered",
+                        limit: { context: 256000, input: 200000, output: 32768 },
+                      },
+                    },
+                  },
+                },
+              }),
+            }),
+            new Config.Document({
+              type: "document",
+              info: decode({
+                providers: {
+                  "custom-partial": {
+                    models: {
+                      layered: {
+                        limit: { context: 512000 },
+                      },
+                    },
+                  },
+                },
+              }),
+            }),
+          ]),
+      })
+
+      yield* addPlugin(config)
+
+      expect(required(yield* catalog.model.get(providerID, contextOnly)).limit).toEqual({
+        context: 1000000,
+        output: 0,
+      })
+      expect(required(yield* catalog.model.get(providerID, outputOnly)).limit).toEqual({
+        context: 0,
+        output: 16384,
+      })
+      expect(required(yield* catalog.model.get(providerID, layered)).limit).toEqual({
+        context: 512000,
+        input: 200000,
+        output: 32768,
+      })
+    }),
+  )
+  // kilocode_change end
 })

@@ -372,7 +372,8 @@ describe("withCustomProviderDeletions", () => {
   it("emits null sentinels when model token limits are cleared or narrowed", () => {
     const existing = {
       models: {
-        keep: { name: "Keep", limit: { context: 1048576, output: 131072 } },
+        keep: { name: "Keep", limit: { context: 1048576, input: 524288, output: 131072 } },
+        preserveInput: { name: "Preserve Input", limit: { context: 128000, input: 96000, output: 16384 } },
         cleared: { name: "Cleared", limit: { context: 128000, output: 16384 } },
       },
     }
@@ -380,12 +381,14 @@ describe("withCustomProviderDeletions", () => {
       ...baseNext,
       models: {
         keep: { name: "Keep", limit: { context: 1048576 } },
+        preserveInput: { name: "Preserve Input", limit: { input: 96000 } },
         cleared: { name: "Cleared" },
       },
     } as typeof baseNext
     const result = withCustomProviderDeletions(existing, next)
     const models = result.models as Record<string, { limit?: unknown }>
-    expect(models.keep.limit).toEqual({ context: 1048576, output: null })
+    expect(models.keep.limit).toEqual({ context: 1048576, input: null, output: null })
+    expect(models.preserveInput.limit).toEqual({ input: 96000, context: null, output: null })
     expect(models.cleared.limit).toBeNull()
   })
 })

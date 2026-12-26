@@ -38,6 +38,7 @@ export type ModelEntry = {
   modalities: Modalities
   variants: VariantEntry[]
   contextLimit?: string
+  inputLimit?: number
   outputLimit?: string
 }
 

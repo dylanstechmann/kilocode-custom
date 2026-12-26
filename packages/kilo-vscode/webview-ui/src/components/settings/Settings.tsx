@@ -1,4 +1,15 @@
-import { Component, ParentComponent, createSignal, createEffect, createMemo, lazy, on, onCleanup, Show } from "solid-js"
+import {
+  Component,
+  ParentComponent,
+  createSignal,
+  createEffect,
+  createMemo,
+  createUniqueId,
+  lazy,
+  on,
+  onCleanup,
+  Show,
+} from "solid-js"
 import { Icon } from "@kilocode/kilo-ui/icon"
 import { Tabs } from "@kilocode/kilo-ui/tabs"
 import { Button } from "@kilocode/kilo-ui/button"
@@ -281,6 +292,7 @@ const Settings: Component<SettingsProps> = (props) => {
   const session = useSession()
   const [active, setActive] = createSignal(props.tab ?? "models")
   const [errorExpanded, setErrorExpanded] = createSignal(false)
+  const saveErrorDetailsId = createUniqueId()
   // Keep requested tabs registered while config loads so Tabs does not reset them to Models.
   const indexing = createMemo(
     () => features().indexing || (loading() && (active() === "indexing" || props.tab === "indexing")),
@@ -382,6 +394,7 @@ const Settings: Component<SettingsProps> = (props) => {
 
   return (
     <div
+      class="settings-view"
       data-searching={search.searching() ? "true" : undefined}
       style={{ display: "flex", "flex-direction": "column", height: "100%", "min-height": 0 }}
     >
@@ -470,74 +483,138 @@ const Settings: Component<SettingsProps> = (props) => {
               onDismiss={search.clear}
             />
           </div>
-          <Tabs.Trigger value="models" aria-label={language.t("settings.models.title")}>
+          <Tabs.Trigger
+            value="models"
+            aria-label={language.t("settings.models.title")}
+            title={language.t("settings.models.title")}
+          >
             <Icon name="models" />
             <span class="label">{language.t("settings.models.title")}</span>
           </Tabs.Trigger>
-          <Tabs.Trigger value="providers" aria-label={language.t("settings.providers.title")}>
+          <Tabs.Trigger
+            value="providers"
+            aria-label={language.t("settings.providers.title")}
+            title={language.t("settings.providers.title")}
+          >
             <Icon name="providers" />
             <span class="label">{language.t("settings.providers.title")}</span>
           </Tabs.Trigger>
-          <Tabs.Trigger value="agentBehaviour" aria-label={language.t("settings.agentBehaviour.title")}>
+          <Tabs.Trigger
+            value="agentBehaviour"
+            aria-label={language.t("settings.agentBehaviour.title")}
+            title={language.t("settings.agentBehaviour.title")}
+          >
             <Icon name="brain" />
             <span class="label">{language.t("settings.agentBehaviour.title")}</span>
           </Tabs.Trigger>
-          <Tabs.Trigger value="autoApprove" aria-label={language.t("settings.autoApprove.title")}>
+          <Tabs.Trigger
+            value="autoApprove"
+            aria-label={language.t("settings.autoApprove.title")}
+            title={language.t("settings.autoApprove.title")}
+          >
             <Icon name="checklist" />
             <span class="label">{language.t("settings.autoApprove.title")}</span>
           </Tabs.Trigger>
           <Show when={props.agentManagerSettings}>
-            <Tabs.Trigger value="agentManager" aria-label={language.t("agentManager.settings.title")}>
-              <Icon name="settings-gear" />
+            <Tabs.Trigger
+              value="agentManager"
+              aria-label={language.t("agentManager.settings.title")}
+              title={language.t("agentManager.settings.title")}
+            >
+              <Icon name="organization" />
               <span class="label">{language.t("agentManager.settings.title")}</span>
             </Tabs.Trigger>
           </Show>
-          <Tabs.Trigger value="browser" aria-label={language.t("settings.webTools.title")}>
+          <Tabs.Trigger
+            value="browser"
+            aria-label={language.t("settings.webTools.title")}
+            title={language.t("settings.webTools.title")}
+          >
             <Icon name="window-cursor" />
             <span class="label">{language.t("settings.webTools.title")}</span>
           </Tabs.Trigger>
-          <Tabs.Trigger value="checkpoints" aria-label={language.t("settings.checkpoints.title")}>
+          <Tabs.Trigger
+            value="checkpoints"
+            aria-label={language.t("settings.checkpoints.title")}
+            title={language.t("settings.checkpoints.title")}
+          >
             <Icon name="branch" />
             <span class="label">{language.t("settings.checkpoints.title")}</span>
           </Tabs.Trigger>
-          <Tabs.Trigger value="display" aria-label={language.t("settings.display.title")}>
+          <Tabs.Trigger
+            value="display"
+            aria-label={language.t("settings.display.title")}
+            title={language.t("settings.display.title")}
+          >
             <Icon name="eye" />
             <span class="label">{language.t("settings.display.title")}</span>
           </Tabs.Trigger>
-          <Tabs.Trigger value="notifications" aria-label={language.t("settings.notifications.title")}>
+          <Tabs.Trigger
+            value="notifications"
+            aria-label={language.t("settings.notifications.title")}
+            title={language.t("settings.notifications.title")}
+          >
             <Icon name="circle-check" />
             <span class="label">{language.t("settings.notifications.title")}</span>
           </Tabs.Trigger>
-          <Tabs.Trigger value="context" aria-label={language.t("settings.context.title")}>
+          <Tabs.Trigger
+            value="context"
+            aria-label={language.t("settings.context.title")}
+            title={language.t("settings.context.title")}
+          >
             <Icon name="server" />
             <span class="label">{language.t("settings.context.title")}</span>
           </Tabs.Trigger>
 
-          <Tabs.Trigger value="commitMessage" aria-label={language.t("settings.commitMessage.title")}>
+          <Tabs.Trigger
+            value="commitMessage"
+            aria-label={language.t("settings.commitMessage.title")}
+            title={language.t("settings.commitMessage.title")}
+          >
             <Icon name="edit" />
             <span class="label">{language.t("settings.commitMessage.title")}</span>
           </Tabs.Trigger>
           <Show when={indexing()}>
-            <Tabs.Trigger value="indexing" aria-label={language.t("settings.indexing.title")}>
+            <Tabs.Trigger
+              value="indexing"
+              aria-label={language.t("settings.indexing.title")}
+              title={language.t("settings.indexing.title")}
+            >
               <Icon name="database" />
               <span class="label">{language.t("settings.indexing.title")}</span>
             </Tabs.Trigger>
           </Show>
-          <Tabs.Trigger value="experimental" aria-label={language.t("settings.experimental.title")}>
+          <Tabs.Trigger
+            value="experimental"
+            aria-label={language.t("settings.experimental.title")}
+            title={language.t("settings.experimental.title")}
+          >
             <Icon name="settings-gear" />
             <span class="label">{language.t("settings.experimental.title")}</span>
           </Tabs.Trigger>
           <Show when={sandboxing()}>
-            <Tabs.Trigger value="sandboxing" aria-label={language.t("settings.sandboxing.title")}>
+            <Tabs.Trigger
+              value="sandboxing"
+              aria-label={language.t("settings.sandboxing.title")}
+              title={language.t("settings.sandboxing.title")}
+            >
               <Icon name="shield" />
               <span class="label">{language.t("settings.sandboxing.title")}</span>
             </Tabs.Trigger>
           </Show>
-          <Tabs.Trigger value="language" aria-label={language.t("settings.language.title")}>
+          <Tabs.Trigger
+            value="language"
+            aria-label={language.t("settings.language.title")}
+            title={language.t("settings.language.title")}
+          >
             <Icon name="speech-bubble" />
             <span class="label">{language.t("settings.language.title")}</span>
           </Tabs.Trigger>
-          <Tabs.Trigger value="aboutKiloCode" aria-label={language.t("settings.aboutKiloCode.title")}>
+          <Tabs.Trigger
+            value="aboutKiloCode"
+            aria-label={language.t("settings.aboutKiloCode.title")}
+            title={language.t("settings.aboutKiloCode.title")}
+          >
             <Icon name="help" />
             <span class="label">{language.t("settings.aboutKiloCode.title")}</span>
           </Tabs.Trigger>
@@ -672,12 +749,13 @@ const Settings: Component<SettingsProps> = (props) => {
         <div class={`settings-save-bar-wrap${isDirty() ? "" : " settings-save-bar-wrap-error-only"}`}>
           <Show when={saveError()}>
             {(err) => (
-              <div class="settings-save-bar-error">
+              <div class="settings-save-bar-error" role="alert">
                 <button
                   type="button"
                   class="settings-save-bar-error-header"
                   onClick={() => setErrorExpanded((v) => !v)}
                   aria-expanded={errorExpanded()}
+                  aria-controls={saveErrorDetailsId}
                 >
                   <span
                     class={`settings-save-bar-error-chevron${
@@ -691,16 +769,16 @@ const Settings: Component<SettingsProps> = (props) => {
                     <span class="settings-save-bar-error-firstline">{saveErrorText(err(), language.t)}</span>
                   </span>
                 </button>
-                {/* Outside the expander: a button inside `role="button"` is presentational to AT.
+                {/* Outside the expander: nested <button> elements are invalid HTML and obscure the dismiss control from AT.
                     Always rendered: a staged edit must not hide the only way to clear the error. */}
                 <div class="settings-save-bar-error-actions">
                   <Button variant="ghost" size="small" onClick={() => clearSaveError()}>
                     {language.t("settings.saveBar.dismissError")}
                   </Button>
                 </div>
-                <Show when={errorExpanded()}>
-                  <pre class="settings-save-bar-error-details">{saveErrorDetails(err(), language.t)}</pre>
-                </Show>
+                <pre id={saveErrorDetailsId} class="settings-save-bar-error-details" hidden={!errorExpanded()}>
+                  {saveErrorDetails(err(), language.t)}
+                </pre>
               </div>
             )}
           </Show>

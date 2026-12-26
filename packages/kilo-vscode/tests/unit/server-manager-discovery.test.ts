@@ -10,6 +10,7 @@ import {
   ensureSecureStateDir,
   pruneStaleDiscoveryFiles,
   redactSecrets,
+  removeDiscoveryFile,
   resolveKiloStateDir,
   resolveLocaleEnv,
   ServerManager,
@@ -27,18 +28,23 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
-function createFakeProcess(pid: number) {
-  const proc = new EventEmitter() as ChildProcess & EventEmitter & {
+type FakeProcess = ChildProcess &
+  EventEmitter & {
     stdout: PassThrough
     stderr: PassThrough
     pid: number
     exitCode: number | null
+    signalCode: NodeJS.Signals | null
     kill: (signal?: NodeJS.Signals | number) => boolean
   }
+
+function createFakeProcess(pid: number): FakeProcess {
+  const proc = new EventEmitter() as FakeProcess
   proc.stdout = new PassThrough()
   proc.stderr = new PassThrough()
   proc.pid = pid
   proc.exitCode = null
+  proc.signalCode = null
   proc.kill = () => true
   return proc
 }
@@ -56,6 +62,59 @@ function createFakeContext(extDir: string, storageDir: string): vscode.Extension
       packageJSON: { version: "7.8.44-test" },
     },
   } as unknown as vscode.ExtensionContext
+}
+
+function createServerManagerFixture(prefix: string) {
+  const root = makeTempDir(prefix)
+  const extDir = path.join(root, "ext")
+  const workspaceDir = path.join(root, "workspace")
+  const storageDir = path.join(root, "storage")
+  const stateDir = path.join(root, "state", "kilo")
+  fs.mkdirSync(workspaceDir, { recursive: true })
+  Object.defineProperty(vscode.workspace, "workspaceFolders", {
+    configurable: true,
+    get: () => [{ uri: { fsPath: workspaceDir } }],
+  })
+  const binName = process.platform === "win32" ? "kilo.exe" : "kilo"
+  const cliPath = path.join(extDir, "bin", binName)
+  fs.mkdirSync(path.dirname(cliPath), { recursive: true })
+  fs.writeFileSync(cliPath, "fake-cli", { mode: 0o755 })
+
+  const logs: string[] = []
+  const logSpy = spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+    logs.push(args.map(String).join(" "))
+  })
+  const errSpy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    logs.push(args.map(String).join(" "))
+  })
+  const warnSpy = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+    logs.push(args.map(String).join(" "))
+  })
+
+  const killCalls: Array<{ pid: number; signal?: NodeJS.Signals | number }> = []
+  const kill = (pid: number, signal?: NodeJS.Signals | number) => {
+    killCalls.push({ pid, signal })
+    return true
+  }
+
+  return {
+    root,
+    extDir,
+    workspaceDir,
+    storageDir,
+    stateDir,
+    cliPath,
+    logs,
+    killCalls,
+    kill,
+    context: createFakeContext(extDir, storageDir),
+    discoveryPath: path.join(stateDir, `vscode-server-${process.pid}.json`),
+    restore() {
+      logSpy.mockRestore()
+      errSpy.mockRestore()
+      warnSpy.mockRestore()
+    },
+  }
 }
 
 afterEach(() => {
@@ -78,25 +137,33 @@ describe("ServerManager locale normalization & diagnostics", () => {
     const darwin = resolveLocaleEnv({ LANG: "POSIX" }, "darwin")
     expect(darwin.LANG).toBe("en_US.UTF-8")
 
-    const utf8 = resolveLocaleEnv(
-      { LANG: "en_US.UTF-8", LC_ALL: "C.UTF-8", LC_CTYPE: "en_US.UTF-8" },
-      "linux",
-    )
+    const utf8 = resolveLocaleEnv({ LANG: "en_US.UTF-8", LC_ALL: "C.UTF-8", LC_CTYPE: "en_US.UTF-8" }, "linux")
     expect(utf8.LANG).toBe("en_US.UTF-8")
     expect(utf8.LC_ALL).toBe("C.UTF-8")
     expect(utf8.LC_CTYPE).toBe("en_US.UTF-8")
   })
 
-  it("formats actionable container sandbox and missing-library errors while redacting secrets", () => {
+  it("formats actionable container diagnostics while preserving defaultMessage and avoiding false matches", () => {
     const sandboxErr = toErrorMessage(
       "CLI process exited with code 1 before server started",
       ["bwrap: setting up uid map: Operation not permitted", "KILO_SERVER_PASSWORD=supersecretvalue123"],
       "/ext/bin/kilo",
     )
     expect(sandboxErr.userMessage).toContain("Container sandbox unavailable")
+    expect(sandboxErr.userMessage).toContain("KILO_SERVER_PASSWORD=[REDACTED]")
     expect(sandboxErr.userDetails).toContain("Hint:")
+    expect(sandboxErr.userDetails).not.toContain("Settings > Sandboxing")
     expect(sandboxErr.userDetails).not.toContain("supersecretvalue123")
     expect(sandboxErr.userDetails).toContain("KILO_SERVER_PASSWORD=[REDACTED]")
+
+    // Benign bwrap log line must NOT falsely trigger the sandbox failure hint
+    const benignBwrap = toErrorMessage(
+      "CLI process exited with code 1 before server started",
+      ["using bundled bwrap at /ext/bin/bwrap", "Error: unexpected JSON syntax"],
+      "/ext/bin/kilo",
+    )
+    expect(benignBwrap.userMessage).toBe("unexpected JSON syntax")
+    expect(benignBwrap.userDetails).not.toContain("Container sandbox unavailable")
 
     const libErr = toErrorMessage(
       "CLI process exited with code 127 before server started",
@@ -106,9 +173,54 @@ describe("ServerManager locale normalization & diagnostics", () => {
     expect(libErr.userMessage).toContain("libstdc++.so.6")
     expect(libErr.userDetails).toContain("Hint:")
 
-    expect(redactSecrets("Authorization: Basic dXNlcjpwYXNz Authorization: Bearer tok123")).toBe(
-      "Authorization: Basic [REDACTED] Authorization: Bearer [REDACTED]",
+    const eacces = toErrorMessage(
+      "Failed to spawn CLI binary (EACCES)",
+      ["Error: spawn /ext/bin/kilo EACCES", "Code: EACCES"],
+      "/ext/bin/kilo",
     )
+    expect(eacces.userMessage).toContain("CLI binary is not executable")
+    expect(eacces.userMessage).toContain("spawn /ext/bin/kilo EACCES")
+    expect(eacces.userDetails).toContain("chmod +x")
+
+    const enoent = toErrorMessage(
+      "Failed to spawn CLI binary (ENOENT)",
+      ["Error: spawn /ext/bin/kilo ENOENT", "Code: ENOENT"],
+      "/ext/bin/kilo",
+    )
+    expect(enoent.userMessage).toContain("CLI binary or dynamic loader not found")
+    expect(enoent.userMessage).toContain("spawn /ext/bin/kilo ENOENT")
+    expect(enoent.userDetails).not.toContain("snapshot:install")
+
+    const eaddrinuse = toErrorMessage(
+      "CLI process exited with code 1 before server started",
+      ["Error: listen EADDRINUSE: address already in use 127.0.0.1:4096"],
+      "/ext/bin/kilo",
+    )
+    expect(eaddrinuse.userMessage).toContain("Local CLI server port already in use")
+    expect(eaddrinuse.userMessage).toContain("EADDRINUSE")
+    expect(eaddrinuse.userDetails).toContain("Hint:")
+  })
+
+  it("redacts server passwords, proxy credentials, auth headers, and API keys", () => {
+    const pw = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    const sample = [
+      `password=${pw}`,
+      "Authorization: Basic dXNlcjpwYXNz",
+      "Authorization: Bearer tok123",
+      "proxy=http://alice:s3cr3t@proxy.corp.local:8080/path",
+      "openai=sk-proj-1234567890abcdef1234",
+      "google=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234",
+      'api_key: "my-secret-token-value"',
+    ].join(" ")
+    const cleaned = redactSecrets(sample, [pw])
+    expect(cleaned).not.toContain(pw)
+    expect(cleaned).not.toContain("dXNlcjpwYXNz")
+    expect(cleaned).not.toContain("tok123")
+    expect(cleaned).not.toContain("alice:s3cr3t")
+    expect(cleaned).not.toContain("sk-proj-1234567890abcdef1234")
+    expect(cleaned).not.toContain("AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234")
+    expect(cleaned).not.toContain("my-secret-token-value")
+    expect(cleaned).toContain("http://[REDACTED]:[REDACTED]@proxy.corp.local:8080/path")
   })
 })
 
@@ -127,6 +239,7 @@ describe("ServerManager live discovery file", () => {
     expect(ensureSecureStateDir(linkDir)).toBe(false)
     expect(
       writeDiscoveryFile(linkDir, {
+        version: 1,
         pid: process.pid,
         childPid: 999999,
         port: 4096,
@@ -138,12 +251,11 @@ describe("ServerManager live discovery file", () => {
     ).toBeUndefined()
   })
 
-  it("atomically writes 0600 discovery file inside 0700 directory and prunes stale files", () => {
+  it("atomically writes versioned 0600 discovery file inside 0700 directory and prunes stale files", () => {
     const root = makeTempDir("kilo-discovery-")
     const stateDir = path.join(root, "kilo")
     fs.mkdirSync(stateDir, { mode: 0o755 })
 
-    // Stale dead discovery file + live discovery file + dead tmp file
     const staleFile = path.join(stateDir, "vscode-server-11111.json")
     const liveFile = path.join(stateDir, "vscode-server-22222.json")
     const staleTmp = path.join(stateDir, ".vscode-server-11111.dead.tmp")
@@ -164,6 +276,7 @@ describe("ServerManager live discovery file", () => {
     const written = writeDiscoveryFile(
       stateDir,
       {
+        version: 1,
         pid: process.pid,
         childPid: 33333,
         port: 45123,
@@ -176,8 +289,10 @@ describe("ServerManager live discovery file", () => {
     )
 
     expect(written).toBe(path.join(stateDir, `vscode-server-${process.pid}.json`))
-    expect(fs.lstatSync(stateDir).mode & 0o777).toBe(0o700)
-    expect(fs.lstatSync(written!).mode & 0o777).toBe(0o600)
+    if (process.platform !== "win32") {
+      expect(fs.lstatSync(stateDir).mode & 0o777).toBe(0o700)
+      expect(fs.lstatSync(written!).mode & 0o777).toBe(0o600)
+    }
     expect(fs.existsSync(staleFile)).toBe(false)
     expect(fs.existsSync(staleTmp)).toBe(false)
     expect(fs.existsSync(liveFile)).toBe(true)
@@ -187,6 +302,7 @@ describe("ServerManager live discovery file", () => {
 
     const parsed = JSON.parse(fs.readFileSync(written!, "utf8"))
     expect(parsed).toEqual({
+      version: 1,
       pid: process.pid,
       childPid: 33333,
       port: 45123,
@@ -196,43 +312,40 @@ describe("ServerManager live discovery file", () => {
       startedAt: "2026-12-26T17:00:00.000Z",
     })
 
-    // Prune ignores symlinks
     const sym = path.join(stateDir, "vscode-server-44444.json")
     fs.symlinkSync("/etc/passwd", sym)
     pruneStaleDiscoveryFiles(stateDir, killFn)
     expect(fs.lstatSync(sym).isSymbolicLink()).toBe(true)
   })
 
-  it("writes discovery file on startServer, never logs password, and removes file on exit and dispose", async () => {
-    const root = makeTempDir("kilo-sm-lifecycle-")
-    const extDir = path.join(root, "ext")
-    const workspaceDir = path.join(root, "workspace")
-    const storageDir = path.join(root, "storage")
-    const stateDir = path.join(root, "state", "kilo")
-    fs.mkdirSync(workspaceDir, { recursive: true })
-    Object.defineProperty(vscode.workspace, "workspaceFolders", {
-      configurable: true,
-      get: () => [{ uri: { fsPath: workspaceDir } }],
-    })
-    const binName = process.platform === "win32" ? "kilo.exe" : "kilo"
-    const cliPath = path.join(extDir, "bin", binName)
-    fs.mkdirSync(path.dirname(cliPath), { recursive: true })
-    fs.writeFileSync(cliPath, "fake-cli", { mode: 0o755 })
+  it("removeDiscoveryFile respects childPid ownership and refuses symlinks", () => {
+    const root = makeTempDir("kilo-remove-disc-")
+    const owned = path.join(root, "vscode-server-1.json")
+    fs.writeFileSync(owned, JSON.stringify({ version: 1, pid: 1, childPid: 777 }))
 
+    // Mismatched childPid leaves file intact
+    removeDiscoveryFile(owned, 888)
+    expect(fs.existsSync(owned)).toBe(true)
+
+    // Matching childPid removes file
+    removeDiscoveryFile(owned, 777)
+    expect(fs.existsSync(owned)).toBe(false)
+
+    // Symlink target is untouched and symlink is not unlinked
+    const target = path.join(root, "target.json")
+    const link = path.join(root, "symlink.json")
+    fs.writeFileSync(target, JSON.stringify({ childPid: 777 }))
+    fs.symlinkSync(target, link)
+    removeDiscoveryFile(link, 777)
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+    expect(fs.existsSync(target)).toBe(true)
+  })
+
+  it("writes discovery file on startServer, scrubs split-chunk secrets, and routes kills through deps.kill", async () => {
+    const fx = createServerManagerFixture("kilo-sm-lifecycle-")
     const spawnedEnvs: Array<NodeJS.ProcessEnv | undefined> = []
-    const procs: ReturnType<typeof createFakeProcess>[] = []
+    const procs: FakeProcess[] = []
     let nextPid = 50000
-
-    const logs: string[] = []
-    const logSpy = spyOn(console, "log").mockImplementation((...args: unknown[]) => {
-      logs.push(args.map(String).join(" "))
-    })
-    const errSpy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
-      logs.push(args.map(String).join(" "))
-    })
-    const warnSpy = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
-      logs.push(args.map(String).join(" "))
-    })
 
     const origLang = process.env.LANG
     const origLcAll = process.env.LC_ALL
@@ -240,58 +353,66 @@ describe("ServerManager live discovery file", () => {
     process.env.LC_ALL = "POSIX"
 
     try {
-      const manager = new ServerManager(createFakeContext(extDir, storageDir), undefined, undefined, {
-        stateDir,
-        kill: () => true,
+      const manager = new ServerManager(fx.context, undefined, undefined, {
+        stateDir: fx.stateDir,
+        kill: fx.kill,
         spawn: ((_cmd: string, _args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
           spawnedEnvs.push(opts.env)
           const proc = createFakeProcess(++nextPid)
           procs.push(proc)
+          const pw = opts.env?.KILO_SERVER_PASSWORD ?? ""
           queueMicrotask(() => {
+            // Split password across two stdout chunks to verify line-buffered redaction
+            proc.stdout.write(`debug secret=${pw.slice(0, 12)}`)
+            proc.stdout.write(`${pw.slice(12)}\n`)
             proc.stdout.write("kilo server listening on http://127.0.0.1:41999\n")
           })
           return proc
         }) as unknown as typeof import("../../src/util/process").spawn,
       })
 
-      // 1. Start and verify discovery file + locale + zero password logging
       const inst1 = await manager.getServer()
       expect(inst1.port).toBe(41999)
       expect(spawnedEnvs[0]?.LANG).toBe("C.UTF-8")
       expect(spawnedEnvs[0]?.LC_ALL).toBeUndefined()
 
-      const discoveryPath = path.join(stateDir, `vscode-server-${process.pid}.json`)
-      expect(fs.existsSync(discoveryPath)).toBe(true)
-      expect(fs.lstatSync(discoveryPath).mode & 0o777).toBe(0o600)
-      const data1 = JSON.parse(fs.readFileSync(discoveryPath, "utf8"))
+      expect(fs.existsSync(fx.discoveryPath)).toBe(true)
+      if (process.platform !== "win32") {
+        expect(fs.lstatSync(fx.discoveryPath).mode & 0o777).toBe(0o600)
+      }
+      const data1 = JSON.parse(fs.readFileSync(fx.discoveryPath, "utf8"))
+      expect(data1.version).toBe(1)
       expect(data1.port).toBe(41999)
       expect(data1.childPid).toBe(50001)
       expect(data1.username).toBe("kilo")
-      expect(data1.directory).toBe(workspaceDir)
+      expect(data1.directory).toBe(fx.workspaceDir)
       expect(data1.password).toBe(inst1.password)
-      expect(logs.join("\n")).not.toContain(inst1.password)
+      expect(fx.logs.join("\n")).not.toContain(inst1.password)
+      expect(fx.logs.join("\n")).toContain("[REDACTED]")
 
-      // 2. Child process exit removes discovery file
+      // Child exit removes discovery file
       procs[0]!.exitCode = 1
       procs[0]!.emit("exit", 1, null)
-      expect(fs.existsSync(discoveryPath)).toBe(false)
+      expect(fs.existsSync(fx.discoveryPath)).toBe(false)
       expect(manager.getInstance()).toBeNull()
 
-      // 3. Restart and verify dispose() removes discovery file
+      // Restart and verify dispose() signals process group via deps.kill (never real OS process.kill)
       const inst2 = await manager.getServer()
-      expect(fs.existsSync(discoveryPath)).toBe(true)
-      const data2 = JSON.parse(fs.readFileSync(discoveryPath, "utf8"))
+      expect(fs.existsSync(fx.discoveryPath)).toBe(true)
+      const data2 = JSON.parse(fs.readFileSync(fx.discoveryPath, "utf8"))
       expect(data2.childPid).toBe(50002)
-      expect(logs.join("\n")).not.toContain(inst2.password)
+      expect(fx.logs.join("\n")).not.toContain(inst2.password)
 
+      fx.killCalls.length = 0
       manager.dispose()
-      procs[1]!.exitCode = 0
-      procs[1]!.emit("exit", 0, "SIGTERM")
-      expect(fs.existsSync(discoveryPath)).toBe(false)
+      if (process.platform !== "win32") {
+        expect(fx.killCalls).toContainEqual({ pid: -50002, signal: "SIGTERM" })
+      }
+      procs[1]!.signalCode = "SIGTERM"
+      procs[1]!.emit("exit", null, "SIGTERM")
+      expect(fs.existsSync(fx.discoveryPath)).toBe(false)
     } finally {
-      logSpy.mockRestore()
-      errSpy.mockRestore()
-      warnSpy.mockRestore()
+      fx.restore()
       if (origLang === undefined) delete process.env.LANG
       else process.env.LANG = origLang
       if (origLcAll === undefined) delete process.env.LC_ALL
@@ -300,28 +421,11 @@ describe("ServerManager live discovery file", () => {
   })
 
   it("throws ServerStartupError with actionable sandbox diagnostic on exit failure", async () => {
-    const root = makeTempDir("kilo-sm-err-")
-    const extDir = path.join(root, "ext")
-    const workspaceDir = path.join(root, "workspace")
-    const storageDir = path.join(root, "storage")
-    const stateDir = path.join(root, "state", "kilo")
-    fs.mkdirSync(workspaceDir, { recursive: true })
-    Object.defineProperty(vscode.workspace, "workspaceFolders", {
-      configurable: true,
-      get: () => [{ uri: { fsPath: workspaceDir } }],
-    })
-    const binName = process.platform === "win32" ? "kilo.exe" : "kilo"
-    const cliPath = path.join(extDir, "bin", binName)
-    fs.mkdirSync(path.dirname(cliPath), { recursive: true })
-    fs.writeFileSync(cliPath, "fake-cli", { mode: 0o755 })
-
-    const errSpy = spyOn(console, "error").mockImplementation(() => {})
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
-    const logSpy = spyOn(console, "log").mockImplementation(() => {})
-
+    const fx = createServerManagerFixture("kilo-sm-err-")
     try {
-      const manager = new ServerManager(createFakeContext(extDir, storageDir), undefined, undefined, {
-        stateDir,
+      const manager = new ServerManager(fx.context, undefined, undefined, {
+        stateDir: fx.stateDir,
+        kill: fx.kill,
         spawn: (() => {
           const proc = createFakeProcess(60001)
           queueMicrotask(() => {
@@ -342,124 +446,110 @@ describe("ServerManager live discovery file", () => {
       expect(caught).toBeInstanceOf(ServerStartupError)
       const startupErr = caught as ServerStartupError
       expect(startupErr.userMessage).toContain("Container sandbox unavailable")
+      expect(startupErr.userMessage).toContain("bwrap: Creating new namespace failed: Operation not permitted")
       expect(startupErr.userDetails).toContain("Hint:")
     } finally {
-      errSpy.mockRestore()
-      warnSpy.mockRestore()
-      logSpy.mockRestore()
+      fx.restore()
     }
   })
 
-  it("terminates an in-flight startServer() process and writes no discovery file when dispose() is called", async () => {
-    const root = makeTempDir("kilo-sm-inflight-dispose-")
-    const extDir = path.join(root, "ext")
-    const workspaceDir = path.join(root, "workspace")
-    const storageDir = path.join(root, "storage")
-    const stateDir = path.join(root, "state", "kilo")
-    fs.mkdirSync(workspaceDir, { recursive: true })
-    Object.defineProperty(vscode.workspace, "workspaceFolders", {
-      configurable: true,
-      get: () => [{ uri: { fsPath: workspaceDir } }],
-    })
-    const binName = process.platform === "win32" ? "kilo.exe" : "kilo"
-    const cliPath = path.join(extDir, "bin", binName)
-    fs.mkdirSync(path.dirname(cliPath), { recursive: true })
-    fs.writeFileSync(cliPath, "fake-cli", { mode: 0o755 })
-
-    const errSpy = spyOn(console, "error").mockImplementation(() => {})
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
-    const logSpy = spyOn(console, "log").mockImplementation(() => {})
-
-    const killCalls: Array<NodeJS.Signals | number | undefined> = []
-    let spawnedProc: ReturnType<typeof createFakeProcess> | undefined
+  it("aborts cleanly without spawning when dispose() is called while env() is pending", async () => {
+    const fx = createServerManagerFixture("kilo-sm-dispose-env-")
+    const envDeferred = Promise.withResolvers<Record<string, string>>()
+    const envEntered = Promise.withResolvers<void>()
     let spawnCount = 0
-    let markSpawned!: () => void
-    const spawnedReady = new Promise<void>((resolve) => {
-      markSpawned = resolve
-    })
 
     try {
-      const manager = new ServerManager(createFakeContext(extDir, storageDir), undefined, undefined, {
-        stateDir,
-        kill: () => true,
+      const manager = new ServerManager(
+        fx.context,
+        undefined,
+        async () => {
+          envEntered.resolve()
+          return envDeferred.promise
+        },
+        {
+          stateDir: fx.stateDir,
+          kill: fx.kill,
+          spawn: (() => {
+            spawnCount += 1
+            return createFakeProcess(60501)
+          }) as unknown as typeof import("../../src/util/process").spawn,
+        },
+      )
+
+      const startPromise = manager.getServer()
+      await envEntered.promise
+      manager.dispose()
+      envDeferred.resolve({ EXTRA_VAR: "1" })
+
+      await expect(startPromise).rejects.toThrow("disposed")
+      expect(spawnCount).toBe(0)
+      expect(fx.killCalls).toEqual([])
+      expect(fs.existsSync(fx.discoveryPath)).toBe(false)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it("terminates an in-flight startServer() process via deps.kill and writes no discovery file on dispose()", async () => {
+    const fx = createServerManagerFixture("kilo-sm-inflight-dispose-")
+    const spawnedReady = Promise.withResolvers<void>()
+    let spawnedProc: FakeProcess | undefined
+    let spawnCount = 0
+
+    try {
+      const manager = new ServerManager(fx.context, undefined, undefined, {
+        stateDir: fx.stateDir,
+        kill: fx.kill,
         spawn: (() => {
           spawnCount += 1
           const proc = createFakeProcess(61001)
-          proc.kill = (sig) => {
-            killCalls.push(sig)
-            return true
-          }
           spawnedProc = proc
-          markSpawned()
+          spawnedReady.resolve()
           return proc
         }) as unknown as typeof import("../../src/util/process").spawn,
       })
 
       const startPromise = manager.getServer()
-      await spawnedReady
+      await spawnedReady.promise
       expect(spawnedProc).toBeDefined()
       expect(spawnCount).toBe(1)
 
-      // Dispose while startServer() has not yet emitted a listening port
       manager.dispose()
-      expect(killCalls).toEqual(["SIGTERM"])
-
-      // Late stdout port line after dispose must NOT write a discovery file or resolve
-      spawnedProc!.stdout.write("kilo server listening on http://127.0.0.1:42000\n")
-      spawnedProc!.exitCode = 0
-      spawnedProc!.emit("exit", 0, "SIGTERM")
-
-      let caught: unknown
-      try {
-        await startPromise
-      } catch (err) {
-        caught = err
+      if (process.platform !== "win32") {
+        expect(fx.killCalls).toEqual([{ pid: -61001, signal: "SIGTERM" }])
       }
-      expect(caught).toBeInstanceOf(Error)
-      expect((caught as Error).message).toContain("disposed")
+
+      spawnedProc!.stdout.write("kilo server listening on http://127.0.0.1:42000\n")
+      spawnedProc!.signalCode = "SIGTERM"
+      spawnedProc!.emit("exit", null, "SIGTERM")
+
+      await expect(startPromise).rejects.toThrow("disposed")
       expect(manager.getInstance()).toBeNull()
+      expect(fs.existsSync(fx.discoveryPath)).toBe(false)
 
-      const discoveryPath = path.join(stateDir, `vscode-server-${process.pid}.json`)
-      expect(fs.existsSync(discoveryPath)).toBe(false)
-
-      // Calling getServer() after dispose() rejects without spawning
       await expect(manager.getServer()).rejects.toThrow("disposed")
       expect(spawnCount).toBe(1)
     } finally {
-      errSpy.mockRestore()
-      warnSpy.mockRestore()
-      logSpy.mockRestore()
+      fx.restore()
     }
   })
 
-  it("caps stderrLines at the last 100 lines during startup failure", async () => {
-    const root = makeTempDir("kilo-sm-stderr-cap-")
-    const extDir = path.join(root, "ext")
-    const workspaceDir = path.join(root, "workspace")
-    const storageDir = path.join(root, "storage")
-    const stateDir = path.join(root, "state", "kilo")
-    fs.mkdirSync(workspaceDir, { recursive: true })
-    Object.defineProperty(vscode.workspace, "workspaceFolders", {
-      configurable: true,
-      get: () => [{ uri: { fsPath: workspaceDir } }],
-    })
-    const binName = process.platform === "win32" ? "kilo.exe" : "kilo"
-    const cliPath = path.join(extDir, "bin", binName)
-    fs.mkdirSync(path.dirname(cliPath), { recursive: true })
-    fs.writeFileSync(cliPath, "fake-cli", { mode: 0o755 })
-
-    const errSpy = spyOn(console, "error").mockImplementation(() => {})
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
-    const logSpy = spyOn(console, "log").mockImplementation(() => {})
-
+  it("caps stderrLines at 100 lines, truncates oversized lines, and scrubs split secrets", async () => {
+    const fx = createServerManagerFixture("kilo-sm-stderr-cap-")
     try {
-      const manager = new ServerManager(createFakeContext(extDir, storageDir), undefined, undefined, {
-        stateDir,
-        spawn: (() => {
+      const manager = new ServerManager(fx.context, undefined, undefined, {
+        stateDir: fx.stateDir,
+        kill: fx.kill,
+        spawn: ((_cmd: string, _args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
           const proc = createFakeProcess(62001)
+          const pw = opts.env?.KILO_SERVER_PASSWORD ?? ""
           queueMicrotask(() => {
             const lines = Array.from({ length: 150 }, (_, i) => `stderr-line-${i + 1}`)
             proc.stderr.write(`${lines.join("\n")}\n`)
+            proc.stderr.write(`split-pw=${pw.slice(0, 10)}`)
+            proc.stderr.write(`${pw.slice(10)}\n`)
+            proc.stderr.write(`${"x".repeat(6000)}\n`)
             proc.exitCode = 1
             proc.emit("exit", 1, null)
           })
@@ -477,12 +567,38 @@ describe("ServerManager live discovery file", () => {
       const details = (caught as ServerStartupError).userDetails
       expect(details).not.toContain("stderr-line-1\n")
       expect(details).not.toContain("stderr-line-50\n")
-      expect(details).toContain("stderr-line-51")
       expect(details).toContain("stderr-line-150")
+      expect(details).toContain("split-pw=[REDACTED]")
+      expect(details).toContain("[truncated]")
     } finally {
-      errSpy.mockRestore()
-      warnSpy.mockRestore()
-      logSpy.mockRestore()
+      fx.restore()
+    }
+  })
+
+  it("does not re-signal a process that already terminated via signalCode", async () => {
+    const fx = createServerManagerFixture("kilo-sm-signaled-")
+    let spawnedProc: FakeProcess | undefined
+    const spawnedReady = Promise.withResolvers<void>()
+    try {
+      const manager = new ServerManager(fx.context, undefined, undefined, {
+        stateDir: fx.stateDir,
+        kill: fx.kill,
+        spawn: (() => {
+          const proc = createFakeProcess(63001)
+          spawnedProc = proc
+          spawnedReady.resolve()
+          return proc
+        }) as unknown as typeof import("../../src/util/process").spawn,
+      })
+      const startPromise = manager.getServer()
+      await spawnedReady.promise
+      // Process already terminated by signal (exitCode remains null, signalCode is set)
+      spawnedProc!.signalCode = "SIGKILL"
+      manager.dispose()
+      expect(fx.killCalls).toEqual([])
+      await expect(startPromise).rejects.toThrow("disposed")
+    } finally {
+      fx.restore()
     }
   })
 })

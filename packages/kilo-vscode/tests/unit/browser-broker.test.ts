@@ -735,7 +735,10 @@ describe("BrowserBroker", () => {
       network,
     })
     brokers.push(broker)
-    const state = await broker.open({ sessionId: "container-fallback", directory: "/tmp/project" }, "http://localhost:3000/")
+    const state = await broker.open(
+      { sessionId: "container-fallback", directory: "/tmp/project" },
+      "http://localhost:3000/",
+    )
     expect(state.status).toBe("ready")
     expect(configs).toHaveLength(1)
     expect(configs[0]?.channel).toBeUndefined()
@@ -743,6 +746,63 @@ describe("BrowserBroker", () => {
     expect(configs[0]?.chromiumSandbox).toBe(false)
     expect(configs[0]?.args).toContain("--no-sandbox")
     expect(logs.some((line) => line.includes("Falling back to installed Playwright Chromium"))).toBe(true)
+    expect(logs.some((line) => line.includes("--no-sandbox"))).toBe(true)
+  })
+
+  test("blocks public HTTPS when unsandboxed unless KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC=1 is set", async () => {
+    const configs: Array<Parameters<NonNullable<BrowserBrokerOptions["launch"]>>[0]> = []
+    const logs: string[] = []
+    const makeBroker = (env: Record<string, string | undefined>) => {
+      const broker = new BrowserBroker({
+        log: (...args) => logs.push(args.map(String).join(" ")),
+        useSystemChrome: () => false,
+        runtime: {
+          platform: "linux",
+          env,
+          existsSync: (p) => p === "/.dockerenv",
+          userNamespaceSandbox: false,
+          systemChromeAvailable: false,
+          playwrightExecutablePath: "/home/vscode/.cache/ms-playwright/chromium-1247/chrome-linux64/chrome",
+        },
+        launch: async (config) => {
+          configs.push(config)
+          return {
+            newContext: async () => ({
+              close: async () => undefined,
+              newPage: async () => ({
+                url: () => "https://example.com/",
+                title: async () => "Public",
+                screenshot: async () => Buffer.from("jpeg"),
+                off: () => undefined,
+                on: () => undefined,
+                mainFrame: () => undefined,
+                goto: async () => ({ status: () => 200 }),
+              }),
+            }),
+            close: async () => undefined,
+          }
+        },
+        network,
+      })
+      brokers.push(broker)
+      return broker
+    }
+
+    const restricted = makeBroker({})
+    await expect(
+      restricted.open({ sessionId: "public-blocked", directory: "/tmp/project" }, "https://example.com/"),
+    ).rejects.toThrow("KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC=1")
+    expect(configs).toHaveLength(0)
+
+    const allowed = makeBroker({ KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC: "1" })
+    const state = await allowed.open(
+      { sessionId: "public-opted-in", directory: "/tmp/project" },
+      "https://example.com/",
+    )
+    expect(state.status).toBe("ready")
+    expect(configs).toHaveLength(1)
+    expect(configs[0]?.args).toContain("--no-sandbox")
+    expect(logs.some((line) => line.includes("KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC=1"))).toBe(true)
   })
 
   test("reports missing Chromium after fallback and retries both runtimes", async () => {

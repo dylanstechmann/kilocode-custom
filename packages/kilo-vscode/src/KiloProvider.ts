@@ -3170,11 +3170,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     }
   }
 
-  private async applySessionIndexing(
-    sessionID: string,
-    directory: string,
-    indexing: SessionIndexingOverride | null,
-  ) {
+  private async applySessionIndexing(sessionID: string, directory: string, indexing: SessionIndexingOverride | null) {
     const client = this.client
     if (!client) throw new Error("Not connected to CLI backend")
     const updated = await updateSessionIndexing({ client, sessionID, directory, indexing })
@@ -3190,11 +3186,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     this.postMessage({ type: "sessionUpdated", session: this.sessionToWebview(updated) })
   }
 
-  private async applySessionTabSettings(
-    sessionID: string,
-    directory: string,
-    tabSettings: SessionTabSettings | null,
-  ) {
+  private async applySessionTabSettings(sessionID: string, directory: string, tabSettings: SessionTabSettings | null) {
     const client = this.client
     if (!client) throw new Error("Not connected to CLI backend")
     const updated = await updateSessionTabSettings({ client, sessionID, directory, tabSettings })
@@ -3202,10 +3194,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     this.postMessage({ type: "sessionUpdated", session: this.sessionToWebview(updated) })
   }
 
-  private async handleSetSessionTabSettings(
-    sessionID: string,
-    tabSettings: SessionTabSettings | null,
-  ): Promise<void> {
+  private async handleSetSessionTabSettings(sessionID: string, tabSettings: SessionTabSettings | null): Promise<void> {
     if (!this.client) {
       this.postMessage({ type: "error", message: "Not connected to CLI backend" })
       return
@@ -3482,7 +3471,11 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     }
   }
 
-  private async handleMergeVectorDatabases(name: string, sourceIds: string[], mode: "virtual" | "physical"): Promise<void> {
+  private async handleMergeVectorDatabases(
+    name: string,
+    sourceIds: string[],
+    mode: "virtual" | "physical",
+  ): Promise<void> {
     const target = await this.resolveVectorDbRoot()
     if (!target) return
     try {

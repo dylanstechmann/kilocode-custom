@@ -230,7 +230,7 @@ function patchModelLimit(
   if (oldLimit !== undefined && newLimit === undefined) return null
   if (!isRecord(oldLimit) || !isRecord(newLimit)) return newLimit
   const removed: LimitPatch = {}
-  for (const field of ["context", "output"] as const) {
+  for (const field of ["context", "input", "output"] as const) {
     if (oldLimit[field] !== undefined && newLimit[field] === undefined) {
       removed[field] = null
     }

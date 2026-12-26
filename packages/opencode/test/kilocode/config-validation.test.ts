@@ -249,6 +249,18 @@ probe
                 name: "Context Only",
                 limit: { context: 1000000 },
               },
+              "input-only": {
+                name: "Input Only",
+                limit: { input: 200000 },
+              },
+              "output-only": {
+                name: "Output Only",
+                limit: { output: 16384 },
+              },
+              "partial-null-field": {
+                name: "Partial Null Field",
+                limit: { context: 128000, input: null, output: null },
+              },
               "cleared-limit": {
                 name: "Cleared Limit",
                 limit: null,

@@ -345,7 +345,7 @@ model = torch.compile(model, mode="reduce-overhead")
 ## Quick Reference: PyTorch Idioms
 
 | Idiom | Description |
-|-------|-------------|
+|---|---|
 | `model.train()` / `model.eval()` | Always set mode before train/eval |
 | `torch.no_grad()` | Disable gradients for inference |
 | `optimizer.zero_grad(set_to_none=True)` | More efficient gradient clearing |

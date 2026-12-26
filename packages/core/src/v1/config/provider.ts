@@ -133,6 +133,7 @@ export const Model = Schema.Struct({
       ),
     }),
   ),
+  // kilocode_change start - allow partial limits and null sentinels for custom providers
   limit: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -141,17 +142,20 @@ export const Model = Schema.Struct({
         output: Schema.optional(Schema.NullOr(Schema.Finite)),
       }),
     ),
-  ), // kilocode_change - allow partial limits and null sentinels for custom providers
+  ),
   modalities: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
-        input: Schema.optional(Schema.mutable(Schema.Array(Schema.Literals(["text", "audio", "image", "video", "pdf"])))),
+        input: Schema.optional(
+          Schema.mutable(Schema.Array(Schema.Literals(["text", "audio", "image", "video", "pdf"]))),
+        ),
         output: Schema.optional(
           Schema.mutable(Schema.Array(Schema.Literals(["text", "audio", "image", "video", "pdf"]))),
         ),
       }),
     ),
-  ), // kilocode_change - allow null sentinel so removed modalities can be deleted via stripNulls on save
+  ),
+  // kilocode_change end
   experimental: Schema.optional(Schema.Boolean),
   status: Schema.optional(ModelStatus),
   provider: Schema.optional(

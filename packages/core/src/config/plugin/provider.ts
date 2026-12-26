@@ -102,7 +102,15 @@ export const Plugin = define({
                   }))
                 }
                 if (config.disabled !== undefined) model.enabled = !config.disabled
-                if (config.limit !== undefined) model.limit = { ...model.limit, ...config.limit }
+                // kilocode_change start - merge only defined partial limit overrides so required v2 fields stay numeric
+                if (config.limit !== undefined) {
+                  const limit = { ...model.limit }
+                  if (config.limit.context !== undefined) limit.context = config.limit.context
+                  if (config.limit.input !== undefined) limit.input = config.limit.input
+                  if (config.limit.output !== undefined) limit.output = config.limit.output
+                  model.limit = limit
+                }
+                // kilocode_change end
               })
             }
           }

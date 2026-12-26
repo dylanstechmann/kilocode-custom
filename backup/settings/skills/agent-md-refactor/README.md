@@ -46,7 +46,7 @@ Before restructuring, the skill identifies conflicting instructions that need re
 Extracts only what truly belongs in the root file - information that applies to every single task:
 
 | Keep in Root | Move Out |
-|-------------|----------|
+|---|---|
 | One-sentence project description | Language-specific conventions |
 | Non-standard package manager | Testing guidelines |
 | Custom build/test commands | Code style details |
@@ -203,7 +203,7 @@ Brief context for when these guidelines apply.
 ## Anti-Patterns to Avoid
 
 | Avoid | Why | Instead |
-|-------|-----|---------|
+|---|---|---|
 | Keeping everything in root | Bloated, hard to maintain | Split into linked files |
 | Too many categories | Fragmentation, navigation overhead | Consolidate related topics |
 | Vague instructions | Wastes tokens, no value | Be specific or delete |

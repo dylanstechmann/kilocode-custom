@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 workspace="${KILO_WORKSPACE:-/workspace}"
@@ -9,6 +10,8 @@ archive="${HOME}/.local/share/kilocode-custom-settings-restore/${stamp}"
 save() {
   local dest="$1"
   if [[ -e "$dest" ]]; then
+    mkdir -p "$archive"
+    chmod 700 "$archive"
     mkdir -p "${archive}$(dirname "$dest")"
     cp -a "$dest" "${archive}${dest}"
   fi
@@ -18,7 +21,8 @@ put() {
   local src="$1"
   local dest="$2"
   save "$dest"
-  install -D -m 600 "$src" "$dest"
+  mkdir -p "$(dirname "$dest")"
+  install -m 600 "$src" "$dest"
 }
 
 put "$root/settings/kilo/kilo.jsonc" "$HOME/.config/kilo/kilo.jsonc"
@@ -38,4 +42,4 @@ for skill in "$root"/settings/skills/*; do
 done
 
 printf 'Previous files, if any, were saved under:\n%s\n' "$archive"
-printf 'Settings restored. Fill credential placeholders, review local paths, and restart Kilo/VS Code.\n'
+printf 'Settings restored. Fill REPLACE_WITH_... placeholders ONLY in %s/.config/kilo/kilo.jsonc (never in backup/), review local paths, and restart Kilo/VS Code.\n' "$HOME"

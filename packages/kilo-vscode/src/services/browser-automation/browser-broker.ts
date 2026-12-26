@@ -17,7 +17,9 @@ import {
   type BrowserRuntimeProbe,
   findPlaywrightChromium,
   hasSystemChrome,
+  isUnsandboxedPublicAllowed,
   options,
+  probeUserNamespaceSandbox,
 } from "./browser-runtime"
 import { BrowserStream } from "./browser-stream"
 import { BrowserNetwork } from "./browser-network"
@@ -267,6 +269,7 @@ export class BrowserBroker {
   private tools: BrowserDevtools | undefined
   private browser: BrowserContextFactory | undefined
   private browserStarting: Promise<BrowserContextFactory> | undefined
+  private unsandboxed = false
   private starting: Promise<void> | undefined
   private closed = false
 
@@ -541,6 +544,7 @@ export class BrowserBroker {
   ): Promise<BrowserState> {
     this.available()
     const url = this.validate(target)
+    await this.assertPublicSandboxPolicy(url)
     const existing = this.entries.get(this.key(scope.sessionId, scope.projectId))
     if (existing) {
       if (existing.route.directory !== scope.directory) throw new Error("Browser session directory cannot change")
@@ -623,6 +627,16 @@ export class BrowserBroker {
         approve: async (target) => {
           const identity = { browserId: entry.browserId, navigation: entry.state.navigation }
           if (!this.view(scope.sessionId, scope.projectId, identity)) return false
+          if (
+            this.unsandboxed &&
+            target.protocol === "https:" &&
+            !isUnsandboxedPublicAllowed(process.env, this.opts.runtime)
+          ) {
+            this.opts.log(
+              `Blocked navigation to public HTTPS origin (${target.origin}) while Chromium is running with --no-sandbox.`,
+            )
+            return false
+          }
           entry.waiting.add(target.origin)
           try {
             const approved = await this.approve(entry.route, target, entry.owner)
@@ -821,6 +835,7 @@ export class BrowserBroker {
     await this.browserStarting?.catch((error: unknown) => this.opts.log("Browser startup failed", error))
     await this.browser?.close().catch((error: unknown) => this.opts.log("Browser close failed", error))
     this.browser = undefined
+    this.unsandboxed = false
     this.debugging = undefined
     this.tools?.dispose()
     this.tools = undefined
@@ -842,6 +857,38 @@ export class BrowserBroker {
     void this.disposeAsync().catch((error: unknown) => this.opts.log("Browser broker dispose failed", error))
   }
 
+  private async resolveRuntime(): Promise<{
+    probe: BrowserRuntimeProbe
+    probeRuntime: boolean
+    noSandbox: boolean
+    allowPublic: boolean
+  }> {
+    const probe = this.opts.runtime
+    const probeRuntime = !this.opts.launch || probe !== undefined
+    if (!probeRuntime) {
+      return {
+        probe: { userNamespaceSandbox: true },
+        probeRuntime: false,
+        noSandbox: false,
+        allowPublic: true,
+      }
+    }
+    const userNamespaceSandbox = await probeUserNamespaceSandbox(probe)
+    const resolved: BrowserRuntimeProbe = { ...probe, userNamespaceSandbox }
+    const noSandbox = (resolved.platform ?? process.platform) === "linux" && !userNamespaceSandbox
+    const allowPublic = isUnsandboxedPublicAllowed(process.env, resolved)
+    return { probe: resolved, probeRuntime: true, noSandbox, allowPublic }
+  }
+
+  private async assertPublicSandboxPolicy(url: URL): Promise<void> {
+    if (url.protocol !== "https:") return
+    const runtime = await this.resolveRuntime()
+    if (!runtime.noSandbox || runtime.allowPublic) return
+    throw new Error(
+      "Public HTTPS browsing is blocked when Chromium runs without a Linux user-namespace sandbox (--no-sandbox). Use local http://localhost URLs, enable Linux user namespaces, or set KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC=1 to opt in.",
+    )
+  }
+
   private ensureBrowser(): Promise<BrowserContextFactory> {
     if (this.closed) return Promise.reject(new Error("Browser broker is closed"))
     if (this.browser) return Promise.resolve(this.browser)
@@ -849,9 +896,8 @@ export class BrowserBroker {
     let system = this.opts.useSystemChrome?.() !== false
     const starting = (async () => {
       const port = this.opts.launch ? undefined : await reserve()
-      const probe = this.opts.runtime
+      const { probe, probeRuntime, noSandbox, allowPublic } = await this.resolveRuntime()
       const canFallback = this.opts.fallback?.() === true
-      const probeRuntime = !this.opts.launch || probe !== undefined
       if (system && canFallback && probeRuntime && !hasSystemChrome(process.env, probe)) {
         const playwright = findPlaywrightChromium(process.env, probe)
         if (playwright) {
@@ -862,6 +908,13 @@ export class BrowserBroker {
         }
       }
       const base = options(system, port, process.env, probe)
+      if (noSandbox) {
+        this.opts.log(
+          allowPublic
+            ? "Linux user-namespace sandbox is unavailable; launching Chromium with --no-sandbox (public HTTPS browsing explicitly enabled via KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC=1)."
+            : "Linux user-namespace sandbox is unavailable; launching Chromium with --no-sandbox (restricted to local loopback URLs; set KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC=1 to opt in to public HTTPS).",
+        )
+      }
       const gateway = await BrowserProxy.start("deny")
       this.proxies.add(gateway)
       this.gateway = gateway
@@ -898,6 +951,7 @@ export class BrowserBroker {
       })
       this.debugging = ("debugging" in browser ? browser.debugging : undefined) ?? port
       this.browser = browser
+      this.unsandboxed = noSandbox
       browser.on?.("disconnected", () => this.lost(browser))
       return browser
     })()
@@ -928,6 +982,7 @@ export class BrowserBroker {
     if (this.closed || this.browser !== browser) return
     this.opts.log("Browser disconnected")
     this.browser = undefined
+    this.unsandboxed = false
     this.debugging = undefined
     void this.release()
     for (const entry of this.entries.values()) this.kill(entry, CRASHED)

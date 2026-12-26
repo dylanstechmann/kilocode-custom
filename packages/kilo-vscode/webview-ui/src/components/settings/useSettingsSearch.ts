@@ -57,6 +57,13 @@ export function useSettingsSearch(opts: {
   const select = (result: SettingsSearchResult) => {
     opts.onSelectTab(result.tab)
     clear()
+    if (
+      typeof document !== "undefined" &&
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement.closest('[data-component="settings-search"]')
+    ) {
+      document.activeElement.blur()
+    }
     if (result.tabOnly) return
     reveal(opts.translate(result.titleKey))
   }

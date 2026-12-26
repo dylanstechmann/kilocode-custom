@@ -1397,5 +1397,36 @@ describe("Config", () => {
       }),
     ),
   )
+  // kilocode_change start - partial v1 token limits omit nullish keys during migration
+  it.effect("migrates partial and nullish v1 model token limits without undefined own keys", () =>
+    Effect.sync(() => {
+      const migrated = v1({
+        provider: {
+          custom: {
+            models: {
+              contextOnly: { name: "Context Only", limit: { context: 1000000 } },
+              inputOnly: { name: "Input Only", limit: { input: 200000 } },
+              outputOnly: { name: "Output Only", limit: { output: 16384 } },
+              partialNulls: { name: "Partial Nulls", limit: { context: 128000, output: null } },
+              allNulls: { name: "All Nulls", limit: { context: null, input: null, output: null } },
+              cleared: { name: "Cleared", limit: null },
+            },
+          },
+        },
+      })
+
+      const models = migrated.providers?.custom?.models
+      expect(models?.contextOnly?.limit).toEqual({ context: 1000000 })
+      expect(Object.keys(models?.contextOnly?.limit ?? {})).toEqual(["context"])
+      expect(models?.inputOnly?.limit).toEqual({ input: 200000 })
+      expect(Object.keys(models?.inputOnly?.limit ?? {})).toEqual(["input"])
+      expect(models?.outputOnly?.limit).toEqual({ output: 16384 })
+      expect(Object.keys(models?.outputOnly?.limit ?? {})).toEqual(["output"])
+      expect(models?.partialNulls?.limit).toEqual({ context: 128000 })
+      expect(Object.keys(models?.partialNulls?.limit ?? {})).toEqual(["context"])
+      expect(models?.allNulls?.limit).toBeUndefined()
+      expect(models?.cleared?.limit).toBeUndefined()
+    }),
+  )
   // kilocode_change end
 })

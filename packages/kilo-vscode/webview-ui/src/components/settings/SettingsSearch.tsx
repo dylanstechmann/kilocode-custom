@@ -81,19 +81,26 @@ const SettingsSearch: Component<SettingsSearchProps> = (props) => {
     if (event.key === "Enter") {
       event.preventDefault()
       event.stopPropagation()
+      const hasActive = Boolean(props.activeId)
       props.onChoose()
+      if (hasActive) inputRef?.blur()
       return
     }
     if (event.key === "Escape") {
       event.preventDefault()
       event.stopPropagation()
       props.onDismiss()
+      inputRef?.blur()
     }
   }
 
   return (
     <div data-component="settings-search" data-open={props.query.length > 0}>
-      <div data-slot="settings-search-box">
+      <div
+        data-slot="settings-search-box"
+        title={language.t("settings.search.placeholder")}
+        onClick={() => inputRef?.focus()}
+      >
         <Icon name="magnifying-glass" size="small" />
         <input
           ref={inputRef}

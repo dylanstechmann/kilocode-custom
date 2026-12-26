@@ -13637,6 +13637,22 @@
               "type": "string"
             },
             "required": false
+          },
+          {
+            "name": "sessionID",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "override",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
           }
         ],
         "responses": {
@@ -13661,7 +13677,7 @@
             }
           }
         },
-        "description": "Retrieve the current code indexing status for the active project.",
+        "description": "Retrieve the current code indexing status for the active project or session.",
         "summary": "Get indexing status",
         "x-codeSamples": [
           {
@@ -13686,6 +13702,22 @@
           },
           {
             "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "sessionID",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "override",
             "in": "query",
             "schema": {
               "type": "string"
@@ -13719,12 +13751,82 @@
             }
           }
         },
-        "description": "Retrieve code indexing warnings for the active project.",
+        "description": "Retrieve code indexing warnings for the active project or session.",
         "summary": "Get indexing warnings",
         "x-codeSamples": [
           {
             "lang": "js",
             "source": "import { createKiloClient } from \"@kilocode/sdk\"\n\nconst client = createKiloClient()\nawait client.indexing.warnings({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/indexing/rescan": {
+      "post": {
+        "tags": ["indexing"],
+        "operationId": "indexing.rescan",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "sessionID",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "override",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Indexing status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexingStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Trigger an incremental rescan for the active project or session.",
+        "summary": "Trigger indexing rescan",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createKiloClient } from \"@kilocode/sdk\"\n\nconst client = createKiloClient()\nawait client.indexing.rescan({\n  ...\n})"
           }
         ]
       }
@@ -13859,6 +13961,317 @@
           {
             "lang": "js",
             "source": "import { createKiloClient } from \"@kilocode/sdk\"\n\nconst client = createKiloClient()\nawait client.indexing.consent({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/indexing/databases": {
+      "get": {
+        "tags": ["indexing"],
+        "operationId": "indexing.databases",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Vector databases and collections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VectorDatabaseListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "List all discovered LanceDB vector databases and saved multi-folder collections.",
+        "summary": "List vector databases",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createKiloClient } from \"@kilocode/sdk\"\n\nconst client = createKiloClient()\nawait client.indexing.databases({\n  ...\n})"
+          }
+        ]
+      },
+      "post": {
+        "tags": ["indexing"],
+        "operationId": "indexing.createDatabase",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Created vector database",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VectorDatabaseMutationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Create a single-folder, multi-folder, or whole-workspace vector database/collection.",
+        "summary": "Create vector database",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "includePaths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "provider": {
+                    "type": "string",
+                    "enum": [
+                      "kilo",
+                      "openai",
+                      "ollama",
+                      "openai-compatible",
+                      "gemini",
+                      "mistral",
+                      "vercel-ai-gateway",
+                      "bedrock",
+                      "openrouter",
+                      "voyage"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "dimension": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "watcherMode": {
+                    "type": "string",
+                    "enum": ["live", "manual"]
+                  },
+                  "startNow": {
+                    "type": "boolean"
+                  }
+                },
+                "required": ["includePaths"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createKiloClient } from \"@kilocode/sdk\"\n\nconst client = createKiloClient()\nawait client.indexing.createDatabase({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/indexing/databases/action": {
+      "post": {
+        "tags": ["indexing"],
+        "operationId": "indexing.databaseAction",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Database action result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VectorDatabaseMutationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Start, pause, rescan, compact, prune, clear, or delete a vector database.",
+        "summary": "Run vector database action",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": ["start", "pause", "rescan", "compact", "prune", "clear", "delete"]
+                  }
+                },
+                "required": ["id", "action"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createKiloClient } from \"@kilocode/sdk\"\n\nconst client = createKiloClient()\nawait client.indexing.databaseAction({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/indexing/databases/merge": {
+      "post": {
+        "tags": ["indexing"],
+        "operationId": "indexing.mergeDatabases",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Merged vector database result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VectorDatabaseMutationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Merge two or more vector databases into a virtual collection or physical snapshot copy while keeping originals intact.",
+        "summary": "Merge vector databases",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "sourceIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": ["virtual", "physical"]
+                  }
+                },
+                "required": ["name", "sourceIds", "mode"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createKiloClient } from \"@kilocode/sdk\"\n\nconst client = createKiloClient()\nawait client.indexing.mergeDatabases({\n  ...\n})"
           }
         ]
       }
@@ -39856,6 +40269,11 @@
             "type": "integer",
             "exclusiveMinimum": 0
           },
+          "scannerBatchConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
           "fileExtensions": {
             "type": "array",
             "items": {
@@ -39863,6 +40281,21 @@
               "pattern": "^\\s*\\.?[A-Za-z0-9][A-Za-z0-9_+-]*\\s*$"
             },
             "minItems": 1
+          },
+          "includePaths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "watcherDebounceMs": {
+            "type": "integer",
+            "minimum": 250,
+            "maximum": 60000
+          },
+          "watcherMode": {
+            "type": "string",
+            "enum": ["live", "manual"]
           }
         },
         "additionalProperties": false
@@ -40112,6 +40545,180 @@
               "chunkTimeout": {
                 "type": "integer",
                 "exclusiveMinimum": 0
+              },
+              "provider": {
+                "type": "object",
+                "properties": {
+                  "sort": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": ["price", "throughput", "latency"]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "by": {
+                            "type": "string",
+                            "enum": ["price", "throughput", "latency"]
+                          },
+                          "partition": {
+                            "type": "string",
+                            "enum": ["model", "none"]
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ],
+                    "description": "Sort OpenRouter providers by price, throughput, or latency"
+                  },
+                  "order": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "only": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "ignore": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allow_fallbacks": {
+                    "type": "boolean"
+                  },
+                  "require_parameters": {
+                    "type": "boolean"
+                  },
+                  "data_collection": {
+                    "type": "string",
+                    "enum": ["allow", "deny"]
+                  },
+                  "zdr": {
+                    "type": "boolean"
+                  },
+                  "quantizations": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": ["int4", "int8", "fp4", "fp6", "fp8", "fp16", "bf16", "fp32", "unknown"]
+                    }
+                  },
+                  "preferred_min_throughput": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "p50": {
+                            "type": "number"
+                          },
+                          "p75": {
+                            "type": "number"
+                          },
+                          "p90": {
+                            "type": "number"
+                          },
+                          "p99": {
+                            "type": "number"
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ],
+                    "description": "Preferred minimum throughput in tokens per second (number or percentile thresholds)"
+                  },
+                  "preferred_max_latency": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "p50": {
+                            "type": "number"
+                          },
+                          "p75": {
+                            "type": "number"
+                          },
+                          "p90": {
+                            "type": "number"
+                          },
+                          "p99": {
+                            "type": "number"
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ],
+                    "description": "Preferred maximum latency (TTFT) in seconds (number or percentile thresholds)"
+                  },
+                  "max_price": {
+                    "type": "object",
+                    "properties": {
+                      "prompt": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "completion": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "image": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "audio": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "request": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                }
               }
             },
             "additionalProperties": {}
@@ -40248,7 +40855,6 @@
                       "type": "number"
                     }
                   },
-                  "required": ["context", "output"],
                   "additionalProperties": false
                 },
                 "modalities": {
@@ -41033,6 +41639,10 @@
                   }
                 ],
                 "description": "Percentage of the model input/context window that triggers automatic compaction. The reserved safety buffer still applies if it would compact sooner."
+              },
+              "context_window": {
+                "type": "integer",
+                "exclusiveMinimum": 0
               },
               "prune": {
                 "type": "boolean"
@@ -45880,6 +46490,158 @@
           }
         },
         "required": ["defaultModel", "models", "aliases"],
+        "additionalProperties": false
+      },
+      "VectorDatabaseEntry": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["unit", "virtual", "physical"]
+          },
+          "workspacePath": {
+            "type": "string"
+          },
+          "includePaths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "isWholeWorkspace": {
+            "type": "boolean"
+          },
+          "dbName": {
+            "type": "string"
+          },
+          "dbPath": {
+            "type": "string"
+          },
+          "cachePath": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string",
+            "enum": [
+              "kilo",
+              "openai",
+              "ollama",
+              "openai-compatible",
+              "gemini",
+              "mistral",
+              "vercel-ai-gateway",
+              "bedrock",
+              "openrouter",
+              "voyage"
+            ]
+          },
+          "modelId": {
+            "type": "string"
+          },
+          "dimension": {
+            "type": "number"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "chunkCount": {
+            "type": "number"
+          },
+          "fileCount": {
+            "type": "number"
+          },
+          "diskBytes": {
+            "type": "number"
+          },
+          "updatedAt": {
+            "type": "number"
+          },
+          "watcherMode": {
+            "type": "string",
+            "enum": ["live", "manual"]
+          },
+          "sourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "inWorkspace": {
+            "type": "boolean"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/IndexingStatus"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "workspacePath",
+          "includePaths",
+          "isWholeWorkspace",
+          "provider",
+          "modelId",
+          "dimension",
+          "complete",
+          "chunkCount",
+          "fileCount",
+          "diskBytes",
+          "updatedAt",
+          "inWorkspace",
+          "running",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "VectorDatabaseListResponse": {
+        "type": "object",
+        "properties": {
+          "workspacePath": {
+            "type": "string"
+          },
+          "lancedbDirectory": {
+            "type": "string"
+          },
+          "totalDiskBytes": {
+            "type": "number"
+          },
+          "databases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VectorDatabaseEntry"
+            }
+          }
+        },
+        "required": ["workspacePath", "lancedbDirectory", "totalDiskBytes", "databases"],
+        "additionalProperties": false
+      },
+      "VectorDatabaseMutationResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          },
+          "databases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VectorDatabaseEntry"
+            }
+          }
+        },
+        "required": ["ok", "message", "databases"],
         "additionalProperties": false
       },
       "ConflictError": {
@@ -52896,6 +53658,9 @@
             "properties": {
               "status": {
                 "$ref": "#/components/schemas/IndexingStatus"
+              },
+              "targetKey": {
+                "type": "string"
               }
             },
             "required": ["status"],

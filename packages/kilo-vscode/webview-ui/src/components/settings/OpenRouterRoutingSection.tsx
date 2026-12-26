@@ -98,8 +98,18 @@ const OpenRouterRoutingSection: Component = () => {
           gap: "12px",
         }}
       >
-        <div style={{ display: "flex", "flex-direction": "column", gap: "2px", flex: "1", "min-width": "min(180px, 100%)" }}>
-          <span style={{ "font-size": "var(--kilo-font-size-13)", "font-weight": "500", color: "var(--vscode-foreground)" }}>
+        <div
+          style={{
+            display: "flex",
+            "flex-direction": "column",
+            gap: "2px",
+            flex: "1",
+            "min-width": "min(180px, 100%)",
+          }}
+        >
+          <span
+            style={{ "font-size": "var(--kilo-font-size-13)", "font-weight": "500", color: "var(--vscode-foreground)" }}
+          >
             Provider Sorting
           </span>
           <span style={{ "font-size": "var(--kilo-font-size-11)", color: "var(--vscode-descriptionForeground)" }}>
@@ -180,7 +190,11 @@ const OpenRouterRoutingSection: Component = () => {
               }}
             >
               <span style={{ "font-size": "var(--kilo-font-size-12)" }}>Zero Data Retention (ZDR) only</span>
-              <Switch checked={routing().zdr === true} onChange={(checked) => save({ zdr: checked ? true : null })} hideLabel>
+              <Switch
+                checked={routing().zdr === true}
+                onChange={(checked) => save({ zdr: checked ? true : null })}
+                hideLabel
+              >
                 Zero Data Retention (ZDR) only
               </Switch>
             </div>

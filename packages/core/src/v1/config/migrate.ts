@@ -295,14 +295,17 @@ function migrateModel(info: typeof ConfigProviderV1.Model.Type, packageName?: st
     // kilocode_change end
     cost: costs,
     disabled: info.status === "deprecated" ? true : undefined,
-    limit:
-      info.limit == null
-        ? undefined
-        : {
-            context: info.limit.context == null ? undefined : int(info.limit.context),
-            input: info.limit.input == null ? undefined : int(info.limit.input),
-            output: info.limit.output == null ? undefined : int(info.limit.output),
-          },
+    // kilocode_change start - omit nullish keys when migrating partial v1 token limits
+    limit: (() => {
+      if (info.limit == null) return undefined
+      const limit = {
+        ...(info.limit.context == null ? {} : { context: int(info.limit.context) }),
+        ...(info.limit.input == null ? {} : { input: int(info.limit.input) }),
+        ...(info.limit.output == null ? {} : { output: int(info.limit.output) }),
+      }
+      return Object.keys(limit).length > 0 ? limit : undefined
+    })(),
+    // kilocode_change end
   }
 }
 

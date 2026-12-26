@@ -1,3 +1,7 @@
+.settings-view {
+  container-type: inline-size;
+}
+
 .settings-display {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -6,6 +10,10 @@
 }
 
 @container (min-width: 1050px) {
+  .settings-view {
+    container-type: inline-size;
+  }
+
   .settings-display {
     grid-template-columns: minmax(320px, 1fr) minmax(360px, 1fr);
   }
@@ -188,6 +196,10 @@
   overflow-y: auto;
 }
 
+.settings-save-bar-error-details[hidden] {
+  display: none;
+}
+
 [data-slot="settings-row"] {
   display: flex;
   flex-wrap: wrap;
@@ -235,15 +247,54 @@
   [data-component="tabs"][data-orientation="vertical"][data-variant="settings"] [data-slot="tabs-list"] {
     padding: 8px;
     max-width: 52px;
-    transition: max-width 150ms ease;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    [data-component="tabs"][data-orientation="vertical"][data-variant="settings"] [data-slot="tabs-list"] {
+      transition: max-width 150ms ease;
+    }
+  }
+
+  [data-component="tabs"][data-orientation="vertical"][data-variant="settings"]:not(
+      :has([data-slot="settings-search-box"]:focus-within, [data-component="settings-search"][data-open="true"])
+    )
+    [data-slot="settings-search-box"] {
+    justify-content: center;
+    gap: 0;
+    padding: 3px;
+    cursor: pointer;
+
+    input {
+      flex: 0 0 0;
+      width: 0;
+      padding: 0;
+      opacity: 0;
+    }
   }
 
   [data-component="tabs"][data-orientation="vertical"][data-variant="settings"]:has(
       [data-slot="settings-search-box"]:focus-within,
       [data-component="settings-search"][data-open="true"]
-    )
+    ) {
+    flex-direction: column;
+
     [data-slot="tabs-list"] {
-    max-width: 164px;
+      width: 100%;
+      max-width: none;
+      height: auto;
+      flex-shrink: 0;
+      padding: 8px 12px;
+      border-inline-end: none;
+      border-bottom: 1px solid var(--border-weak-base);
+    }
+
+    [data-slot="settings-search-slot"] {
+      margin-bottom: 0;
+    }
+
+    [data-slot="tabs-trigger-wrapper"] {
+      display: none;
+    }
   }
 
   [data-component="tabs"][data-orientation="vertical"][data-variant="settings"] [data-slot="settings-search-shortcut"] {
@@ -258,6 +309,16 @@
 
   [data-slot="settings-row"] [data-slot="settings-row-input"] {
     max-width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-save-bar-error-chevron {
+    transition: none;
+  }
+
+  .settings-search-flash {
+    animation: none;
   }
 }
 
@@ -351,6 +412,7 @@
   border-radius: 4px;
   background: var(--vscode-input-background, var(--background-base));
   color: var(--vscode-input-foreground, var(--text-base));
+  cursor: text;
 
   &:focus-within {
     border-color: var(--vscode-focusBorder);

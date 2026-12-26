@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test"
+import { describe, expect, it, spyOn } from "bun:test"
 import { createKiloClient, type PermissionManagedState } from "@kilocode/sdk/v2/client"
 import {
   connectProvider,
@@ -101,6 +101,66 @@ describe("fetchCustomModels", () => {
         { id: "glm-5.4-abliterated", name: "glm-5.4-abliterated", limit: { context: 1048576, output: 131072 } },
       ])
     } finally {
+      await server.stop(true)
+    }
+  })
+
+  it("suppresses hydrated keys on baseURL mismatch and logs hydration failures without leaking key material", async () => {
+    const requests: string[] = []
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/permission/policy") {
+          return Response.json({ status: "personal" } satisfies PermissionManagedState)
+        }
+        requests.push(req.headers.get("Authorization") ?? "")
+        return Response.json({ data: [{ id: "m1" }] })
+      },
+    })
+    const client = createKiloClient({ baseUrl: server.url.origin })
+    const warnings: string[] = []
+    const warnSpy = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "))
+    })
+    try {
+      // Mismatched baseURL must NOT send the hydrated stored key
+      await fetchCustomModels(
+        client,
+        "/project",
+        () => true,
+        () => ({
+          baseURL: server.url.origin,
+          apiKey: undefined,
+          providerID: "custom",
+          storedKeys: {},
+          hydrateStoredKeys: async () => ({
+            custom: { key: "sk-must-not-leak", baseURL: "https://other-host.example/v1" },
+          }),
+        }),
+      )
+      expect(requests).toEqual([""])
+
+      // Failing hydration logs a warning and continues unauthenticated
+      await fetchCustomModels(
+        client,
+        "/project",
+        () => true,
+        () => ({
+          baseURL: server.url.origin,
+          apiKey: undefined,
+          providerID: "custom",
+          storedKeys: {},
+          hydrateStoredKeys: async () => {
+            throw new Error("provider list unavailable")
+          },
+        }),
+      )
+      expect(requests).toEqual(["", ""])
+      expect(warnings.some((line) => line.includes("failed to hydrate stored provider keys"))).toBe(true)
+      expect(warnings.join("\n")).not.toContain("sk-must-not-leak")
+    } finally {
+      warnSpy.mockRestore()
       await server.stop(true)
     }
   })
@@ -551,7 +611,16 @@ describe("saveCustomProvider", () => {
       },
     }
 
-    await saveCustomProvider(ctx, "req", "refuseless_openai_compatible", payload, undefined, false, null, setCachedConfig)
+    await saveCustomProvider(
+      ctx,
+      "req",
+      "refuseless_openai_compatible",
+      payload,
+      undefined,
+      false,
+      null,
+      setCachedConfig,
+    )
 
     expect(calls.config).toHaveLength(1)
     const saved = (
@@ -932,6 +1001,67 @@ describe("fetchProviderData", () => {
       myprovider: { key: "sk-stored", baseURL: "https://example.com/v1" },
     })
     expect(result.response.all.every((item) => !("key" in (item as Record<string, unknown>)))).toBe(true)
+  })
+
+  it("strips options.apiKey from webview payloads in both key and options-only branches", async () => {
+    const client = {
+      provider: {
+        list: async () => ({
+          data: {
+            all: [
+              {
+                id: "options-only",
+                name: "Options Only",
+                source: "config",
+                env: [],
+                options: { baseURL: "https://api.example.com/v1", apiKey: "sk-option-secret", headers: { "X-A": "1" } },
+                models: {},
+              },
+              {
+                id: "both-keys",
+                name: "Both Keys",
+                source: "config",
+                key: "sk-top-secret",
+                env: [],
+                options: { baseURL: "https://both.example.com/v1", apiKey: "sk-dup-secret" },
+                models: {},
+              },
+              {
+                id: "no-url-option",
+                name: "No URL Option",
+                source: "config",
+                env: [],
+                options: { apiKey: "sk-orphan-secret" },
+                models: {},
+              },
+            ],
+            connected: [],
+            default: {},
+          },
+        }),
+        auth: async () => ({ data: {} }),
+      },
+      kilo: {
+        authStatus: async () => ({ data: { authenticated: false } }),
+      },
+    } as unknown as Parameters<typeof fetchProviderData>[0]
+
+    const result = await fetchProviderData(client, "/tmp")
+
+    expect(result.storedKeys).toEqual({
+      "options-only": { key: "sk-option-secret", baseURL: "https://api.example.com/v1" },
+      "both-keys": { key: "sk-top-secret", baseURL: "https://both.example.com/v1" },
+    })
+    const serialized = JSON.stringify(result.response.all)
+    expect(serialized).not.toContain("sk-option-secret")
+    expect(serialized).not.toContain("sk-top-secret")
+    expect(serialized).not.toContain("sk-dup-secret")
+    expect(serialized).not.toContain("sk-orphan-secret")
+
+    const optionsOnly = result.response.all.find((item) => item.id === "options-only") as unknown as {
+      options?: Record<string, unknown>
+    }
+    expect(optionsOnly.options).toEqual({ baseURL: "https://api.example.com/v1", headers: { "X-A": "1" } })
   })
 })
 

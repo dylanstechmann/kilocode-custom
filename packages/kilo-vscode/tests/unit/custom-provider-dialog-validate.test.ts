@@ -308,4 +308,24 @@ describe("validateCustomProvider – variant name validation", () => {
     expect(m2.reasoning).toBe(true)
     expect(m2.modalities).toBeUndefined()
   })
+
+  it("preserves hand-written limit.input even when context and output fields are cleared", () => {
+    const form = base()
+    form.models[0].contextLimit = ""
+    form.models[0].inputLimit = 200000
+    form.models[0].outputLimit = ""
+    const out = validateCustomProvider(args(form))
+    expect(out.result).toBeDefined()
+    const saved = out.result!.config.models["model-1"] as Record<string, unknown>
+    expect(saved.limit).toEqual({ input: 200000 })
+
+    form.models[0].contextLimit = "262144"
+    form.models[0].outputLimit = "32768"
+    const both = validateCustomProvider(args(form))
+    expect((both.result!.config.models["model-1"] as Record<string, unknown>).limit).toEqual({
+      context: 262144,
+      input: 200000,
+      output: 32768,
+    })
+  })
 })

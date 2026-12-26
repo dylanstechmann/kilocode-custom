@@ -34,7 +34,7 @@ Use this skill when:
 ## Quick Reference
 
 | Phase | Action | Output |
-|-------|--------|--------|
+|---|---|---|
 | 1. Analyze | Find contradictions | List of conflicts to resolve |
 | 2. Extract | Identify essentials | Core instructions for root file |
 | 3. Categorize | Group remaining instructions | Logical categories |
@@ -75,7 +75,7 @@ Extract ONLY what belongs in the root agent file. The root should be minimal - i
 
 **Essential content (keep in root):**
 | Category | Example |
-|----------|---------|
+|---|---|
 | Project description | One sentence: "A React dashboard for analytics" |
 | Package manager | Only if not npm (e.g., "Uses pnpm") |
 | Non-standard commands | Custom build/test/typecheck commands |
@@ -98,7 +98,7 @@ Organize remaining instructions into logical categories.
 
 **Common categories:**
 | Category | Contents |
-|----------|----------|
+|---|---|
 | `typescript.md` | TS conventions, type patterns, strict mode rules |
 | `testing.md` | Test frameworks, coverage, mocking patterns |
 | `code-style.md` | Formatting, naming, comments, structure |
@@ -190,7 +190,7 @@ Identify instructions that should be removed entirely.
 
 **Delete if:**
 | Criterion | Example | Why Delete |
-|-----------|---------|------------|
+|---|---|---|
 | Redundant | "Use TypeScript" (in a .ts project) | Agent already knows |
 | Too vague | "Write clean code" | Not actionable |
 | Overly obvious | "Don't introduce bugs" | Wastes context |
@@ -229,7 +229,7 @@ Identify instructions that should be removed entirely.
 ## Anti-Patterns
 
 | Avoid | Why | Instead |
-|-------|-----|---------|
+|---|---|---|
 | Keeping everything in root | Bloated, hard to maintain | Split into linked files |
 | Too many categories | Fragmentation | Consolidate related topics |
 | Vague instructions | Wastes tokens, no value | Be specific or delete |

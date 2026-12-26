@@ -4,7 +4,9 @@ import {
   hasSystemChrome,
   hasUserNamespaceSandbox,
   isLinuxContainer,
+  isUnsandboxedPublicAllowed,
   options,
+  probeUserNamespaceSandbox,
 } from "../../src/services/browser-automation/browser-runtime"
 
 const hostProbe = {
@@ -87,9 +89,7 @@ describe("browser runtime isolation", () => {
       "--remote-debugging-address=127.0.0.1",
       "--remote-debugging-port=9222",
     ])
-    expect(containerConfig.executablePath).toBe(
-      "/home/vscode/.cache/ms-playwright/chromium-1247/chrome-linux64/chrome",
-    )
+    expect(containerConfig.executablePath).toBe("/home/vscode/.cache/ms-playwright/chromium-1247/chrome-linux64/chrome")
 
     const macConfig = options(true, undefined, {}, { platform: "darwin", userNamespaceSandbox: false })
     expect(macConfig.chromiumSandbox).toBe(true)
@@ -148,12 +148,7 @@ describe("browser runtime isolation", () => {
       {
         platform: "linux",
         existsSync: (p) => existing.has(p),
-        readdirSync: () => [
-          "chromium-1243",
-          "chromium-1247",
-          "chromium_headless_shell-1247",
-          "firefox-1572",
-        ],
+        readdirSync: () => ["chromium-1243", "chromium-1247", "chromium_headless_shell-1247", "firefox-1572"],
       },
     )
     expect(found).toEqual({
@@ -197,5 +192,60 @@ describe("browser runtime isolation", () => {
         },
       ),
     ).toBe(false)
+  })
+
+  test("prefers probe.env consistently across runtime helpers and probes userns asynchronously", async () => {
+    expect(
+      hasSystemChrome(
+        { CHROME_PATH: "/missing/chrome" },
+        {
+          platform: "linux",
+          env: { CHROME_PATH: "/custom/chrome" },
+          existsSync: (p) => p === "/custom/chrome",
+        },
+      ),
+    ).toBe(true)
+
+    expect(
+      findPlaywrightChromium(
+        { PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: "/missing/pw" },
+        {
+          platform: "linux",
+          env: { PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: "/custom/pw" },
+          existsSync: (p) => p === "/custom/pw",
+        },
+      ),
+    ).toEqual({ executablePath: "/custom/pw", kind: "chromium" })
+
+    const cfg = options(
+      true,
+      undefined,
+      { LANG: "from-arg" },
+      { ...hostProbe, env: { LANG: "from-probe", API_KEY: "secret" } },
+    )
+    expect(cfg.env).toEqual({ LANG: "from-probe" })
+
+    expect(isUnsandboxedPublicAllowed({ KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC: "1" })).toBe(true)
+    expect(
+      isUnsandboxedPublicAllowed(
+        { KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC: "1" },
+        { env: { KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC: "0" } },
+      ),
+    ).toBe(false)
+
+    expect(
+      await probeUserNamespaceSandbox({
+        platform: "linux",
+        existsSync: (p) => p === "/.dockerenv",
+        readFileSync: () => "",
+      }),
+    ).toBe(false)
+    expect(
+      await probeUserNamespaceSandbox({
+        platform: "linux",
+        existsSync: () => false,
+        readFileSync: () => "",
+      }),
+    ).toBe(true)
   })
 })
