@@ -1,6 +1,6 @@
 # Custom Kilo Code backup
 
-This private repository preserves a personal hobby and learning fork of [Kilo Code](https://github.com/Kilo-Org/kilocode) (built on [OpenCode](https://github.com/anomalyco/opencode)), along with sanitized configuration and workflow notes. Changes in this fork include AI-assisted development and automated test/build verification; live VS Code extension host behavior after a window reload is verified separately by the owner.
+This public repository preserves a personal hobby and learning fork of [Kilo Code](https://github.com/Kilo-Org/kilocode) (built on [OpenCode](https://github.com/anomalyco/opencode)), along with sanitized configuration and workflow notes. Changes in this fork include AI-assisted development and automated test/build verification; live VS Code extension host behavior after a window reload is verified separately by the owner.
 
 ## Upstream credits
 
@@ -14,7 +14,7 @@ This private repository preserves a personal hobby and learning fork of [Kilo Co
 - Snapshot install identity: `7.8.44-snapshot+<shortsha>.dylan-stechmann` (built to `/tmp/kilo-vscode-snapshots/kilo-vscode-snapshot-<shortsha>-dylan-stechmann.vsix`)
 - Release asset naming: `custom-kilo-code-<version>-<shortsha>.vsix` and `custom-kilo-code-<version>-<shortsha>.vsix.sha256` (e.g. `custom-kilo-code-7.8.44-<shortsha>.vsix`), matched to `HEAD` on `custom/dev-build`.
 
-The Git history contains the complete customized source (including container Playwright Chromium fallback + async sandbox detection, UTF-8 locale normalization, container sandbox diagnostics, versioned `0600` live `kilo serve` discovery lifecycle, partial custom-provider token-limit migration/preservation, and narrow-sidebar/accessibility UI fixes). The `backup/` directory contains sanitized settings, custom skills, and a settings restore helper. Matching release `.vsix` + `.sha256` artifacts are uploaded as private GitHub release assets on `dylanstechmann/kilocode-custom` (and ignored from Git via `.gitignore`).
+The Git history contains the complete customized source (including container Playwright Chromium fallback + async sandbox detection, UTF-8 locale normalization, container sandbox diagnostics, versioned `0600` live `kilo serve` discovery lifecycle, partial custom-provider token-limit migration/preservation, and narrow-sidebar/accessibility UI fixes). The `backup/` directory contains sanitized settings, custom skills, and a settings restore helper. Matching release `.vsix` + `.sha256` artifacts are uploaded as public GitHub release assets on `dylanstechmann/kilocode-custom` (and ignored from Git via `.gitignore`).
 
 ## Recover after a VS Code extension update
 

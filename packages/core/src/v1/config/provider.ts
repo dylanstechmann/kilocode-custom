@@ -16,17 +16,7 @@ const OpenRouterProviderSort = Schema.Union([
   }),
 ])
 
-const OpenRouterQuantization = Schema.Literals([
-  "int4",
-  "int8",
-  "fp4",
-  "fp6",
-  "fp8",
-  "fp16",
-  "bf16",
-  "fp32",
-  "unknown",
-])
+const OpenRouterQuantization = Schema.Literals(["int4", "int8", "fp4", "fp6", "fp8", "fp16", "bf16", "fp32", "unknown"])
 
 const OpenRouterPercentileThresholds = Schema.Struct({
   p50: Schema.optional(Schema.Finite),

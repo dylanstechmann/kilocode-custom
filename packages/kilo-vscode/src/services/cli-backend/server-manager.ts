@@ -410,7 +410,8 @@ export class ServerManager {
     //     from verification, matching what VS Code already does for its own
     //     requests. Users explicitly set that; we don't flip it ourselves.
     // All three are overridable by the user's environment.
-    const extraCaCerts = cfg.get<string>("extraCaCerts", "").trim()
+    const rawExtraCaCerts = cfg.get<unknown>("extraCaCerts", "")
+    const extraCaCerts = typeof rawExtraCaCerts === "string" ? rawExtraCaCerts.trim() : ""
     const proxyStrictSSL = vscode.workspace.getConfiguration("http").get<boolean>("proxyStrictSSL", true)
     const spawnEnv = resolveLocaleEnv({
       NODE_USE_SYSTEM_CA: "1",
