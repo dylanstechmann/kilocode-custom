@@ -1,8 +1,8 @@
 {
   "sourceBranch": "custom/dev-build",
-  "sourceCommit": "0b1546aed6c5ea4415a927ae0c9ffd382045e8f4",
+  "sourceCommit": "4e782d474378909e934d0de93433371180258c74",
   "extensionBaseVersion": "7.8.44",
-  "installedBuildIdentity": "7.8.44-snapshot+0b1546aed6.dylan-stechmann",
+  "installedBuildIdentity": "7.8.44-snapshot+4e782d4743.dylan-stechmann",
   "credentialsIncluded": false,
   "credentialPlaceholderPrefix": "REPLACE_WITH_",
   "settingsExcluded": [
