@@ -120,7 +120,7 @@ bun run --cwd packages/kilo-vscode build:check:production
 # 3. Package matching portable release VSIX + SHA-256 at repo root:
 SHORT_SHA="$(git rev-parse --short HEAD)"
 VERSION="$(bun -e 'console.log(require("./packages/kilo-vscode/package.json").version)')"
-(cd packages/kilo-vscode && bunx vsce package --no-dependencies --skip-license -o "../../custom-kilo-code-${VERSION}-${SHORT_SHA}.vsix")
+(cd packages/kilo-vscode && ./node_modules/.bin/vsce package --no-dependencies --skip-license -o "../../custom-kilo-code-${VERSION}-${SHORT_SHA}.vsix")
 sha256sum "custom-kilo-code-${VERSION}-${SHORT_SHA}.vsix" > "custom-kilo-code-${VERSION}-${SHORT_SHA}.vsix.sha256"
 
 # Optional: stage-install locally without reloading VS Code:
