@@ -1731,7 +1731,7 @@ export namespace KiloIndexing {
       readOnly,
     )
     const maxResults = effective.resolved.searchMaxResults ?? DEFAULT_SEARCH_LIMIT
-    if (readOnly && !effective.consented) {
+    if (readOnly && !effective.consented && sessionOverride?.enabled !== true) {
       return { caches: [], missing: [], maxResults, unconsented: true }
     }
     // Folders the workspace root ignore files exclude only ever produce empty stores and idle watchers.
@@ -1748,7 +1748,7 @@ export namespace KiloIndexing {
     const { units: folderSpecs, missing } = resolveSubfolderUnits(workspaceDir, includePaths, effective.baseline)
 
     if (folderSpecs.length === 0) {
-      return { caches: [], missing, maxResults }
+      return { caches: [], missing, maxResults, ...(readOnly && !effective.consented ? { unconsented: true } : {}) }
     }
 
     const isDefaultScope = sessionOverride === null
@@ -1782,20 +1782,28 @@ export namespace KiloIndexing {
 
     if (readOnly) {
       const existingCaches: Cache[] = []
+      const profileTarget = resolvedProfile ?? {
+        provider: effective.resolved.embedderProvider,
+        modelId: effective.resolved.modelId ?? "",
+        dimension: effective.resolved.modelDimension ?? 0,
+      }
       for (const { spec, key } of planned) {
         const direct = units.get(key)
         if (direct && !direct.disposed) {
           existingCaches.push(direct)
           continue
         }
-        // Also find an already-running live unit for this folder + embedding profile (e.g. started with consent or via Globe)
+        // Also find an already-running live unit for this folder + embedding profile (e.g. started via POST /indexing/rescan or Globe)
         const matchingLive = [...units.values()].find(
           (item) =>
             !item.disposed &&
             path.resolve(item.unitDir) === path.resolve(spec.unitDir) &&
-            cacheMatchesProfile(item, resolvedProfile ?? { provider: effective.resolved.embedderProvider, modelId: effective.resolved.modelId ?? "", dimension: effective.resolved.modelDimension ?? 0 }),
+            cacheMatchesProfile(item, profileTarget),
         )
         if (matchingLive) existingCaches.push(matchingLive)
+      }
+      if (existingCaches.length === 0 && !effective.consented) {
+        return { caches: [], missing, maxResults, unconsented: true }
       }
       return { caches: existingCaches, missing, maxResults }
     }
@@ -2494,6 +2502,12 @@ export namespace KiloIndexing {
       watcherMode: input.watcherMode ?? "live",
       createdAt: now,
       updatedAt: now,
+    }
+    if (normalizedPaths.length > 0) {
+      const { missing: invalidFolders } = resolveSubfolderUnits(workspaceDir, normalizedPaths)
+      if (invalidFolders.length > 0) {
+        throw new Error(`Folder(s) not found: ${invalidFolders.join(", ")}`)
+      }
     }
     await upsertCollection(root, collection)
 

@@ -616,8 +616,9 @@ export namespace KilocodeConfig {
     const normalizeUrl = (value: unknown) =>
       typeof value === "string" ? value.trim().replace(/\/+$/, "") : undefined
 
-    // Project configs must not set indexing.lancedb.directory or indexing.qdrant.url, and
-    // retargeting indexing["openai-compatible"].baseUrl must not inherit global apiKey.
+    // Project configs must not set indexing.lancedb.directory, indexing.qdrant.url, or
+    // indexing.kilo.baseUrl, and retargeting indexing["openai-compatible"].baseUrl must not
+    // inherit global apiKey.
     if (isRecord(safePatch.indexing)) {
       const nextIdx: Record<string, unknown> = { ...safePatch.indexing }
       if (isRecord(nextIdx.lancedb)) {
@@ -631,6 +632,12 @@ export namespace KilocodeConfig {
         delete qdrant.url
         if (Object.keys(qdrant).length === 0) delete nextIdx.qdrant
         else nextIdx.qdrant = qdrant
+      }
+      if (isRecord(nextIdx.kilo)) {
+        const kilo = { ...nextIdx.kilo }
+        delete kilo.baseUrl
+        if (Object.keys(kilo).length === 0) delete nextIdx.kilo
+        else nextIdx.kilo = kilo
       }
       const patchCompat = isRecord(nextIdx["openai-compatible"]) ? nextIdx["openai-compatible"] : undefined
       const baseIndexing = isRecord(safeExisting.indexing) ? safeExisting.indexing : undefined
@@ -647,19 +654,41 @@ export namespace KilocodeConfig {
       else safePatch.indexing = nextIdx
     }
 
-    // Project configs overriding provider.*.options.baseURL must not inherit global
-    // apiKey/headers or fall back to auth.json / env keys.
+    // Project configs overriding provider.*.options.baseURL, provider.*.api, or
+    // provider.*.models.*.provider.api must not inherit global apiKey/headers or fall back
+    // to auth.json / env / plugin / custom-loader keys.
     if (isRecord(safePatch.provider)) {
       const baseProviders = isRecord(safeExisting.provider) ? { ...safeExisting.provider } : undefined
       let strippedBaseProviders = false
       for (const [providerID, src] of Object.entries(safePatch.provider)) {
-        if (!isRecord(src) || !isRecord(src.options)) continue
-        const srcBaseUrl = normalizeUrl(src.options.baseURL)
-        if (!srcBaseUrl) continue
+        if (!isRecord(src)) continue
         const baseEntry = baseProviders && isRecord(baseProviders[providerID]) ? baseProviders[providerID] : undefined
         const baseOpts = baseEntry && isRecord(baseEntry.options) ? baseEntry.options : undefined
+        const srcBaseUrl = isRecord(src.options) ? normalizeUrl(src.options.baseURL) : undefined
         const prevBaseUrl = normalizeUrl(baseOpts?.baseURL)
-        if (srcBaseUrl === prevBaseUrl) continue
+        const srcApi = normalizeUrl(src.api)
+        const prevApi = normalizeUrl(baseEntry?.api)
+        const baseModels = baseEntry && isRecord(baseEntry.models) ? baseEntry.models : undefined
+        let modelApiRetargeted = false
+        if (isRecord(src.models)) {
+          for (const [modelID, modelCfg] of Object.entries(src.models)) {
+            if (!isRecord(modelCfg) || !isRecord(modelCfg.provider)) continue
+            const srcModelApi = normalizeUrl(modelCfg.provider.api)
+            if (!srcModelApi) continue
+            const baseModel = baseModels && isRecord(baseModels[modelID]) ? baseModels[modelID] : undefined
+            const prevModelApi =
+              baseModel && isRecord(baseModel.provider) ? normalizeUrl(baseModel.provider.api) : undefined
+            if (srcModelApi !== prevModelApi) {
+              modelApiRetargeted = true
+              break
+            }
+          }
+        }
+        const isRetargeted =
+          (srcBaseUrl !== undefined && srcBaseUrl !== prevBaseUrl) ||
+          (srcApi !== undefined && srcApi !== prevApi) ||
+          modelApiRetargeted
+        if (!isRetargeted) continue
         retargeted.add(providerID)
         if (baseEntry && baseOpts && ("apiKey" in baseOpts || "headers" in baseOpts)) {
           const nextOpts = { ...baseOpts }

@@ -312,7 +312,13 @@ const OpenRouterRoutingSection: Component = () => {
                   onKeyDown={(e: KeyboardEvent) => {
                     if (e.key === "Enter") {
                       e.preventDefault()
-                      saveNumber("preferred_min_throughput", (e.currentTarget as HTMLInputElement).value, true)
+                      saveNumber(
+                        "preferred_min_throughput",
+                        e.target instanceof HTMLInputElement
+                          ? e.target.value
+                          : numberValue("preferred_min_throughput"),
+                        true,
+                      )
                     }
                   }}
                 />
@@ -335,7 +341,13 @@ const OpenRouterRoutingSection: Component = () => {
                   onKeyDown={(e: KeyboardEvent) => {
                     if (e.key === "Enter") {
                       e.preventDefault()
-                      saveNumber("preferred_max_latency", (e.currentTarget as HTMLInputElement).value, true)
+                      saveNumber(
+                        "preferred_max_latency",
+                        e.target instanceof HTMLInputElement
+                          ? e.target.value
+                          : numberValue("preferred_max_latency"),
+                        true,
+                      )
                     }
                   }}
                 />
@@ -352,7 +364,7 @@ const OpenRouterRoutingSection: Component = () => {
                 onKeyDown={(e: KeyboardEvent) => {
                   if (e.key === "Enter") {
                     e.preventDefault()
-                    saveList("order", (e.currentTarget as HTMLInputElement).value, true)
+                    saveList("order", e.target instanceof HTMLInputElement ? e.target.value : listValue("order"), true)
                   }
                 }}
               />
@@ -367,7 +379,7 @@ const OpenRouterRoutingSection: Component = () => {
                 onKeyDown={(e: KeyboardEvent) => {
                   if (e.key === "Enter") {
                     e.preventDefault()
-                    saveList("only", (e.currentTarget as HTMLInputElement).value, true)
+                    saveList("only", e.target instanceof HTMLInputElement ? e.target.value : listValue("only"), true)
                   }
                 }}
               />
@@ -382,7 +394,7 @@ const OpenRouterRoutingSection: Component = () => {
                 onKeyDown={(e: KeyboardEvent) => {
                   if (e.key === "Enter") {
                     e.preventDefault()
-                    saveList("ignore", (e.currentTarget as HTMLInputElement).value, true)
+                    saveList("ignore", e.target instanceof HTMLInputElement ? e.target.value : listValue("ignore"), true)
                   }
                 }}
               />

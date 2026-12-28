@@ -785,4 +785,46 @@ describe("FileWatcher subscription", () => {
       await rm(cacheDir, { recursive: true, force: true })
     }
   })
+
+  test("rejects both direct file symlinks and ancestor-directory symlinks escaping the workspace", async () => {
+    const fsPromises = await import("fs/promises")
+    const root = await mkdtemp(path.join(tmpdir(), "watcher-symlink-ws-"))
+    const outside = await mkdtemp(path.join(tmpdir(), "watcher-symlink-outside-"))
+    const cacheDir = await mkdtemp(path.join(tmpdir(), "watcher-symlink-cache-"))
+    const outsideFile = path.join(outside, "secret.ts")
+    await fsPromises.writeFile(outsideFile, "export const secret = 'do-not-index'\n")
+    const directLink = path.join(root, "direct-secret.ts")
+    const dirLink = path.join(root, "linked-dir")
+    const insideFile = path.join(root, "safe.ts")
+    await fsPromises.writeFile(insideFile, "export const safe = 1\n")
+    await fsPromises.symlink(outsideFile, directLink)
+    await fsPromises.symlink(outside, dirLink)
+
+    const cache = new CacheManager(cacheDir, root)
+    await cache.initialize()
+    const watcher = new FileWatcher(root, cache)
+
+    try {
+      const directResult = await watcher.processFile(directLink)
+      expect(directResult.status).toBe("skipped")
+      expect(directResult.reason).toContain("outside workspace")
+
+      const ancestorResult = await watcher.processFile(path.join(dirLink, "secret.ts"))
+      expect(ancestorResult.status).toBe("skipped")
+      expect(ancestorResult.reason).toContain("outside workspace")
+
+      const { resolveContainedWorkspaceFile } = await import(
+        "../../../../src/indexing/shared/get-relative-path"
+      )
+      const realRoot = await fsPromises.realpath(root)
+      expect((await resolveContainedWorkspaceFile(insideFile, realRoot)).ok).toBe(true)
+      expect((await resolveContainedWorkspaceFile(directLink, realRoot)).ok).toBe(false)
+      expect((await resolveContainedWorkspaceFile(path.join(dirLink, "secret.ts"), realRoot)).ok).toBe(false)
+    } finally {
+      await watcher.shutdown()
+      await rm(root, { recursive: true, force: true })
+      await rm(outside, { recursive: true, force: true })
+      await rm(cacheDir, { recursive: true, force: true })
+    }
+  })
 })

@@ -225,7 +225,7 @@ const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
               onKeyDown={(e: KeyboardEvent) => {
                 if (e.key === "Enter") {
                   e.preventDefault()
-                  commitLimit((e.currentTarget as HTMLInputElement).value)
+                  commitLimit(e.target instanceof HTMLInputElement ? e.target.value : limit())
                 }
               }}
               hideLabel
@@ -262,7 +262,7 @@ const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
               onKeyDown={(e: KeyboardEvent) => {
                 if (e.key === "Enter") {
                   e.preventDefault()
-                  commitContextWindow((e.currentTarget as HTMLInputElement).value)
+                  commitContextWindow(e.target instanceof HTMLInputElement ? e.target.value : contextWindow())
                 }
               }}
               hideLabel

@@ -133,9 +133,11 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
       if (msg.type !== "vectorDatabasesLoaded") return
       setLoading(false)
       setBusyId(null)
-      setDatabases(msg.databases)
-      setTotalDiskBytes(msg.totalDiskBytes)
-      setLancedbDirectory(msg.lancedbDirectory)
+      if (!msg.error || msg.databases.length > 0) {
+        setDatabases(msg.databases)
+        setTotalDiskBytes(msg.totalDiskBytes)
+      }
+      if (msg.lancedbDirectory) setLancedbDirectory(msg.lancedbDirectory)
       const submitted = pendingDrawer()
       if (submitted) {
         setPendingDrawer(null)

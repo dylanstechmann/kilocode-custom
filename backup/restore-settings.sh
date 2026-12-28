@@ -16,19 +16,45 @@ resolve_abs_path() {
   fi
 }
 
-home_dir="$(resolve_abs_path "$HOME")"
-workspace="$(resolve_abs_path "$raw_workspace")"
+resolve_lexical_path() {
+  local target="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -ms -- "$target"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$target"
+  else
+    printf '%s\n' "$target"
+  fi
+}
+
+strip_trailing_slashes() {
+  local p="$1"
+  while [[ "$p" != "/" && "$p" == */ ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
+}
+
+raw_home_stripped="$(strip_trailing_slashes "$HOME")"
+raw_workspace_stripped="$(strip_trailing_slashes "$raw_workspace")"
+home_dir="$(resolve_abs_path "$raw_home_stripped")"
+workspace_lexical="$(resolve_lexical_path "$raw_workspace_stripped")"
+workspace="$(resolve_abs_path "$raw_workspace_stripped")"
 
 if [[ -z "$home_dir" || "$home_dir" == "/" || "$home_dir" != /* ]]; then
   printf 'Refusing to restore: invalid HOME path (%s)\n' "$HOME" >&2
+  exit 1
+fi
+if [[ -L "$raw_home_stripped" ]]; then
+  printf 'Refusing to restore: HOME (%s) is a symlink.\n' "$HOME" >&2
   exit 1
 fi
 if [[ -z "$workspace" || "$workspace" == "/" || "$workspace" != /* ]]; then
   printf 'Refusing to restore: invalid KILO_WORKSPACE path (%s)\n' "$raw_workspace" >&2
   exit 1
 fi
-if [[ -L "$raw_workspace" ]]; then
-  printf 'Refusing to restore: KILO_WORKSPACE (%s) is a symlink.\n' "$raw_workspace" >&2
+if [[ -L "$raw_workspace_stripped" || "$workspace_lexical" != "$workspace" ]]; then
+  printf 'Refusing to restore: KILO_WORKSPACE (%s) traverses a symlink.\n' "$raw_workspace" >&2
   exit 1
 fi
 
@@ -59,6 +85,7 @@ assert_not_symlink_chain() {
 save() {
   local dest="$1"
   if [[ -e "$dest" ]]; then
+    assert_not_symlink_chain "$archive" "$home_dir"
     mkdir -p "$archive"
     chmod 700 "$archive"
     mkdir -p "${archive}$(dirname "$dest")"

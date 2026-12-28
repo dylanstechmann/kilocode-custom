@@ -16,6 +16,9 @@ Object.assign(globalThis, {
   CustomEvent: window.CustomEvent,
   MouseEvent: window.MouseEvent,
   MessageEvent: window.MessageEvent,
+  KeyboardEvent: window.KeyboardEvent,
+  InputEvent: window.InputEvent,
+  FocusEvent: window.FocusEvent,
   Event: window.Event,
   Element: window.Element,
   SVGElement: window.SVGElement,
@@ -61,6 +64,12 @@ const { LocalTabsProvider, useLocalTabs } = await import("../../webview-ui/src/c
 const { TabConfigProvider, useTabConfig } = await import("../../webview-ui/src/context/tab-config")
 const { SessionTabStrip } = await import("../../webview-ui/src/components/chat/SessionTabStrip")
 const { default: Settings } = await import("../../webview-ui/src/components/settings/Settings")
+const { default: ContextTab } = await import("../../webview-ui/src/components/settings/ContextTab")
+const { default: IndexingTab } = await import("../../webview-ui/src/components/settings/IndexingTab")
+const { default: OpenRouterRoutingSection } = await import(
+  "../../webview-ui/src/components/settings/OpenRouterRoutingSection"
+)
+const { default: GlobeView } = await import("../../webview-ui/src/components/globe/GlobeView")
 const { COMPOSER } = await import("../../webview-ui/src/context/session-model-store")
 const { post } = await import("../../webview-ui/src/utils/webview-message")
 
@@ -639,6 +648,227 @@ function makeOuterMocks(opts: {
     assert.equal(indexingApi.subfoldersLoaded(), false)
     assert.deepEqual(indexingApi.subfolders(), [])
     assert.equal(indexingApi.workspaceRoot(), "/workspace-b")
+  } finally {
+    dispose()
+    root.remove()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4: Rendered ContextTab, OpenRouterRoutingSection, IndexingTab, and
+//             GlobeView Enter-commit, inline validation, ARIA, and error safety
+// ---------------------------------------------------------------------------
+{
+  postedMessages.length = 0
+  const mocks = makeOuterMocks({
+    initialSessions: [{ id: "ses_ui", title: "UI Tab" }],
+    initialCurrent: "ses_ui",
+  })
+
+  const typeAndPressEnter = (input: HTMLInputElement, value: string) => {
+    input.value = value
+    input.dispatchEvent(new window.InputEvent("input", { bubbles: true }))
+    input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+  }
+
+  let configApi!: ReturnType<typeof useConfig>
+  const Harness = () => {
+    configApi = useConfig()
+    return (
+      <div>
+        <div data-testid="ctx">
+          <ContextTab />
+        </div>
+        <div data-testid="or">
+          <OpenRouterRoutingSection />
+        </div>
+        <div data-testid="idx">
+          <IndexingTab />
+        </div>
+        <div data-testid="globe">
+          <GlobeView />
+        </div>
+      </div>
+    )
+  }
+
+  const root = document.createElement("div")
+  document.body.append(root)
+  const dispose = render(
+    () => (
+      <DialogProvider>
+        <VSCodeProvider>
+          <LanguageProvider>
+            <ServerContext.Provider value={mocks.serverValue}>
+              <ProviderContext.Provider value={mocks.providerValue}>
+                <ConfigContext.Provider value={mocks.configValue}>
+                  <DisplayContext.Provider value={mocks.displayValue}>
+                    <IndexingProvider>
+                      <KiloEmbeddingModelsContext.Provider value={mocks.embeddingValue}>
+                        <SpeechToTextModelsContext.Provider value={mocks.sttValue}>
+                          <SessionContext.Provider value={mocks.sessionValue}>
+                            <MemoryContext.Provider value={mocks.memoryValue}>
+                              <TabConfigProvider>
+                                <Harness />
+                              </TabConfigProvider>
+                            </MemoryContext.Provider>
+                          </SessionContext.Provider>
+                        </SpeechToTextModelsContext.Provider>
+                      </KiloEmbeddingModelsContext.Provider>
+                    </IndexingProvider>
+                  </DisplayContext.Provider>
+                </ConfigContext.Provider>
+              </ProviderContext.Provider>
+            </ServerContext.Provider>
+          </LanguageProvider>
+        </VSCodeProvider>
+      </DialogProvider>
+    ),
+    root,
+  )
+
+  try {
+    await window.happyDOM.waitUntilComplete()
+
+    // 1. ContextTab: Enter commits valid limit & context window without throwing, and shows inline error on out-of-range
+    const ctxInputs = Array.from(root.querySelectorAll<HTMLInputElement>('[data-testid="ctx"] input[type="number"]'))
+    assert.equal(ctxInputs.length, 2, "ContextTab renders Auto Compaction Limit and Context Window numeric inputs")
+    typeAndPressEnter(ctxInputs[0]!, "999")
+    await window.happyDOM.waitUntilComplete()
+    assert.ok(
+      root.querySelector('[data-testid="ctx"]')?.textContent?.includes("between 1 and 100"),
+      "ContextTab shows inline range error for out-of-range percentage",
+    )
+    assert.equal(configApi.config().compaction?.threshold_percent, 80, "invalid limit is not committed")
+
+    typeAndPressEnter(ctxInputs[0]!, "25")
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(configApi.config().compaction?.threshold_percent, 25, "Enter commits valid compaction limit")
+
+    typeAndPressEnter(ctxInputs[1]!, "131072")
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(configApi.config().compaction?.context_window, 131072, "Enter commits valid context window")
+
+    // 2. OpenRouterRoutingSection: Enter commits Min Throughput and Provider Order without throwing
+    const orTrigger = root.querySelector<HTMLElement>('[data-testid="or"] [data-slot="collapsible-trigger"]')
+    assert.ok(orTrigger, "OpenRouter advanced routing collapsible trigger renders")
+    orTrigger.click()
+    await window.happyDOM.waitUntilComplete()
+    const orInputs = Array.from(root.querySelectorAll<HTMLInputElement>('[data-testid="or"] input:not([type="checkbox"])'))
+    assert.equal(orInputs.length, 5, "OpenRouter advanced routing renders 2 numeric + 3 slug list text inputs")
+    typeAndPressEnter(orInputs[0]!, "50")
+    typeAndPressEnter(orInputs[2]!, "deepinfra, fireworks")
+    await window.happyDOM.waitUntilComplete()
+    const orRouting = (configApi.config().provider as Record<string, any> | undefined)?.openrouter?.options?.provider
+    assert.equal(orRouting?.preferred_min_throughput, 50, "Enter commits min throughput")
+    assert.deepEqual(orRouting?.order, ["deepinfra", "fireworks"], "Enter commits provider order")
+
+    // 3. IndexingTab: shows loading subfolders state, commits Dimension on Enter, rejects invalid dimension, and labels SettingsRow selects
+    assert.ok(
+      root.querySelector('[data-testid="idx"]')?.textContent?.includes("Loading workspace subfolders"),
+      "IndexingTab shows loading indicator before workspaceSubfoldersLoaded",
+    )
+    const idxDimRow = Array.from(root.querySelectorAll<HTMLElement>('[data-testid="idx"] [data-slot="settings-row"]')).find(
+      (row) => row.getAttribute("data-search-label")?.toLowerCase().includes("dimension"),
+    )
+    const idxDimInput = idxDimRow?.querySelector<HTMLInputElement>("input")
+    assert.ok(idxDimInput, "IndexingTab renders Dimension input")
+    typeAndPressEnter(idxDimInput, "-5")
+    await window.happyDOM.waitUntilComplete()
+    assert.ok(idxDimRow?.textContent?.includes(">= 1"), "IndexingTab shows inline validation error for negative dimension")
+    typeAndPressEnter(idxDimInput, "2048")
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(mocks.sessionValue.sessionIndexing("ses_ui")?.dimension, 2048, "Enter commits valid IndexingTab dimension")
+
+    const idxSelectTriggers = Array.from(
+      root.querySelectorAll<HTMLElement>('[data-testid="idx"] [data-slot="select-select-trigger"]'),
+    )
+    assert.ok(idxSelectTriggers.length >= 2, "IndexingTab renders Select controls inside SettingsRow")
+    for (const trigger of idxSelectTriggers) {
+      assert.ok(
+        trigger.getAttribute("aria-labelledby") || trigger.getAttribute("aria-label"),
+        "SettingsRow assigns programmatic accessible name to every unlabeled Select trigger",
+      )
+    }
+
+    // 4. GlobeView: non-inverted Whole Workspace toggle, inline Dimension validation, drawer & DB list preservation on error
+    const sampleDbs = [
+      {
+        id: "unit:app-1",
+        name: "app",
+        kind: "unit" as const,
+        workspacePath: "/workspace/app",
+        includePaths: ["app"],
+        isWholeWorkspace: false,
+        provider: "openai-compatible" as const,
+        modelId: "qwen/qwen3-embedding-8b",
+        dimension: 1024,
+        complete: true,
+        chunkCount: 100,
+        fileCount: 10,
+        diskBytes: 4096,
+        updatedAt: Date.now(),
+        inWorkspace: true,
+        running: false,
+        status: { state: "Complete" as const, message: "Indexed", processedFiles: 10, totalFiles: 10, percent: 100 },
+      },
+    ]
+    post({
+      type: "vectorDatabasesLoaded",
+      workspacePath: "/workspace",
+      lancedbDirectory: "/tmp/lancedb",
+      totalDiskBytes: 4096,
+      databases: sampleDbs,
+    })
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(root.querySelectorAll('[data-testid="globe"] .globe-card').length, 1, "GlobeView renders initial DB card")
+
+    const createToggle = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-testid="globe"] button')).find(
+      (btn) => btn.textContent?.includes("+ Create DB"),
+    )
+    assert.ok(createToggle, "GlobeView renders + Create DB button")
+    createToggle.click()
+    await window.happyDOM.waitUntilComplete()
+
+    const wholeBtn = Array.from(
+      root.querySelectorAll<HTMLButtonElement>('[data-testid="globe"] .globe-folder-chip'),
+    ).find((btn) => btn.textContent?.includes("Whole Workspace"))
+    assert.ok(wholeBtn, "Create DB drawer renders Whole Workspace chip")
+    assert.equal(wholeBtn.getAttribute("aria-pressed"), "false")
+    wholeBtn.click()
+    await window.happyDOM.waitUntilComplete()
+    assert.equal(wholeBtn.getAttribute("aria-pressed"), "true", "Whole Workspace toggle sets aria-pressed=true (not inverted)")
+
+    const submitCreate = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-testid="globe"] button')).find(
+      (btn) => btn.textContent?.trim() === "Create Database",
+    )
+    assert.ok(submitCreate, "Create DB drawer renders Create Database submit button")
+    submitCreate.click()
+    await window.happyDOM.waitUntilComplete()
+
+    // Simulate backend error with empty databases array — drawer MUST stay open and existing DB card MUST NOT be wiped!
+    post({
+      type: "vectorDatabasesLoaded",
+      workspacePath: "/workspace",
+      lancedbDirectory: "/tmp/lancedb",
+      totalDiskBytes: 0,
+      databases: [],
+      error: "Server is not connected yet.",
+    })
+    await window.happyDOM.waitUntilComplete()
+    assert.ok(
+      root.querySelector('[data-testid="globe"] .globe-panel'),
+      "Create DB drawer remains open after submission error",
+    )
+    assert.equal(
+      root.querySelectorAll('[data-testid="globe"] .globe-card').length,
+      1,
+      "Transient error with empty databases payload preserves previously loaded DB list",
+    )
+    assert.ok(
+      root.querySelector('[data-testid="globe"] [role="alert"]')?.textContent?.includes("Server is not connected yet."),
+      "GlobeView displays role=alert error banner",
+    )
   } finally {
     dispose()
     root.remove()

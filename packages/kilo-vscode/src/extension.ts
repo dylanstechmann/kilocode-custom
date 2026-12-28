@@ -987,7 +987,9 @@ export async function activate(context: vscode.ExtensionContext) {
     ),
   )
 
-  // Dispose services when extension deactivates (kills the server)
+  // Dispose services when extension deactivates (kills the server).
+  // Kick off memoized async shutdowns here without clearing module refs so
+  // deactivate() can still await their completion when VS Code runs both.
   context.subscriptions.push({
     dispose: () => {
       shuttingDown = true
@@ -996,13 +998,11 @@ export async function activate(context: vscode.ExtensionContext) {
       })
       unsubscribeStateChange()
       attention.dispose()
-      browserBroker.dispose()
+      void browserBroker.disposeAsync()
       browserAutomationService.dispose()
       provider.dispose()
       notebookBridge.dispose()
-      connectionService.dispose()
-      if (activeConnectionService === connectionService) activeConnectionService = undefined
-      if (activeBrowserBroker === browserBroker) activeBrowserBroker = undefined
+      void connectionService.disposeAsync()
     },
   })
 }

@@ -97,6 +97,7 @@ export class KiloConnectionService {
   private state: ConnectionState = "disconnected"
   private error: Error | null = null
   private connectPromise: Promise<void> | null = null
+  private disposePromise: Promise<void> | null = null
   private abortPendingConnect: ((error: Error) => void) | null = null
   private healthPollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -899,15 +900,12 @@ export class KiloConnectionService {
     this.error = null
   }
 
-  async disposeAsync(timeoutMs = 2000): Promise<void> {
-    this.stopHealthPoll()
-    const cancel = this.abortPendingConnect
-    this.abortPendingConnect = null
-    cancel?.(new Error("Connection service disposed while connecting"))
-    this.sseClient?.dispose()
+  disposeAsync(timeoutMs = 2000): Promise<void> {
+    if (this.disposePromise) return this.disposePromise
     const serverShutdown = this.serverManager.disposeAsync(timeoutMs)
     this.dispose()
-    await serverShutdown
+    this.disposePromise = serverShutdown
+    return this.disposePromise
   }
 
   private setState(state: ConnectionState, error?: Error): void {

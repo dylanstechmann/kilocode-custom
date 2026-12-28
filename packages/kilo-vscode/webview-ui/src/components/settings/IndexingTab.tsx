@@ -22,11 +22,7 @@ import { useSession } from "../../context/session"
 import { useVSCode } from "../../context/vscode"
 import { COMPOSER } from "../../context/session-model-store"
 import { hasSessionIndexingOverride } from "../../context/session-indexing-state"
-import {
-  compactIndexingOverride,
-  indexingProfileMismatch,
-  inheritDefaultIndexingProfilePatch,
-} from "../../context/tab-config-utils"
+import { indexingProfileMismatch, inheritDefaultIndexingProfilePatch } from "../../context/tab-config-utils"
 import type {
   IndexingConfig,
   IndexingProvider as ProviderId,
@@ -37,7 +33,9 @@ import type {
 import { KILO_PROVIDER_ID } from "../../../../src/shared/provider-model"
 import {
   INDEXING_PROVIDERS,
+  commitTabIndexingOverride,
   defaultKiloEmbeddingModel,
+  isRemoteIndexingSessionID,
   kiloEmbeddingModelOptions,
   resolveKnownKiloEmbeddingModel,
 } from "./indexing-providers"
@@ -127,9 +125,7 @@ const tuning: Array<{
   },
 ]
 
-function isRemoteSessionID(id: string | undefined): id is string {
-  return Boolean(id && id !== COMPOSER && !id.startsWith("cloud:") && !/^(?:sidebar-)?pending:/.test(id))
-}
+const isRemoteSessionID = isRemoteIndexingSessionID
 
 function sharedCredentialFields(
   provider: ProviderId | undefined,
@@ -262,6 +258,8 @@ const IndexingTab: Component = () => {
     ),
   )
 
+  let skipNextDraftStatusEffect = false
+
   createEffect(() => {
     const id = scopeId()
     const current = override()
@@ -269,23 +267,26 @@ const IndexingTab: Component = () => {
     if (isRemoteSessionID(id)) {
       indexing.requestStatus(id)
     } else {
+      if (skipNextDraftStatusEffect) {
+        skipNextDraftStatusEffect = false
+        return
+      }
       indexing.requestStatus(undefined, current, id)
     }
   })
 
-  const commitOverride = (patch: Partial<SessionIndexingOverride>) => {
-    const id = scopeId()
-    const merged: SessionIndexingOverride = { ...(override() ?? {}), ...patch }
-    const next = compactIndexingOverride(merged)
-    session.setSessionIndexing(next, id)
-    if (!isRemoteSessionID(id)) {
-      if (next?.enabled === true) {
-        indexing.rescan(undefined, next, id)
-      } else {
-        indexing.requestStatus(undefined, null, id)
-      }
-    }
-  }
+  const commitOverride = (patch: Partial<SessionIndexingOverride>) =>
+    commitTabIndexingOverride({
+      id: scopeId(),
+      current: override(),
+      patch,
+      onBeforeDraftRescan: () => {
+        skipNextDraftStatusEffect = true
+      },
+      setSessionIndexing: (next, id) => session.setSessionIndexing(next, id),
+      rescan: (s, o, d) => indexing.rescan(s, o, d),
+      requestStatus: (s, o, d) => indexing.requestStatus(s, o, d),
+    })
 
   const switchToDefaultProfile = () => {
     setModelDraft(undefined)
@@ -877,7 +878,13 @@ const IndexingTab: Component = () => {
                   onKeyDown={(e: KeyboardEvent) => {
                     if (e.key === "Enter") {
                       e.preventDefault()
-                      saveSharedCredential(group(), "baseUrl", (e.currentTarget as HTMLInputElement).value)
+                      saveSharedCredential(
+                        group(),
+                        "baseUrl",
+                        e.target instanceof HTMLInputElement
+                          ? e.target.value
+                          : sharedCredentialValue(group(), "baseUrl"),
+                      )
                     }
                   }}
                 />
@@ -903,7 +910,7 @@ const IndexingTab: Component = () => {
               onKeyDown={(e: KeyboardEvent) => {
                 if (e.key === "Enter") {
                   e.preventDefault()
-                  saveModel((e.currentTarget as HTMLInputElement).value)
+                  saveModel(e.target instanceof HTMLInputElement ? e.target.value : (modelDraft() ?? effectiveModel()))
                 }
               }}
               onChange={(val) => {
@@ -938,7 +945,13 @@ const IndexingTab: Component = () => {
             onKeyDown={(e: KeyboardEvent) => {
               if (e.key === "Enter") {
                 e.preventDefault()
-                saveNumber("dimension", (e.currentTarget as HTMLInputElement).value, { integer: true, min: 1 })
+                saveNumber(
+                  "dimension",
+                  e.target instanceof HTMLInputElement
+                    ? e.target.value
+                    : resolveDimensionDisplay(dimensionDraft(), staleKiloModel(), effectiveDimension()),
+                  { integer: true, min: 1 },
+                )
               }
             }}
           />
@@ -964,7 +977,11 @@ const IndexingTab: Component = () => {
               onKeyDown={(e: KeyboardEvent) => {
                 if (e.key === "Enter") {
                   e.preventDefault()
-                  const value = (e.currentTarget as HTMLInputElement).value.trim()
+                  const value = (
+                    e.target instanceof HTMLInputElement
+                      ? e.target.value
+                      : (openrouterProviderDraft() ?? effectiveOpenRouterSpecificProvider())
+                  ).trim()
                   setOpenrouterProviderDraft(undefined)
                   commitOverride({ openrouterSpecificProvider: value || null })
                 }
@@ -1024,7 +1041,13 @@ const IndexingTab: Component = () => {
                 onKeyDown={(e: KeyboardEvent) => {
                   if (e.key === "Enter") {
                     e.preventDefault()
-                    saveSharedStoreSetting("lancedb", "directory", (e.currentTarget as HTMLInputElement).value)
+                    saveSharedStoreSetting(
+                      "lancedb",
+                      "directory",
+                      e.target instanceof HTMLInputElement
+                        ? e.target.value
+                        : (storeDrafts()["lancedb.directory"] ?? effectiveLanceDbDir()),
+                    )
                   }
                 }}
               />
@@ -1052,7 +1075,13 @@ const IndexingTab: Component = () => {
               onKeyDown={(e: KeyboardEvent) => {
                 if (e.key === "Enter") {
                   e.preventDefault()
-                  saveSharedStoreSetting("qdrant", "url", (e.currentTarget as HTMLInputElement).value)
+                  saveSharedStoreSetting(
+                    "qdrant",
+                    "url",
+                    e.target instanceof HTMLInputElement
+                      ? e.target.value
+                      : (storeDrafts()["qdrant.url"] ?? effectiveQdrantUrl()),
+                  )
                 }
               }}
             />
@@ -1095,7 +1124,7 @@ const IndexingTab: Component = () => {
             onKeyDown={(e: KeyboardEvent) => {
               if (e.key === "Enter") {
                 e.preventDefault()
-                saveExtensions((e.currentTarget as HTMLInputElement).value)
+                saveExtensions(e.target instanceof HTMLInputElement ? e.target.value : extensionValue())
               }
             }}
           />
@@ -1131,11 +1160,15 @@ const IndexingTab: Component = () => {
                   if (e.key === "Enter") {
                     e.preventDefault()
                     const integer = item.key !== "searchMinScore"
-                    saveNumber(item.key, (e.currentTarget as HTMLInputElement).value, {
-                      integer,
-                      min: item.min ?? 0,
-                      max: item.max,
-                    })
+                    saveNumber(
+                      item.key,
+                      e.target instanceof HTMLInputElement ? e.target.value : tuningValue(item.key),
+                      {
+                        integer,
+                        min: item.min ?? 0,
+                        max: item.max,
+                      },
+                    )
                   }
                 }}
               />
@@ -1196,7 +1229,13 @@ const IndexingTab: Component = () => {
                             onKeyDown={(e: KeyboardEvent) => {
                               if (e.key === "Enter") {
                                 e.preventDefault()
-                                saveSharedCredential(group, field.key, (e.currentTarget as HTMLInputElement).value)
+                                saveSharedCredential(
+                                  group,
+                                  field.key,
+                                  e.target instanceof HTMLInputElement
+                                    ? e.target.value
+                                    : sharedCredentialValue(group, field.key),
+                                )
                               }
                             }}
                           />
@@ -1248,7 +1287,13 @@ const IndexingTab: Component = () => {
                           onKeyDown={(e: KeyboardEvent) => {
                             if (e.key === "Enter") {
                               e.preventDefault()
-                              saveSharedCredential("qdrant", "apiKey", (e.currentTarget as HTMLInputElement).value)
+                              saveSharedCredential(
+                                "qdrant",
+                                "apiKey",
+                                e.target instanceof HTMLInputElement
+                                  ? e.target.value
+                                  : sharedCredentialValue("qdrant", "apiKey"),
+                              )
                             }
                           }}
                         />

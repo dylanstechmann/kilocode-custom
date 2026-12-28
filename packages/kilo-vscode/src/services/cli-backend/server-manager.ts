@@ -700,21 +700,30 @@ export class ServerManager {
     }
   }
 
-  private terminateProcess(proc: ChildProcess): void {
-    if (proc.exitCode !== null || proc.signalCode !== null) return
+  private terminateProcess(proc: ChildProcess, sigkillTimeoutMs = 5000): Promise<void> {
+    if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve()
     console.log("[Kilo New] ServerManager: 🔴 Terminating process group, PID:", proc.pid)
     this.killProcess(proc, "SIGTERM")
 
-    // SIGKILL fallback after 5s. Ensures the process tree dies even if SIGTERM is ignored
+    // Single SIGKILL fallback timer ensures the process tree dies even if SIGTERM is ignored
     // or Instance.disposeAll() hangs past the serve.ts shutdown timeout.
-    const timer = setTimeout(() => {
-      if (proc.exitCode !== null || proc.signalCode !== null) return
-      console.warn("[Kilo New] ServerManager: ⚠️ Process did not exit after SIGTERM, sending SIGKILL")
-      this.killProcess(proc, "SIGKILL")
-    }, 5000)
-    // unref so this timer doesn't prevent the extension host from exiting
-    timer.unref?.()
-    proc.once("exit", () => clearTimeout(timer))
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        proc.off("exit", done)
+        if (proc.exitCode === null && proc.signalCode === null) {
+          console.warn("[Kilo New] ServerManager: ⚠️ Process did not exit after SIGTERM, sending SIGKILL")
+          this.killProcess(proc, "SIGKILL")
+        }
+        resolve()
+      }, sigkillTimeoutMs)
+      // unref so this timer doesn't prevent the extension host from exiting
+      timer.unref?.()
+      proc.once("exit", done)
+    })
   }
 
   private collectLiveProcesses(): ChildProcess[] {
@@ -733,19 +742,7 @@ export class ServerManager {
   }
 
   dispose(): void {
-    this.disposed = true
-    removeDiscoveryFile(this.discoveryFile, this.discoveryChildPid)
-    this.discoveryFile = null
-    this.discoveryChildPid = undefined
-
-    const procs = this.collectLiveProcesses()
-
-    this.abortStartup?.()
-    this.abortStartup = null
-
-    for (const proc of procs) {
-      this.terminateProcess(proc)
-    }
+    void this.disposeAsync(5000)
   }
 
   disposeAsync(timeoutMs = 2000): Promise<void> {
@@ -758,25 +755,7 @@ export class ServerManager {
     this.abortStartup?.()
     this.abortStartup = null
 
-    const waiting = procs.map((proc) => {
-      if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve()
-      this.terminateProcess(proc)
-      return new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(timer)
-          resolve()
-        }
-        const timer = setTimeout(() => {
-          proc.off("exit", done)
-          if (proc.exitCode === null && proc.signalCode === null) {
-            this.killProcess(proc, "SIGKILL")
-          }
-          resolve()
-        }, timeoutMs)
-        timer.unref?.()
-        proc.once("exit", done)
-      })
-    })
+    const waiting = procs.map((proc) => this.terminateProcess(proc, timeoutMs))
     this.disposePromise = Promise.allSettled(waiting).then(() => undefined)
     return this.disposePromise
   }

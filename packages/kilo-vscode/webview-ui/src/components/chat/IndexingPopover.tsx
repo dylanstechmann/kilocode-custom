@@ -16,11 +16,7 @@ import { useSession } from "../../context/session"
 import { useVSCode } from "../../context/vscode"
 import { COMPOSER } from "../../context/session-model-store"
 import { hasSessionIndexingOverride } from "../../context/session-indexing-state"
-import {
-  compactIndexingOverride,
-  indexingProfileMismatch,
-  inheritDefaultIndexingProfilePatch,
-} from "../../context/tab-config-utils"
+import { indexingProfileMismatch, inheritDefaultIndexingProfilePatch } from "../../context/tab-config-utils"
 import type {
   IndexingProvider,
   IndexingStatus,
@@ -30,7 +26,9 @@ import type {
 import { KILO_PROVIDER_ID } from "../../../../src/shared/provider-model"
 import {
   INDEXING_PROVIDERS,
+  commitTabIndexingOverride,
   defaultKiloEmbeddingModel,
+  isRemoteIndexingSessionID,
   kiloEmbeddingModelOptions,
   resolveKnownKiloEmbeddingModel,
 } from "../settings/indexing-providers"
@@ -48,9 +46,7 @@ const DISABLED_STATUS: IndexingStatus = {
   percent: 0,
 }
 
-function isRemoteSessionID(id: string | undefined): id is string {
-  return Boolean(id && id !== COMPOSER && !id.startsWith("cloud:") && !/^(?:sidebar-)?pending:/.test(id))
-}
+const isRemoteSessionID = isRemoteIndexingSessionID
 
 export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
   const indexing = useIndexing()
@@ -123,6 +119,8 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
   const effectiveWatcherMode = () => override()?.watcherMode ?? undefined
   const workspaceWatcherMode = () => baseIndexing()?.watcherMode ?? "live"
 
+  let skipNextDraftStatusEffect = false
+
   createEffect(() => {
     const id = sid()
     const current = override()
@@ -130,6 +128,10 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
     if (isRemoteSessionID(id)) {
       indexing.requestStatus(id)
     } else {
+      if (skipNextDraftStatusEffect) {
+        skipNextDraftStatusEffect = false
+        return
+      }
       indexing.requestStatus(undefined, current, id)
     }
   })
@@ -152,19 +154,18 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
     }
   }
 
-  const updateOverride = (patch: Partial<SessionIndexingOverride>) => {
-    const id = sid()
-    const merged: SessionIndexingOverride = { ...(override() ?? {}), ...patch }
-    const next = compactIndexingOverride(merged)
-    session.setSessionIndexing(next, id)
-    if (!isRemoteSessionID(id)) {
-      if (next?.enabled === true) {
-        indexing.rescan(undefined, next, id)
-      } else {
-        indexing.requestStatus(undefined, null, id)
-      }
-    }
-  }
+  const updateOverride = (patch: Partial<SessionIndexingOverride>) =>
+    commitTabIndexingOverride({
+      id: sid(),
+      current: override(),
+      patch,
+      onBeforeDraftRescan: () => {
+        skipNextDraftStatusEffect = true
+      },
+      setSessionIndexing: (next, id) => session.setSessionIndexing(next, id),
+      rescan: (s, o, d) => indexing.rescan(s, o, d),
+      requestStatus: (s, o, d) => indexing.requestStatus(s, o, d),
+    })
 
   const toggleEnabled = (nextEnabled: boolean) => {
     if (nextEnabled && needsFolderBeforeEnable()) {

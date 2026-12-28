@@ -52,6 +52,62 @@ function same(a: unknown, b: unknown): boolean {
   return akeys.every((key, index) => key === bkeys[index] && same(a[key], b[key]))
 }
 
+function redactHeaderValues(headers: Record<string, unknown>): Record<string, unknown> | undefined {
+  const hasPlaintext = Object.values(headers).some(
+    (value) => typeof value === "string" && value.length > 0 && value !== "••••••••",
+  )
+  if (!hasPlaintext) return undefined
+  return Object.fromEntries(
+    Object.entries(headers).map(([k, v]) => [k, typeof v === "string" && v.length > 0 ? "••••••••" : v]),
+  )
+}
+
+function recordProviderKey(
+  raw: Record<string, unknown>,
+  options: Record<string, unknown> | undefined,
+  authStates: Record<string, AuthState>,
+  storedKeys: Record<string, StoredProviderKey>,
+): void {
+  if (typeof raw.id !== "string") return
+  const baseURL = options && typeof options.baseURL === "string" ? options.baseURL : undefined
+  const key =
+    typeof raw.key === "string" && raw.key
+      ? raw.key
+      : options && typeof options.apiKey === "string" && options.apiKey.trim()
+        ? options.apiKey.trim()
+        : undefined
+  if (!key) return
+  authStates[raw.id] = "api"
+  // Retain the key on the extension side so model fetches for an existing
+  // provider can authenticate without the webview ever seeing the secret
+  // (#10139). Only providers with a configured baseURL are retained — the
+  // fetch handler requires a URL match before applying a stored key.
+  if (baseURL) storedKeys[raw.id] = { key, baseURL }
+}
+
+function sanitizeProviderItem<T>(
+  item: T,
+  authStates: Record<string, AuthState>,
+  storedKeys: Record<string, StoredProviderKey>,
+): T {
+  const raw = item as Record<string, unknown>
+  const options = record(raw.options) ? raw.options : undefined
+  recordProviderKey(raw, options, authStates, storedKeys)
+  const hasKey = "key" in raw
+  const hasOptionApiKey = options !== undefined && "apiKey" in options
+  const redactedHeaders = options && record(options.headers) ? redactHeaderValues(options.headers) : undefined
+  if (!hasKey && !hasOptionApiKey && !redactedHeaders) return item
+  const next = { ...raw }
+  if (hasKey) delete next.key
+  if (hasOptionApiKey || redactedHeaders) {
+    const nextOptions = { ...options }
+    if (hasOptionApiKey) delete nextOptions.apiKey
+    if (redactedHeaders) nextOptions.headers = redactedHeaders
+    next.options = nextOptions
+  }
+  return next as T
+}
+
 /** Fetch provider availability and authentication state without exposing stored credentials. */
 export async function fetchProviderData(client: KiloClient, dir: string) {
   const authRequest =
@@ -74,38 +130,7 @@ export async function fetchProviderData(client: KiloClient, dir: string) {
   ])
   const authStates: Record<string, AuthState> = {}
   const storedKeys: Record<string, StoredProviderKey> = {}
-  const all = response.all.map((item) => {
-    const raw = item as Record<string, unknown>
-    const options = record(raw.options) ? raw.options : undefined
-    const baseURL = options && typeof options.baseURL === "string" ? options.baseURL : undefined
-    if (typeof raw.id === "string" && typeof raw.key === "string" && raw.key) {
-      authStates[raw.id] = "api"
-      // Retain the key on the extension side so model fetches for an existing
-      // provider can authenticate without the webview ever seeing the secret
-      // (#10139). Only providers with a configured baseURL are retained — the
-      // fetch handler requires a URL match before applying a stored key.
-      if (baseURL) storedKeys[raw.id] = { key: raw.key, baseURL }
-    } else if (
-      typeof raw.id === "string" &&
-      options &&
-      typeof options.apiKey === "string" &&
-      options.apiKey.trim()
-    ) {
-      authStates[raw.id] = "api"
-      if (baseURL) storedKeys[raw.id] = { key: options.apiKey.trim(), baseURL }
-    }
-    const hasKey = "key" in raw
-    const hasOptionApiKey = options !== undefined && "apiKey" in options
-    if (!hasKey && !hasOptionApiKey) return item
-    const next = { ...raw }
-    if (hasKey) delete next.key
-    if (hasOptionApiKey) {
-      const nextOptions = { ...options }
-      delete nextOptions.apiKey
-      next.options = nextOptions
-    }
-    return next as (typeof response.all)[number]
-  })
+  const all = response.all.map((item) => sanitizeProviderItem(item, authStates, storedKeys))
   delete authStates[KILO_PROVIDER_ID]
   if (kiloAuth?.authenticated && kiloAuth.type) authStates[KILO_PROVIDER_ID] = kiloAuth.type
   const organizationId = kiloAuth ? (kiloAuth.organizationId ?? null) : undefined

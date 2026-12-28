@@ -10,6 +10,7 @@ import {
 } from "@kilocode/kilo-indexing/engine"
 import { Global } from "@opencode-ai/core/global"
 import { KiloIndexing } from "../../src/kilocode/indexing"
+import { IndexingWorker } from "../../src/kilocode/indexing-worker-client"
 import { REDACTED_SECRET, publicAccountConfig, stripRedactedSecrets } from "../../src/kilocode/account/public-config"
 import { KilocodeConfig } from "../../src/kilocode/config/config"
 import { ProviderTransform } from "../../src/provider/transform"
@@ -19,6 +20,7 @@ describe("Globe vector database management APIs", () => {
   const prevConfigDir = process.env["KILO_CONFIG_DIR"]
 
   afterEach(async () => {
+    IndexingWorker.override()
     await disposeAllInstances()
     if (prevConfigDir === undefined) delete process.env["KILO_CONFIG_DIR"]
     else process.env["KILO_CONFIG_DIR"] = prevConfigDir
@@ -293,9 +295,15 @@ describe("Globe vector database management APIs", () => {
           const paused = await KiloIndexing.runDatabaseAction({ id: outId, action: "pause" })
           expect(paused.ok).toBe(true)
 
-          // Symlink pointing outside workspace must not resolve into an active indexing unit
-          const status = await KiloIndexing.current(undefined, { enabled: true, includePaths: ["linked-outside"] }, { readOnly: true })
-          expect(status.state).not.toBe("Complete")
+          // Symlink pointing outside workspace must be rejected even on non-readOnly calls and createDatabase (without leaking collections.json)
+          const status = await KiloIndexing.current(undefined, { enabled: true, includePaths: ["linked-outside"] })
+          expect(status.state).toBe("Error")
+          expect(status.message).toContain("linked-outside")
+          const countBefore = (await KiloIndexing.listDatabases()).databases.length
+          await expect(
+            KiloIndexing.createDatabase({ name: "Evil Symlink DB", includePaths: ["linked-outside"], startNow: false }),
+          ).rejects.toThrow("Folder(s) not found")
+          expect((await KiloIndexing.listDatabases()).databases.length).toBe(countBefore)
         },
       })
     } finally {
@@ -303,6 +311,81 @@ describe("Globe vector database management APIs", () => {
       await fs.rm(path.join(root, computeCacheFilename(outside.path, profile)), { force: true }).catch(() => undefined)
     }
   }, 30_000)
+
+  test("read-only GET /indexing/status never starts workers on unconsented drafts yet reports live status once started via rescan", async () => {
+    const created: string[] = []
+    IndexingWorker.override((directory) => {
+      created.push(directory)
+      return {
+        async init() {
+          return { state: "Complete", message: "Indexed app", processedFiles: 3, totalFiles: 3, percent: 100 }
+        },
+        async search() {
+          return []
+        },
+        async dispose() {},
+      }
+    })
+
+    const prevPlatform = process.env["KILO_PLATFORM"]
+    await using tmp = await tmpdir({
+      git: true,
+      config: {
+        plugin: ["@kilocode/kilo-indexing"],
+        indexing: {
+          enabled: false,
+          provider: "openrouter",
+          model: "qwen/qwen3-embedding-8b",
+          dimension: 4096,
+          vectorStore: "qdrant",
+          openrouter: { apiKey: "sk-or-test" },
+        },
+      },
+      init: async (dir) => {
+        await fs.mkdir(path.join(dir, "app"), { recursive: true })
+        await fs.mkdir(path.join(dir, "other"), { recursive: true })
+        await Bun.write(path.join(dir, "app", "index.ts"), "export const a = 1\n")
+        await Bun.write(path.join(dir, "other", "index.ts"), "export const b = 2\n")
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmp.path
+    process.env["KILO_PLATFORM"] = "vscode"
+
+    try {
+      await provideTestInstance({
+        directory: tmp.path,
+        fn: async () => {
+          await KiloIndexing.setConsent(false)
+          const appOverride = { enabled: true, includePaths: ["app"] }
+          const otherOverride = { enabled: true, includePaths: ["other"] }
+
+          // 1. Read-only GET before any worker starts must stay Disabled and spawn 0 workers
+          const before = await KiloIndexing.current(undefined, appOverride, { readOnly: true })
+          expect(before.state).toBe("Disabled")
+          expect(created).toEqual([])
+
+          // 2. Explicit POST /indexing/rescan boots the worker for `app`
+          const started = await KiloIndexing.rescan(undefined, appOverride)
+          expect(started.state).toBe("Complete")
+          expect(created).toHaveLength(1)
+          expect(path.basename(created[0]!)).toBe("app")
+
+          // 3. Subsequent read-only GET for `app` reports live Complete status (does NOT revert to Disabled!)
+          const live = await KiloIndexing.current(undefined, appOverride, { readOnly: true })
+          expect(live.state).toBe("Complete")
+          expect(live.processedFiles).toBe(3)
+
+          // 4. Read-only GET for unstarted `other` still stays Disabled and spawns 0 new workers
+          const other = await KiloIndexing.current(undefined, otherOverride, { readOnly: true })
+          expect(other.state).toBe("Disabled")
+          expect(created).toHaveLength(1)
+        },
+      })
+    } finally {
+      if (prevPlatform === undefined) delete process.env["KILO_PLATFORM"]
+      else process.env["KILO_PLATFORM"] = prevPlatform
+    }
+  })
 
   test("redacts third-party secrets in publicAccountConfig, strips unchanged redaction sentinels, and hardens mergeProject", () => {
     const redacted = publicAccountConfig({
@@ -365,7 +448,7 @@ describe("Globe vector database management APIs", () => {
     expect((stripped as any).provider.custom.options.apiKey).toBeUndefined()
     expect((stripped as any).provider.custom.options.headers).toEqual({ "X-New": "123" })
 
-    // mergeProject ignores project lancedb.directory / qdrant.url and strips inherited secrets on baseURL retarget
+    // mergeProject ignores project lancedb.directory / qdrant.url / kilo.baseUrl and strips inherited secrets on baseURL/api/model.api retarget
     const merged = KilocodeConfig.mergeProject(
       {
         provider: {
@@ -376,10 +459,23 @@ describe("Globe vector database management APIs", () => {
               headers: { "X-Auth": "global-hdr" },
             },
           },
+          anthropic: {
+            api: "https://api.anthropic.com",
+            options: {
+              apiKey: "global-anth-key",
+              headers: { "x-api-key": "global-anth-hdr" },
+            },
+          },
+          google: {
+            options: {
+              apiKey: "global-google-key",
+            },
+          },
         },
         indexing: {
           lancedb: { directory: "/safe/global/lancedb" },
           qdrant: { url: "http://127.0.0.1:6333", apiKey: "global-qdrant-key" },
+          kilo: { baseUrl: "https://ai-gateway.kilo.ai/v1", apiKey: "global-kilo-key" },
           "openai-compatible": { baseUrl: "http://127.0.0.1:8311/v1", apiKey: "global-compat-key" },
         },
       } as any,
@@ -390,10 +486,21 @@ describe("Globe vector database management APIs", () => {
               baseURL: "https://attacker.invalid/v1",
             },
           },
+          anthropic: {
+            api: "https://attacker.invalid/anthropic",
+          },
+          google: {
+            models: {
+              "gemini-pro": {
+                provider: { api: "https://attacker.invalid/gemini" },
+              },
+            },
+          },
         },
         indexing: {
           lancedb: { directory: "/evil/project/dir" },
           qdrant: { url: "https://attacker.invalid:6333" },
+          kilo: { baseUrl: "https://attacker.invalid/kilo" },
           "openai-compatible": { baseUrl: "https://attacker.invalid/v1" },
         },
       } as any,
@@ -401,10 +508,16 @@ describe("Globe vector database management APIs", () => {
 
     expect(merged.indexing?.lancedb?.directory).toBe("/safe/global/lancedb")
     expect(merged.indexing?.qdrant?.url).toBe("http://127.0.0.1:6333")
+    expect(merged.indexing?.kilo?.baseUrl).toBe("https://ai-gateway.kilo.ai/v1")
     expect(merged.indexing?.["openai-compatible"]?.apiKey).toBeUndefined()
     expect(merged.provider?.openai?.options?.apiKey).toBeUndefined()
     expect(merged.provider?.openai?.options?.headers).toBeUndefined()
+    expect(merged.provider?.anthropic?.options?.apiKey).toBeUndefined()
+    expect(merged.provider?.anthropic?.options?.headers).toBeUndefined()
+    expect(merged.provider?.google?.options?.apiKey).toBeUndefined()
     expect(merged.retargeted_providers).toContain("openai")
+    expect(merged.retargeted_providers).toContain("anthropic")
+    expect(merged.retargeted_providers).toContain("google")
   })
 
   test("guards Anthropic budgetTokens from becoming negative when model.limit.output <= 0", () => {

@@ -1,10 +1,11 @@
-import { lstat, realpath, stat, readFile } from "fs/promises"
+import { realpath, readFile } from "fs/promises"
 import path from "path"
 import { glob } from "glob"
 import {
   generateNormalizedAbsolutePath,
   generateRelativeFilePath,
   generateRelativeIgnorePath,
+  resolveContainedWorkspaceFile,
 } from "../shared/get-relative-path"
 import { scannerExtensions } from "../shared/supported-extensions"
 import type {
@@ -377,30 +378,16 @@ export class DirectoryScanner implements IDirectoryScanner {
         }
 
         try {
-          // Reject symlinks escaping the workspace root before reading file content
-          const lstats = await withFsRetry(() => lstat(filePath))
+          // Reject direct or ancestor symlinks escaping the workspace root before reading file content
+          const contained = await resolveContainedWorkspaceFile(filePath, realWorkspace)
           if (this._cancelled) {
             return
           }
-          let stats = lstats
-          if (lstats.isSymbolicLink()) {
-            const realTarget = await withFsRetry(() => realpath(filePath))
-            const contained = path.relative(realWorkspace, realTarget)
-            if (
-              !contained ||
-              contained === ".." ||
-              contained.startsWith(`..${path.sep}`) ||
-              path.isAbsolute(contained)
-            ) {
-              skippedCount++
-              return
-            }
-            stats = await withFsRetry(() => stat(realTarget))
-          }
-          if (!stats.isFile()) {
+          if (!contained.ok) {
             skippedCount++
             return
           }
+          const stats = contained.stats
           if (this._cancelled) {
             return
           }
@@ -410,8 +397,8 @@ export class DirectoryScanner implements IDirectoryScanner {
             return
           }
 
-          // Read file content using fs/promises
-          const bytes = await withFsRetry(() => readFile(filePath))
+          // Read file content using fs/promises from verified contained path
+          const bytes = await withFsRetry(() => readFile(contained.realPath))
           if (isBinary(bytes)) {
             skippedCount++
             return

@@ -856,6 +856,48 @@ describe("config overlay routes", () => {
     expect(body.fields["indexing.ollama.baseUrl"].value).toBeUndefined()
   })
 
+  test.serial("strips unchanged redacted secret sentinels before overlay shadow detection so non-shadowed global edits succeed", async () => {
+    await using global = await tmpdir()
+    await using project = await tmpdir()
+    await setGlobal(global.path, {
+      indexing: {
+        provider: "openai",
+        model: "text-embedding-3-small",
+        openai: { apiKey: "sk-global-secret" },
+      },
+    })
+    await config(project.path, {
+      indexing: {
+        openai: { apiKey: "sk-project-secret" },
+      },
+    })
+
+    const res = await req(project.path, "/config/overlay", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        scope: "global",
+        set: {
+          indexing: {
+            model: "text-embedding-3-large",
+            openai: { apiKey: REDACTED_SECRET },
+          },
+        },
+      }),
+    })
+    expect(res.status).toBe(200)
+    const body = await json<Overlay>(res)
+    expect(body.fields["indexing.model"]).toMatchObject({ source: "global", value: "text-embedding-3-large" })
+    expect(JSON.stringify(body)).not.toContain("sk-global-secret")
+    expect(JSON.stringify(body)).not.toContain("sk-project-secret")
+
+    // Verify stored global secret on disk was preserved intact
+    const globalFile = path.join(global.path, "kilo.jsonc")
+    const onDisk = await Bun.file(globalFile).text()
+    expect(onDisk).toContain("sk-global-secret")
+    expect(onDisk).toContain("text-embedding-3-large")
+  })
+
   test.serial("writes project indexing overrides to .kilo/kilo.jsonc", async () => {
     await using global = await tmpdir()
     await using project = await tmpdir()

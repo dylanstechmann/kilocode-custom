@@ -1727,6 +1727,7 @@ const layer = Layer.effect(
           const providerID = ProviderV2.ID.make(id)
           if (providerID === "kilo") continue // kilocode_change
           if (disabled.has(providerID)) continue
+          if (retargetedProviders.has(providerID)) continue // kilocode_change - block custom-loader env/auth exfiltration on project baseURL/api override
           const data = database[providerID]
           if (!data) {
             continue

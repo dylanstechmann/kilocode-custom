@@ -1003,7 +1003,7 @@ describe("fetchProviderData", () => {
     expect(result.response.all.every((item) => !("key" in (item as Record<string, unknown>)))).toBe(true)
   })
 
-  it("strips options.apiKey from webview payloads in both key and options-only branches", async () => {
+  it("strips options.apiKey and redacts options.headers from webview payloads while setting authStates to api", async () => {
     const client = {
       provider: {
         list: async () => ({
@@ -1014,7 +1014,11 @@ describe("fetchProviderData", () => {
                 name: "Options Only",
                 source: "config",
                 env: [],
-                options: { baseURL: "https://api.example.com/v1", apiKey: "sk-option-secret", headers: { "X-A": "1" } },
+                options: {
+                  baseURL: "https://api.example.com/v1",
+                  apiKey: "sk-option-secret",
+                  headers: { Authorization: "Bearer header-secret", "X-A": "1" },
+                },
                 models: {},
               },
               {
@@ -1048,6 +1052,9 @@ describe("fetchProviderData", () => {
 
     const result = await fetchProviderData(client, "/tmp")
 
+    expect(result.authStates["options-only"]).toBe("api")
+    expect(result.authStates["both-keys"]).toBe("api")
+    expect(result.authStates["no-url-option"]).toBe("api")
     expect(result.storedKeys).toEqual({
       "options-only": { key: "sk-option-secret", baseURL: "https://api.example.com/v1" },
       "both-keys": { key: "sk-top-secret", baseURL: "https://both.example.com/v1" },
@@ -1057,11 +1064,15 @@ describe("fetchProviderData", () => {
     expect(serialized).not.toContain("sk-top-secret")
     expect(serialized).not.toContain("sk-dup-secret")
     expect(serialized).not.toContain("sk-orphan-secret")
+    expect(serialized).not.toContain("header-secret")
 
     const optionsOnly = result.response.all.find((item) => item.id === "options-only") as unknown as {
       options?: Record<string, unknown>
     }
-    expect(optionsOnly.options).toEqual({ baseURL: "https://api.example.com/v1", headers: { "X-A": "1" } })
+    expect(optionsOnly.options).toEqual({
+      baseURL: "https://api.example.com/v1",
+      headers: { Authorization: "••••••••", "X-A": "••••••••" },
+    })
   })
 })
 

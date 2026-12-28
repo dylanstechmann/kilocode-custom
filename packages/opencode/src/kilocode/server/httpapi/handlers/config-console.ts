@@ -6,7 +6,7 @@ import * as InstanceState from "@/effect/instance-state"
 import { KilocodeConfigOverlay } from "@/kilocode/config/overlay"
 import { KilocodeConfigWriter } from "@/kilocode/config/writer"
 import { KilocodeConfigSources } from "@/kilocode/config/sources"
-import { publicAccountConfig } from "@/kilocode/account/public-config"
+import { publicAccountConfig, stripRedactedSecrets } from "@/kilocode/account/public-config"
 import { KilocodeModelState } from "@/kilocode/config/model-state"
 import { ConfigRules } from "@/kilocode/server/routes/config-rules"
 import { KilocodeKeybinds } from "@/kilocode/tui/keybinds"
@@ -79,7 +79,7 @@ export const configConsoleHandlers = HttpApiBuilder.group(InstanceHttpApi, "conf
     }) {
       const body = {
         ...ctx.payload,
-        set: ctx.payload.set ? { ...ctx.payload.set } : undefined,
+        set: ctx.payload.set ? stripRedactedSecrets({ ...ctx.payload.set }) : undefined,
         unset: ctx.payload.unset?.map((item) => [...item]),
       }
       const expected = body.expected ? { ...body.expected } : undefined
