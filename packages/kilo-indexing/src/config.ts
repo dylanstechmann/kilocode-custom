@@ -26,34 +26,16 @@ export {
   type IndexingWatcherMode,
 } from "./indexing/constants"
 export { isFileExtension, normalizeFileExtensions, parseFileExtensions } from "./file-extensions"
-
-/**
- * Normalizes workspace-relative subfolder paths for scoped indexing.
- * Rejects absolute paths and `..` escapes, deduplicates, collapses nested
- * children already covered by an ancestor entry, and sorts deterministically.
- */
-export function normalizeIncludePaths(paths?: readonly string[] | null): string[] | undefined {
-  if (!paths || paths.length === 0) return undefined
-  const unique = new Set<string>()
-  for (const raw of paths) {
-    if (typeof raw !== "string") continue
-    const posix = raw.trim().replaceAll("\\", "/")
-    if (!posix) continue
-    if (posix.startsWith("/") || /^[A-Za-z]:/.test(posix)) continue
-    const segments = posix.split("/").filter((seg) => seg.length > 0 && seg !== ".")
-    if (segments.length === 0) continue
-    if (segments.some((seg) => seg === "..")) continue
-    unique.add(segments.join("/"))
-  }
-  if (unique.size === 0) return undefined
-  const sorted = [...unique].sort((a, b) => a.localeCompare(b))
-  const collapsed: string[] = []
-  for (const item of sorted) {
-    if (collapsed.some((parent) => item === parent || item.startsWith(`${parent}/`))) continue
-    collapsed.push(item)
-  }
-  return collapsed.length > 0 ? collapsed : undefined
-}
+export {
+  SESSION_INDEXING_METADATA_KEY,
+  compactSessionIndexing,
+  equalSessionIndexing,
+  normalizeIncludePaths,
+  parseSessionIndexing,
+  type SessionIndexingOverride,
+  type SessionIndexingProvider,
+} from "./session-indexing"
+import { normalizeIncludePaths } from "./session-indexing"
 
 const providers = [
   "kilo",

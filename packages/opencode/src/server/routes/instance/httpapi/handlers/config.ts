@@ -28,7 +28,7 @@ export const configHandlers = HttpApiBuilder.group(InstanceHttpApi, "config", (h
 
     const update = Effect.fn("ConfigHttpApi.update")(function* (ctx) {
       yield* configSvc.update(ctx.payload)
-      yield* markInstanceForDisposal(yield* InstanceState.context, "config")
+      yield* markInstanceForDisposal(yield* InstanceState.context, "config") // kilocode_change
       return publicAccountConfig(ctx.payload) // kilocode_change
     })
 

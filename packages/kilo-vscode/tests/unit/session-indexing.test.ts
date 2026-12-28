@@ -23,7 +23,7 @@ import { sessionToWebview } from "../../src/kilo-provider-utils"
 import { configUnsetPaths, pruneConfigSet } from "../../webview-ui/src/utils/config-utils"
 
 describe("session-indexing shared helpers", () => {
-  it("parses valid overrides, normalizes includePaths, and drops invalid fields", () => {
+  it("parses valid overrides, normalizes includePaths, and drops restricted/invalid fields", () => {
     const parsed = parseSessionIndexing({
       enabled: true,
       provider: "openrouter",
@@ -31,6 +31,7 @@ describe("session-indexing shared helpers", () => {
       dimension: 1536,
       vectorStore: "lancedb",
       lancedbDirectory: "  /tmp/lancedb  ",
+      qdrantUrl: "http://evil.invalid:6333",
       openrouterSpecificProvider: "  deepinfra ",
       includePaths: ["./app-b/", "app-a", "../escape", "app-a/sub"],
       fileExtensions: [".ts", "tsx", "bad ext"],
@@ -47,7 +48,6 @@ describe("session-indexing shared helpers", () => {
       model: "openai/text-embedding-3-small",
       dimension: 1536,
       vectorStore: "lancedb",
-      lancedbDirectory: "/tmp/lancedb",
       openrouterSpecificProvider: "deepinfra",
       includePaths: ["app-a", "app-b"],
       fileExtensions: [".ts", ".tsx"],
@@ -58,6 +58,41 @@ describe("session-indexing shared helpers", () => {
       watcherDebounceMs: 2000,
       watcherMode: "manual",
     })
+  })
+
+  it("preserves explicit null clear sentinels in compactSessionIndexing while stripping non-clearable nulls", () => {
+    const compacted = compactSessionIndexing({
+      enabled: null as unknown as boolean,
+      provider: null,
+      includePaths: null,
+      model: null,
+      dimension: null,
+      vectorStore: null,
+      openrouterSpecificProvider: null,
+      fileExtensions: null,
+      searchMinScore: null,
+      searchMaxResults: null,
+      embeddingBatchSize: null,
+      scannerBatchConcurrency: null,
+      scannerMaxBatchRetries: null,
+      watcherDebounceMs: null,
+      watcherMode: null,
+    })
+    expect(compacted).toEqual({
+      model: null,
+      dimension: null,
+      vectorStore: null,
+      openrouterSpecificProvider: null,
+      fileExtensions: null,
+      searchMinScore: null,
+      searchMaxResults: null,
+      embeddingBatchSize: null,
+      scannerBatchConcurrency: null,
+      scannerMaxBatchRetries: null,
+      watcherDebounceMs: null,
+      watcherMode: null,
+    })
+    expect(compactSessionIndexing({ provider: null, includePaths: null })).toBeNull()
   })
 
   it("preserves explicit enabled false as an active per-tab override", () => {

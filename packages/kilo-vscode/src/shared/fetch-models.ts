@@ -82,45 +82,78 @@ function extractLimit(item: Record<string, unknown>): ModelEntry["limit"] {
   }
 }
 
-export async function fetchOpenAIModels(opts: Options): Promise<ModelEntry[]> {
-  const url = opts.baseURL.replace(/\/+$/, "") + "/models"
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    ...opts.headers,
-  }
-  if (opts.apiKey) {
-    headers["Authorization"] = `Bearer ${opts.apiKey}`
-  }
+const MAX_REDIRECTS = 3
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
-  const response = await fetch(url, {
-    method: "GET",
-    headers,
-    signal: AbortSignal.timeout(15_000),
-  })
-
-  if (!response.ok) {
-    const text = await response.text().catch(() => "")
-    throw new FetchModelsError(`HTTP ${response.status}: ${text.slice(0, 200)}`, response.status)
+async function fetchWithSafeRedirects(
+  initialUrl: URL,
+  baseHeaders: Record<string, string>,
+  authHeaders: Record<string, string>,
+): Promise<Response | undefined> {
+  let currentUrl = initialUrl
+  let currentHeaders = authHeaders
+  let response: Response | undefined
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    response = await fetch(currentUrl.toString(), {
+      method: "GET",
+      headers: currentHeaders,
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!REDIRECT_STATUSES.has(response.status)) break
+    const location = response.headers.get("location")
+    if (!location) break
+    if (hop === MAX_REDIRECTS) {
+      throw new FetchModelsError("Too many redirects while fetching models", response.status)
+    }
+    const nextUrl = new URL(location, currentUrl)
+    if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+      throw new FetchModelsError(`Unsupported redirect protocol: ${nextUrl.protocol}`, response.status)
+    }
+    // Strip Authorization and custom headers whenever a redirect crosses origins.
+    if (nextUrl.origin !== initialUrl.origin) currentHeaders = baseHeaders
+    currentUrl = nextUrl
   }
+  return response
+}
 
-  const body = (await response.json()) as { data?: Array<Record<string, unknown>> }
-  const items = body?.data
+function parseModelEntries(items: unknown): ModelEntry[] {
   if (!Array.isArray(items)) return []
-
   const seen = new Set<string>()
   const result: ModelEntry[] = []
   for (const item of items) {
     if (!item || typeof item !== "object") continue
-    const id = typeof item.id === "string" ? item.id.trim() : ""
+    const rec = item as Record<string, unknown>
+    const id = typeof rec.id === "string" ? rec.id.trim() : ""
     if (!id || seen.has(id)) continue
     seen.add(id)
-    const limit = extractLimit(item)
+    const limit = extractLimit(rec)
     result.push({
       id,
-      name: typeof item.name === "string" ? item.name.trim() : id,
+      name: typeof rec.name === "string" ? rec.name.trim() : id,
       ...(limit ? { limit } : {}),
     })
   }
   result.sort((a, b) => a.id.localeCompare(b.id))
   return result
+}
+
+export async function fetchOpenAIModels(opts: Options): Promise<ModelEntry[]> {
+  const initialUrl = new URL(opts.baseURL.replace(/\/+$/, "") + "/models")
+  const baseHeaders: Record<string, string> = { "Content-Type": "application/json" }
+  const authHeaders: Record<string, string> = {
+    ...baseHeaders,
+    ...opts.headers,
+    ...(opts.apiKey ? { Authorization: `Bearer ${opts.apiKey}` } : {}),
+  }
+
+  const response = await fetchWithSafeRedirects(initialUrl, baseHeaders, authHeaders)
+  if (!response || !response.ok) {
+    const status = response?.status ?? 0
+    const text = (await response?.text().catch(() => "")) ?? ""
+    throw new FetchModelsError(`HTTP ${status}: ${text.slice(0, 200)}`, status)
+  }
+
+  const body = (await response.json()) as { data?: unknown }
+  return parseModelEntries(body?.data)
 }

@@ -292,14 +292,13 @@ const CustomProviderDialog = (props: CustomProviderDialogProps) => {
     // When editing an existing provider with the key field untouched, the
     // webview has no key to send — keys are stripped before provider data
     // reaches it. Send the providerID so the extension can authenticate the
-    // fetch with the stored key (#10139). Anything typed into the field
-    // (a key or {env:VAR} syntax) takes precedence.
-    const providerID = !raw && props.existing ? props.existing.providerID : undefined
+    // fetch with the stored key (#10139). Once touched or typed, honor the user's input.
+    const providerID = !apiTouched() && !raw && props.existing ? props.existing.providerID : undefined
     const existing = new Set(form.models.map((m) => m.id.trim().toLowerCase()).filter(Boolean))
 
     const hdrs = form.headers
       .map((h) => ({ key: h.key.trim(), value: h.value.trim() }))
-      .filter((h) => !!h.key && !!h.value)
+      .filter((h) => !!h.key && !!h.value && h.value !== "••••••••")
     const headers = hdrs.length > 0 ? Object.fromEntries(hdrs.map((h) => [h.key, h.value])) : undefined
 
     // Bump version so any in-flight response from a previous fetch is ignored
@@ -523,6 +522,7 @@ const CustomProviderDialog = (props: CustomProviderDialogProps) => {
       disabledProviders: config().disabled_providers ?? [],
       existingProviderIDs: new Set(Object.keys(provider.providers())),
       existingEnv: props.existing?.config?.env,
+      apiTouched: apiTouched(),
     })
     setErrors(reconcile(output.errors))
     return output.result

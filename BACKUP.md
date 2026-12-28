@@ -12,9 +12,17 @@ This public repository preserves a personal hobby and learning fork of [Kilo Cod
 - Source branch: `custom/dev-build`
 - Extension base version: `7.8.44`
 - Snapshot install identity: `7.8.44-snapshot+<shortsha>.dylan-stechmann` (built to `/tmp/kilo-vscode-snapshots/kilo-vscode-snapshot-<shortsha>-dylan-stechmann.vsix`)
-- Release asset naming: `custom-kilo-code-<version>-<shortsha>.vsix` and `custom-kilo-code-<version>-<shortsha>.vsix.sha256` (e.g. `custom-kilo-code-7.8.44-<shortsha>.vsix`), matched to `HEAD` on `custom/dev-build`.
+- Release asset naming: `custom-kilo-code-<version>-<shortsha>.vsix`, `custom-kilo-code-<version>-<shortsha>.vsix.sha256`, and optional `manifest.json` release metadata matched to `HEAD` on `custom/dev-build`.
 
-The Git history contains the complete customized source (including container Playwright Chromium fallback + async sandbox detection, UTF-8 locale normalization, container sandbox diagnostics, versioned `0600` live `kilo serve` discovery lifecycle, partial custom-provider token-limit migration/preservation, and narrow-sidebar/accessibility UI fixes). The `backup/` directory contains sanitized settings, custom skills, and a settings restore helper. Matching release `.vsix` + `.sha256` artifacts are uploaded as public GitHub release assets on `dylanstechmann/kilocode-custom` (and ignored from Git via `.gitignore`).
+The Git history contains the complete customized source, including:
+
+- **Per-tab isolated settings & semantic indexing**: subfolder-scoped indexing per tab, shared folder-unit workers across tabs using the same folder and embedding profile, Live vs. Manual watcher mode, and profile-mismatch warnings.
+- **Globe Vector Database Manager**: view, create, start/pause, re-scan, compact, prune, clear, delete, and merge (virtual live multi-store or physical snapshot copy) LanceDB stores, with zero-reembed auto-slice from existing parent indexes.
+- **OpenRouter provider sorting & advanced routing**: provider sorting (inherited by OpenRouter embeddings), quantization filters, ZDR, data collection, fallback policy, throughput/latency thresholds, and allow/ignore lists.
+- **Compaction & custom provider controls**: per-tab context window & threshold percentage overrides, custom-provider editing with write-only secret redaction on config HTTP APIs, and partial token-limit preservation.
+- **Container & WSL runtime resilience**: Playwright Chromium fallback (`wsl`, `dev-container`, `attached-container`, `ssh-remote`, `codespaces`, and local containers), async user-namespace sandbox detection, UTF-8 locale normalization, versioned `0600` live `kilo serve` discovery lifecycle, and narrow-sidebar/accessibility UI fixes.
+
+The `backup/` directory contains sanitized settings, custom skills, and a hardened settings restore helper. Matching release `.vsix` + `.sha256` artifacts are uploaded as public GitHub release assets on `dylanstechmann/kilocode-custom` (and ignored from Git via `.gitignore`).
 
 ## Recover after a VS Code extension update
 
@@ -41,11 +49,13 @@ Review the machine-specific paths and server addresses in the restored files bef
 bash backup/restore-settings.sh
 ```
 
-The helper sets `umask 077`, archives any pre-existing files it would replace under `~/.local/share/kilocode-custom-settings-restore/<timestamp>/` (`0700`), and overwrites the following 7 files (`0600`) plus custom skills:
+The helper sets `umask 077`, canonicalizes `HOME` and `KILO_WORKSPACE`, refuses symlinked destinations, archives any pre-existing files it would replace under `~/.local/share/kilocode-custom-settings-restore/<timestamp>/` (`0700`), and overwrites the following 7 files (`0600`) plus custom skills:
+
+> **Security note on permissive defaults:** `backup/settings/kilo/kilo.jsonc` includes `"permission": { "bash": "allow", "browser_open": "allow", "doom_loop": "allow" }` for personal sandboxed container workflows, and `backup/settings/vscode/settings.json` sets `"kimi.yoloMode": true`. Review and tighten those permissions before using the restored files on untrusted repositories.
 
 | Target path | Source in repo | Notes |
 |---|---|---|
-| `$HOME/.config/kilo/kilo.jsonc` | `backup/settings/kilo/kilo.jsonc` | Replace `REPLACE_WITH_...` placeholders here after restoring (`"share": "manual"` by default) |
+| `$HOME/.config/kilo/kilo.jsonc` | `backup/settings/kilo/kilo.jsonc` | Replace `REPLACE_WITH_...` placeholders here after restoring (`"share": "manual"` by default); review `"permission"` entries |
 | `$HOME/.config/kilo/opencode.json` | `backup/settings/kilo/opencode.json` | Sanitized OpenCode settings |
 | `$HOME/.config/kilo/tui.json` | `backup/settings/kilo/tui.json` | Sanitized TUI settings |
 | `$HOME/.config/kilo/colab-mcp.md` | `backup/settings/kilo/colab-mcp.md` | Colab MCP workflow notes |
@@ -53,6 +63,14 @@ The helper sets `umask 077`, archives any pre-existing files it would replace un
 | `$workspace/.vscode/mcp.json` | `backup/settings/vscode/mcp.json` | Workspace MCP server definitions |
 | `$workspace/.kilo/kilo.jsonc` | `backup/workspace/kilo.jsonc` | Workspace Kilo configuration |
 | `$HOME/.kilo/skills/*` | `backup/settings/skills/*` | Custom local skills (copied per skill directory) |
+
+### Local embedding proxy alignment & model ID casing
+
+When sharing LanceDB indexes with the local caching embedding proxy:
+
+- **Proxy base URL**: `http://127.0.0.1:8311/v1` (configured under `indexing["openai-compatible"].baseUrl`)
+- **Model ID**: `qwen/qwen3-embedding-8b` (dimension `1024`)
+- **Case-sensitive hash warning**: LanceDB store directory hashes include the exact embedding model string. `qwen/qwen3-embedding-8b` (lowercase, matching OpenRouter & the local proxy) and `Qwen/Qwen3-Embedding-8B` (mixed case, as used by DeepInfra directly in the sample `backup/settings/kilo/kilo.jsonc`) hash to **different** LanceDB stores and will not share vectors. Keep the exact casing consistent across your global Kilo config, Globe DBs, and local proxy.
 
 After restoring:
 
@@ -81,9 +99,9 @@ When the extension starts its managed `kilo serve --port 0` child process, `Serv
   }
   ```
 
-### Container browser fallback & environment overrides
+### Container & WSL browser fallback and environment overrides
 
-In Linux containers (including `dev-container`, `attached-container`, `ssh-remote`, `codespaces`, and local containers) when `kilo-code.new.agentManager.browser.useSystemChrome` has no explicit user override:
+In Linux containers and WSL (including `wsl`, `dev-container`, `attached-container`, `ssh-remote`, `codespaces`, and local containers) when `kilo-code.new.agentManager.browser.useSystemChrome` has no explicit user override:
 
 - `BrowserBroker` falls back from missing system Chrome to an installed Playwright Chromium / headless shell.
 - Linux user-namespace sandbox availability is probed asynchronously via `unshare -U true`. When unavailable, Chromium launches with `--no-sandbox` (logged explicitly) and is restricted to local loopback (`http://localhost` / `http://127.0.0.1`) unless explicitly opted in.
@@ -109,6 +127,11 @@ export PATH="$HOME/.bun/bin:$PATH"
 git checkout custom/dev-build
 bun install
 
+# Fast local dev snapshot (builds to /tmp/kilo-vscode-snapshots/kilo-vscode-snapshot-<shortsha>-<user>.vsix):
+KILO_SKIP_BUNDLED_BWRAP=1 bun run --cwd packages/kilo-vscode snapshot:build
+# Or build + install locally without reloading VS Code:
+# KILO_SKIP_BUNDLED_BWRAP=1 bun run --cwd packages/kilo-vscode snapshot:install
+
 # 1. Prepare workspace SDK and compile the portable standalone CLI binary:
 bun run --cwd packages/kilo-vscode prepare:sdk
 KILO_SKIP_BUNDLED_BWRAP=1 bun --cwd packages/kilo-vscode script/local-bin.ts --compiled
@@ -117,7 +140,7 @@ KILO_SKIP_BUNDLED_BWRAP=1 bun --cwd packages/kilo-vscode script/local-bin.ts --c
 bun run --cwd packages/kilo-vscode typecheck
 bun run --cwd packages/kilo-vscode build:check:production
 
-# 3. Package matching portable release VSIX + SHA-256 at repo root:
+# 3. Package matching portable release VSIX + SHA-256 at repo root (plus optional manifest.json for release tracking):
 SHORT_SHA="$(git rev-parse --short HEAD)"
 VERSION="$(bun -e 'console.log(require("./packages/kilo-vscode/package.json").version)')"
 (cd packages/kilo-vscode && ./node_modules/.bin/vsce package --no-dependencies --skip-license -o "../../custom-kilo-code-${VERSION}-${SHORT_SHA}.vsix")
@@ -127,4 +150,4 @@ sha256sum "custom-kilo-code-${VERSION}-${SHORT_SHA}.vsix" > "custom-kilo-code-${
 code --force --install-extension "custom-kilo-code-${VERSION}-${SHORT_SHA}.vsix"
 ```
 
-The source commit (`git rev-parse --short HEAD`) and packaged VSIX should remain matched. Do not push to upstream `origin` (`Kilo-Org/kilocode.git`); push personal fork updates only to `backup` (`dylanstechmann/kilocode-custom.git`).
+The source commit (`git rev-parse --short HEAD`), packaged VSIX, `.sha256`, and any release `manifest.json` should remain matched. Do not push to upstream `origin` (`Kilo-Org/kilocode.git`); push personal fork updates only to `backup` (`dylanstechmann/kilocode-custom.git`).

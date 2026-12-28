@@ -63,18 +63,6 @@
       "reason": "Existing duplication before the ratchet; remove through a focused, behavior-preserving extraction."
     },
     {
-      "files": [
-        "packages/kilo-indexing/src/indexing/embedders/openai-compatible.ts",
-        "packages/kilo-indexing/src/indexing/embedders/openrouter.ts"
-      ],
-      "fingerprint": "45840c5da8273cfe",
-      "maxMatches": 1,
-      "maxTokens": 168,
-      "kind": "legacy",
-      "owner": "kilo-indexing",
-      "reason": "Existing duplication before the ratchet; remove through a focused, behavior-preserving extraction."
-    },
-    {
       "files": ["packages/kilo-memory/src/effect/capture.ts", "packages/kilo-memory/src/effect/capture.ts"],
       "fingerprint": "fc721da29f556180",
       "maxMatches": 1,

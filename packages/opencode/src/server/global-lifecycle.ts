@@ -15,6 +15,7 @@ export const emitGlobalDisposed = Effect.sync(() =>
 )
 
 export const disposeAllInstancesAndEmitGlobalDisposed = Effect.fn("Server.disposeAllInstancesAndEmitGlobalDisposed")(
+  // kilocode_change start
   function* (options?: { swallowErrors?: boolean; reason?: DisposeReason }) {
     const store = yield* InstanceStore.Service
     yield* Effect.gen(function* () {
@@ -26,6 +27,7 @@ export const disposeAllInstancesAndEmitGlobalDisposed = Effect.fn("Server.dispos
       yield* emitGlobalDisposed
     }).pipe(Effect.uninterruptible)
   },
+  // kilocode_change end
 )
 
 export * as GlobalLifecycle from "./global-lifecycle"

@@ -47,6 +47,7 @@ import { handleIdeEnrollmentUri } from "./ide-enrollment"
 let agentManager: AgentManagerProvider | undefined
 let caffeination: CaffeinationService | undefined
 let activeConnectionService: KiloConnectionService | undefined
+let activeBrowserBroker: BrowserBroker | undefined
 let shuttingDown = false
 
 const RESTORE_KEY = "kilo.workbench.restore"
@@ -89,6 +90,7 @@ export async function activate(context: vscode.ExtensionContext) {
     fallback: () => process.platform === "linux" && integratedBrowserFallback(),
     theme: browserTheme,
   })
+  activeBrowserBroker = browserBroker
   context.subscriptions.push(vscode.window.onDidChangeActiveColorTheme(() => browserBroker.retheme()))
 
   // Create shared connection service (one server for all webviews)
@@ -1000,20 +1002,34 @@ export async function activate(context: vscode.ExtensionContext) {
       notebookBridge.dispose()
       connectionService.dispose()
       if (activeConnectionService === connectionService) activeConnectionService = undefined
+      if (activeBrowserBroker === browserBroker) activeBrowserBroker = undefined
     },
   })
 }
 
+function boundedShutdown(task: Promise<void> | undefined, timeoutMs = 3000): Promise<void> {
+  if (!task) return Promise.resolve()
+  return Promise.race([
+    task,
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs)
+      timer.unref?.()
+    }),
+  ])
+}
+
 export async function deactivate() {
   shuttingDown = true
-  try {
-    activeConnectionService?.dispose()
-  } catch (error) {
-    console.warn("[Kilo New] Connection service shutdown failed:", error)
-  } finally {
-    activeConnectionService = undefined
-  }
-  const results = await Promise.allSettled([caffeination?.dispose(), agentManager?.shutdown()])
+  const connection = activeConnectionService
+  const broker = activeBrowserBroker
+  activeConnectionService = undefined
+  activeBrowserBroker = undefined
+  const results = await Promise.allSettled([
+    boundedShutdown(broker?.disposeAsync()),
+    boundedShutdown(connection?.disposeAsync()),
+    boundedShutdown(caffeination?.dispose()),
+    boundedShutdown(agentManager?.shutdown()),
+  ])
   for (const result of results) {
     if (result.status === "rejected") console.warn("[Kilo New] Extension shutdown failed:", result.reason)
   }

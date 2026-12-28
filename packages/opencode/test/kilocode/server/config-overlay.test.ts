@@ -7,6 +7,7 @@ import { Server } from "../../../src/server/server"
 import { Config } from "../../../src/config/config"
 import { ConfigParse } from "../../../src/config/parse"
 import { KilocodeConfigOverlay } from "../../../src/kilocode/config/overlay"
+import { REDACTED_SECRET } from "../../../src/kilocode/account/public-config"
 import { KilocodeConfigWriter } from "../../../src/kilocode/config/writer"
 import { Permission } from "../../../src/permission"
 import { PtyPaths } from "../../../src/server/routes/instance/httpapi/groups/pty"
@@ -849,7 +850,8 @@ describe("config overlay routes", () => {
 
     expect(body.fields["indexing.enabled"]).toMatchObject({ source: "global", value: true })
     expect(body.fields["indexing.provider"]).toMatchObject({ source: "global", value: "openai" })
-    expect(body.fields["indexing.openai.apiKey"]).toMatchObject({ source: "global", value: "global-secret" })
+    expect(body.fields["indexing.openai.apiKey"]).toMatchObject({ source: "global", value: REDACTED_SECRET })
+    expect(JSON.stringify(body)).not.toContain("global-secret")
     expect(body.fields["indexing.ollama.baseUrl"]).toMatchObject({ source: "default" })
     expect(body.fields["indexing.ollama.baseUrl"].value).toBeUndefined()
   })

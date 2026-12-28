@@ -54,6 +54,7 @@ export class SdkSSEAdapter {
   private readonly stateHandlers = new Set<SSEStateHandler>()
 
   private abortController: AbortController | null = null
+  private activeSignal: AbortSignal | null = null
   private attemptController: AbortController | null = null
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -78,10 +79,12 @@ export class SdkSSEAdapter {
     }
 
     console.log("[Kilo New] SSE: 🔌 connect() called")
-    this.abortController = new AbortController()
+    const controller = new AbortController()
+    this.abortController = controller
+    this.activeSignal = controller.signal
     console.log('[Kilo New] SSE: 🔄 Setting state to "connecting"')
     this.notifyState("connecting")
-    void this.consumeLoop(this.abortController.signal).catch((err) => {
+    void this.consumeLoop(controller.signal).catch((err) => {
       console.error("[Kilo New] SSE: Unhandled error in consumeLoop:", err)
       this.notifyError(err instanceof Error ? err : new Error(String(err)))
     })
@@ -150,6 +153,19 @@ export class SdkSSEAdapter {
   /**
    * Main reconnection loop — mirrors the pattern in `global-sdk.tsx`.
    */
+  private waitBackoff(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        signal.removeEventListener("abort", done)
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      signal.addEventListener("abort", done, { once: true })
+    })
+  }
+
   private async consumeLoop(signal: AbortSignal): Promise<void> {
     let delay = SdkSSEAdapter.RECONNECT_DELAY_MS
 
@@ -232,11 +248,14 @@ export class SdkSSEAdapter {
       const wait = delay
       delay = ready ? SdkSSEAdapter.RECONNECT_DELAY_MS : Math.min(delay * 2, SdkSSEAdapter.MAX_RECONNECT_DELAY_MS)
       console.log(`[Kilo New] SSE: 🔄 Reconnecting in ${wait}ms...`)
-      this.notifyState("connecting")
-      await new Promise((resolve) => setTimeout(resolve, wait))
+      if (this.activeSignal === signal) this.notifyState("connecting")
+      await this.waitBackoff(wait, signal)
     }
 
-    this.notifyState("disconnected")
+    if (this.activeSignal === signal) {
+      this.activeSignal = null
+      this.notifyState("disconnected")
+    }
   }
 
   /**

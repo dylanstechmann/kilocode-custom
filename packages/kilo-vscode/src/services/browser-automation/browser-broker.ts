@@ -270,6 +270,7 @@ export class BrowserBroker {
   private browser: BrowserContextFactory | undefined
   private browserStarting: Promise<BrowserContextFactory> | undefined
   private unsandboxed = false
+  private disposePromise: Promise<void> | undefined
   private starting: Promise<void> | undefined
   private closed = false
 
@@ -632,10 +633,11 @@ export class BrowserBroker {
             target.protocol === "https:" &&
             !isUnsandboxedPublicAllowed(process.env, this.opts.runtime)
           ) {
-            this.opts.log(
-              `Blocked navigation to public HTTPS origin (${target.origin}) while Chromium is running with --no-sandbox.`,
-            )
-            return false
+            const reason =
+              `Public HTTPS navigation to ${target.origin} is blocked while Chromium runs without a Linux user-namespace sandbox (--no-sandbox). ` +
+              "Use local http://localhost URLs, enable Linux user namespaces, or set KILO_BROWSER_ALLOW_UNSANDBOXED_PUBLIC=1 to opt in."
+            this.opts.log(reason)
+            return { allowed: false, reason }
           }
           entry.waiting.add(target.origin)
           try {
@@ -825,7 +827,11 @@ export class BrowserBroker {
     this.emit(entry.state)
   }
 
-  async disposeAsync(): Promise<void> {
+  disposeAsync(): Promise<void> {
+    return (this.disposePromise ??= this.doDisposeAsync())
+  }
+
+  private async doDisposeAsync(): Promise<void> {
     if (this.closed) return
     this.closed = true
     await Promise.all([...this.proxies].map((proxy) => proxy.close()))

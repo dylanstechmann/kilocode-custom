@@ -2,6 +2,7 @@ import * as vscode from "vscode"
 import type { KiloClient } from "@kilocode/sdk/v2/client"
 import type { KiloConnectionService } from "../cli-backend"
 import { playwrightCommand } from "./settings"
+import { inspectGlobalSetting } from "../../shared/machine-setting"
 import { canonicalizePath, samePath } from "../../agent-manager/project/paths"
 
 /**
@@ -146,14 +147,13 @@ export class BrowserAutomationService implements vscode.Disposable {
   }
 
   private enabled(): boolean {
-    return vscode.workspace.getConfiguration("kilo-code.new.browserAutomation").get<boolean>("enabled", false) === true
+    return inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "enabled", false) === true
   }
 
   private command(): string[] {
-    const config = vscode.workspace.getConfiguration("kilo-code.new.browserAutomation")
     return playwrightCommand({
-      headless: config.get<boolean>("headless", false),
-      useSystemChrome: config.get<boolean>("useSystemChrome", true),
+      headless: inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "headless", false) === true,
+      useSystemChrome: inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "useSystemChrome", true) === true,
     })
   }
 

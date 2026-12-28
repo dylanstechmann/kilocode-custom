@@ -184,7 +184,13 @@ export function sanitizeCustomProviderConfig(provider: unknown): { value: Saniti
 type AnyRecord = Record<string, unknown>
 type VariantPatch = Partial<{ [Key in keyof VariantConfig]: VariantConfig[Key] | null }>
 type LimitPatch = Partial<{ [Key in keyof ModelLimit]: ModelLimit[Key] | null }>
-type ProviderPatch = Omit<SanitizedProviderConfig, "models"> & {
+type ProviderPatch = Omit<SanitizedProviderConfig, "models" | "env" | "options"> & {
+  env?: string[] | null
+  options: {
+    baseURL: string
+    apiKey?: null
+    headers?: Record<string, string | null> | null
+  }
   models: Record<
     string,
     null | {
@@ -238,18 +244,25 @@ function patchModelLimit(
   return Object.keys(removed).length > 0 ? { ...newLimit, ...removed } : newLimit
 }
 
-/**
- * Build a provider patch that includes null sentinels for model properties,
- * variants, and variant options that existed in the previous config but are
- * absent from the new one. The CLI `config.update` endpoint deep-merges the
- * payload with the existing config; without explicit nulls, removed entries
- * would persist on disk.
- */
-export function withCustomProviderDeletions(existing: unknown, next: SanitizedProviderConfig): SanitizedProviderConfig {
-  if (!isRecord(existing)) return next
-  const oldModels = isRecord(existing.models) ? existing.models : {}
-  const patched: ProviderPatch["models"] = { ...next.models }
+function patchProviderHeaders(
+  oldHeadersRaw: unknown,
+  newHeaders: Record<string, string> | undefined,
+): Record<string, string | null> | null | undefined {
+  const oldHeaders = isRecord(oldHeadersRaw) ? oldHeadersRaw : undefined
+  if (!oldHeaders || Object.keys(oldHeaders).length === 0) return newHeaders
+  if (!newHeaders || Object.keys(newHeaders).length === 0) return null
+  const patched: Record<string, string | null> = { ...newHeaders }
+  for (const key of Object.keys(oldHeaders)) {
+    if (!(key in patched)) patched[key] = null
+  }
+  return patched
+}
 
+function patchDeletedModels(
+  oldModels: Record<string, unknown>,
+  nextModels: SanitizedProviderConfig["models"],
+): ProviderPatch["models"] {
+  const patched: ProviderPatch["models"] = { ...nextModels }
   for (const id of Object.keys(oldModels)) {
     if (!(id in patched)) {
       patched[id] = null
@@ -268,6 +281,39 @@ export function withCustomProviderDeletions(existing: unknown, next: SanitizedPr
       ...(limitPatch !== undefined ? { limit: limitPatch } : {}),
     }
   }
+  return patched
+}
 
-  return { ...next, models: patched } as SanitizedProviderConfig
+/**
+ * Build a provider patch that includes null sentinels for model properties,
+ * variants, variant options, headers, env, and options.apiKey that existed in
+ * the previous config but were removed or rotated. The CLI `config.update`
+ * endpoint deep-merges the payload with the existing config; without explicit
+ * nulls, removed entries would persist on disk.
+ */
+export function withCustomProviderDeletions(
+  existing: unknown,
+  next: SanitizedProviderConfig,
+  opts?: { clearApiKey?: boolean },
+): SanitizedProviderConfig {
+  if (!isRecord(existing)) return next
+  const oldModels = isRecord(existing.models) ? existing.models : {}
+  const patched = patchDeletedModels(oldModels, next.models)
+  const oldOptions = isRecord(existing.options) ? existing.options : undefined
+  const headersPatch = patchProviderHeaders(oldOptions?.headers, next.options.headers)
+  const shouldClearApiKey = opts?.clearApiKey === true && oldOptions !== undefined && "apiKey" in oldOptions
+  const shouldClearEnv = existing.env !== undefined && next.env === undefined
+
+  const optionsPatch: ProviderPatch["options"] = {
+    baseURL: next.options.baseURL,
+    ...(headersPatch !== undefined ? { headers: headersPatch } : {}),
+    ...(shouldClearApiKey ? { apiKey: null } : {}),
+  }
+
+  return {
+    ...next,
+    ...(shouldClearEnv ? { env: null } : {}),
+    options: optionsPatch,
+    models: patched,
+  } as unknown as SanitizedProviderConfig
 }

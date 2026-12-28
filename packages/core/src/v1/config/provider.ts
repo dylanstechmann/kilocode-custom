@@ -6,6 +6,7 @@ import { PositiveInt } from "../../schema"
 
 export const ModelStatus = Schema.Literals(["alpha", "beta", "deprecated", "active"])
 
+// kilocode_change start - OpenRouter provider routing schema
 const OpenRouterSortBy = Schema.Literals(["price", "throughput", "latency"])
 
 const OpenRouterProviderSort = Schema.Union([
@@ -90,6 +91,7 @@ export const OpenRouterProviderRouting = Schema.StructWithRest(
   }),
   [Schema.Record(Schema.String, Schema.Any)],
 )
+// kilocode_change end
 
 const InterleavedField = Schema.Union([
   Schema.Literals(["reasoning", "reasoning_content", "reasoning_text"]),
@@ -182,7 +184,7 @@ export const Model = Schema.Struct({
 export const Info = Schema.Struct({
   api: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
-  env: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
+  env: Schema.optional(Schema.NullOr(Schema.mutable(Schema.Array(Schema.String)))), // kilocode_change - allow null so env can be cleared via stripNulls on save
   id: Schema.optional(Schema.String),
   npm: Schema.optional(Schema.String),
   whitelist: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
@@ -190,7 +192,7 @@ export const Info = Schema.Struct({
   options: Schema.optional(
     Schema.StructWithRest(
       Schema.Struct({
-        apiKey: Schema.optional(Schema.String),
+        apiKey: Schema.optional(Schema.NullOr(Schema.String)), // kilocode_change - allow null so options.apiKey can be cleared on save
         baseURL: Schema.optional(Schema.String),
         enterpriseUrl: Schema.optional(Schema.String).annotate({
           description: "GitHub Enterprise URL for copilot authentication",
@@ -218,10 +220,12 @@ export const Info = Schema.Struct({
           description:
             "Timeout in milliseconds between streamed SSE chunks for this provider. If no chunk arrives within this window, the request is aborted.",
         }),
+        // kilocode_change start
         provider: Schema.optional(Schema.NullOr(OpenRouterProviderRouting)).annotate({
           description:
             "OpenRouter provider routing preferences (sort by price/throughput/latency, order, quantizations, ZDR)",
         }),
+        // kilocode_change end
       }),
       [Schema.Record(Schema.String, Schema.Any)],
     ),

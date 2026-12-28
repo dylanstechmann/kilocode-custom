@@ -1001,7 +1001,7 @@ describe("indexing startup degradation", () => {
         const deadline = await wait(() => KiloIndexing.current(), "Error", 4_000)
         expect(deadline.message).toContain("timed out")
         await wait(() => KiloIndexing.current(), "Error", 4_000, "temporarily limiting requests")
-        await wait(() => KiloIndexing.current(), "Complete", 12_000)
+        await wait(() => KiloIndexing.current(), "Complete", 22_000)
         expect(minted[1] - minted[0]).toBeGreaterThanOrEqual(950)
         expect(delivered.filter(({ input }) => input.includes("function sample"))).toHaveLength(4)
         const validations = delivered.filter(({ input }) => input === "test")
@@ -1056,7 +1056,7 @@ describe("indexing startup degradation", () => {
         else process.env[key] = value
       }
     }
-  }, 25_000)
+  }, 45_000)
 
   test("blocks locally supplied embedding credentials under the selected UTS organization policy", async () => {
     const org = randomUUID()

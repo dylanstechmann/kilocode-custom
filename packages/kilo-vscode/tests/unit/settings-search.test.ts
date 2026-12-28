@@ -104,9 +104,37 @@ describe("searchSettings", () => {
   })
 
   it("falls back to a tab-only result when only the category matches", () => {
-    const results = searchSettings("providers", translate)
-    const tab = results.find((result) => result.tab === "providers")
+    const results = searchSettings("language", translate)
+    const tab = results.find((result) => result.tab === "language")
     expect(tab?.tabOnly).toBe(true)
+  })
+
+  it("finds custom OpenRouter routing, Context Window, and Indexing rows", () => {
+    expect(
+      searchSettings("openrouter sorting", translate).some(
+        (result) => result.tab === "providers" && result.titleKey === "settings.providers.openrouterSorting.title",
+      ),
+    ).toBe(true)
+    expect(
+      searchSettings("quantization", translate).some(
+        (result) => result.tab === "providers" && result.titleKey === "settings.providers.openrouterRouting.title",
+      ),
+    ).toBe(true)
+    expect(
+      searchSettings("context window", translate).some(
+        (result) => result.tab === "context" && result.titleKey === "settings.context.contextWindow.title",
+      ),
+    ).toBe(true)
+    expect(
+      searchSettings("watcher mode", translate).some(
+        (result) => result.tab === "indexing" && result.titleKey === "settings.indexing.watcherMode.title",
+      ),
+    ).toBe(true)
+    expect(
+      searchSettings("search min score", translate).some(
+        (result) => result.tab === "indexing" && result.titleKey === "settings.indexing.searchMinScore.title",
+      ),
+    ).toBe(true)
   })
 
   it("restricts results to the supplied visible tabs", () => {

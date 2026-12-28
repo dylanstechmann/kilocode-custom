@@ -70,6 +70,7 @@ export namespace IndexingWorker {
     hosts: Map<string, Host>
     id: number
     stopped: boolean
+    teardown(err: unknown): void
   }
 
   const pool = new Map<string, Host>()
@@ -84,14 +85,6 @@ export namespace IndexingWorker {
       typeof KILO_INDEXING_WORKER_PATH !== "undefined"
         ? KILO_INDEXING_WORKER_PATH
         : new URL("./indexing-worker.ts", import.meta.url)
-    const state: Channel = {
-      task: new Worker(file, { ref: false }),
-      pending: new Map(),
-      hosts: new Map(),
-      id: 0,
-      stopped: false,
-    }
-
     const fail = (err: unknown) => {
       if (state.stopped) return
       state.stopped = true
@@ -101,6 +94,23 @@ export namespace IndexingWorker {
       state.hosts.clear()
       pool.clear()
       if (shared === state) shared = undefined
+    }
+
+    const state: Channel = {
+      task: new Worker(file, { ref: false }),
+      pending: new Map(),
+      hosts: new Map(),
+      id: 0,
+      stopped: false,
+      teardown(err: unknown) {
+        if (state.stopped) return
+        try {
+          state.task.terminate()
+        } catch {
+          // ignore worker termination errors
+        }
+        fail(err)
+      },
     }
 
     state.task.onmessage = (event: MessageEvent<Message>) => {
@@ -264,6 +274,10 @@ export namespace IndexingWorker {
             "Indexing worker reset timed out",
           )
         } catch (err) {
+          // Tear down a wedged shared worker on timeout so future indexing boots a healthy worker.
+          if (err instanceof Error && err.message.includes("timed out")) {
+            state.teardown(err)
+          }
           callbacks.failure(err)
         } finally {
           if (state.hosts.get(key) === host) state.hosts.delete(key)

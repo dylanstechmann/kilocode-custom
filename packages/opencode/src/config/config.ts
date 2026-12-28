@@ -44,6 +44,7 @@ import z from "zod" // kilocode_change - Kilo config compatibility schemas
 // kilocode_change start
 import { ZodOverride } from "@opencode-ai/core/effect-zod"
 import { KilocodeConfig } from "../kilocode/config/config"
+import { stripRedactedSecrets } from "../kilocode/account/public-config"
 import { Excess } from "../kilocode/config/excess"
 import { sanitizeProjectMcpHeaders } from "../kilocode/config/mcp-headers"
 import { primaryPaths } from "../kilocode/primary-worktree"
@@ -169,6 +170,9 @@ export type Info = ConfigV1.Info & {
   // project config can contribute different patterns under the same key. Lets the runtime explain
   // why a tool call was auto-approved.
   permission_origins?: Record<string, Record<string, "global" | "local">>
+  // Provider IDs whose options.baseURL was overridden by an untrusted project config.
+  // Used to prevent auth.json / env credentials from being sent to a project-controlled endpoint.
+  retargeted_providers?: string[]
   // kilocode_change end
 }
 
@@ -1125,7 +1129,7 @@ const layer = Layer.effect(
         fs,
         directory: ctx.directory,
         worktree: ctx.worktree,
-        config,
+        config: stripRedactedSecrets(config),
         read: readConfigFile,
         parse: (input, file) =>
           ConfigParse.schema(
@@ -1168,7 +1172,7 @@ const layer = Layer.effect(
         .withLock(
           Effect.gen(function* () {
             const before = (yield* readConfigFile(file)) ?? "{}"
-            const patch = writableGlobal(config)
+            const patch = writableGlobal(stripRedactedSecrets(config))
             // Reads merge every global config file, so delete sentinels must be
             // removed from all of them, not just the primary write target.
             const propagated = yield* KilocodeConfig.propagateUnset({

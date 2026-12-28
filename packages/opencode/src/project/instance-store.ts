@@ -20,9 +20,11 @@ export interface LoadInput {
 export interface Interface {
   readonly load: (input: LoadInput) => Effect.Effect<InstanceContext>
   readonly reload: (input: LoadInput) => Effect.Effect<InstanceContext>
+  // kilocode_change start
   readonly dispose: (ctx: InstanceContext, reason?: DisposeReason) => Effect.Effect<void>
   readonly disposeDirectory: (directory: string, reason?: DisposeReason) => Effect.Effect<void>
   readonly disposeAll: (reason?: DisposeReason) => Effect.Effect<void>
+  // kilocode_change end
   readonly provide: <A, E, R>(input: LoadInput, effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
   // kilocode_change start
   readonly list: () => Effect.Effect<InstanceContext[]>
@@ -107,6 +109,7 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
         }),
       )
 
+    // kilocode_change start
     const disposeContext = Effect.fn("InstanceStore.disposeContext")(function* (
       ctx: InstanceContext,
       reason: DisposeReason = "dispose",
@@ -114,7 +117,7 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       yield* Effect.logInfo("disposing instance", { directory: ctx.directory, reason })
       yield* Effect.promise(() =>
         instanceContext.provide(ctx, () => runDisposers(ctx.directory, WorkspaceContext.workspaceID, reason)),
-      ) // kilocode_change
+      )
       yield* emitDisposed({ directory: ctx.directory, project: ctx.project.id })
     })
 
@@ -124,6 +127,7 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       ctx: InstanceContext,
       reason: DisposeReason = "dispose",
     ) {
+      // kilocode_change end
       if (cache.get(directory) !== entry) return false
       // kilocode_change start - remove disposed entries even when event publication fails
       const exit = yield* Effect.exit(disposeContext(ctx, reason))
@@ -178,6 +182,7 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       ).pipe(Effect.withSpan("InstanceStore.reload"))
     }
 
+    // kilocode_change start
     const dispose = Effect.fn("InstanceStore.dispose")(function* (
       ctx: InstanceContext,
       reason: DisposeReason = "dispose",
@@ -205,6 +210,7 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
 
     const disposeAllOnce = Effect.fnUntraced(function* (reason: DisposeReason = "dispose") {
       yield* Effect.logInfo("disposing all instances", { reason })
+      // kilocode_change end
       // kilocode_change start - dispose independent worktrees concurrently without interrupting siblings
       const entries = [...cache.entries()]
       const exits = yield* Effect.forEach(
@@ -232,11 +238,13 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       // kilocode_change end
     })
 
+    // kilocode_change start
     const cachedDisposeAll = yield* Effect.cachedWithTTL(disposeAllOnce("dispose"), Duration.zero)
     const disposeAll = Effect.fn("InstanceStore.disposeAll")(function* (reason: DisposeReason = "dispose") {
       if (reason === "dispose") return yield* cachedDisposeAll
       return yield* disposeAllOnce(reason)
     })
+    // kilocode_change end
 
     const provide = <A, E, R>(input: LoadInput, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
       load(input).pipe(Effect.flatMap((ctx) => effect.pipe(Effect.provideService(InstanceRef, ctx))))
@@ -257,7 +265,7 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       ).pipe(Effect.map((contexts) => contexts.filter((ctx): ctx is InstanceContext => ctx !== undefined)))
     // kilocode_change end
 
-    yield* Effect.addFinalizer(() => disposeAll("shutdown").pipe(Effect.ignore))
+    yield* Effect.addFinalizer(() => disposeAll("shutdown").pipe(Effect.ignore)) // kilocode_change
 
     return Service.of({
       load,

@@ -210,7 +210,7 @@ function migrateProvider(info: ConfigProviderV1.Info) {
   const url = info.api ?? options.url
   return {
     name: info.name,
-    env: info.env,
+    env: info.env ?? undefined, // kilocode_change - v1 null delete sentinel is not valid in v2
     api: info.npm
       ? {
           type: "aisdk" as const,

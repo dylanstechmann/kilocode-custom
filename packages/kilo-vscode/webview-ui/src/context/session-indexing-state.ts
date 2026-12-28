@@ -47,8 +47,6 @@ export function hasSessionIndexingOverride(override: SessionIndexingOverride | n
       override.model !== undefined ||
       override.dimension !== undefined ||
       override.vectorStore !== undefined ||
-      override.lancedbDirectory !== undefined ||
-      override.qdrantUrl !== undefined ||
       override.openrouterSpecificProvider !== undefined ||
       override.watcherMode !== undefined ||
       override.includePaths !== undefined ||

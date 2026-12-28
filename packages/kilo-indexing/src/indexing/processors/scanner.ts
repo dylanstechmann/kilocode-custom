@@ -1,4 +1,4 @@
-import { stat, readFile } from "fs/promises"
+import { lstat, realpath, stat, readFile } from "fs/promises"
 import path from "path"
 import { glob } from "glob"
 import {
@@ -200,6 +200,7 @@ export class DirectoryScanner implements IDirectoryScanner {
     const directoryPath = directory
     // Use the directory path directly as the workspace root
     const scanWorkspace = directoryPath
+    const realWorkspace = await realpath(scanWorkspace).catch(() => path.resolve(scanWorkspace))
     log.info("starting directory scan", { workspacePath: scanWorkspace })
 
     // Get all files recursively, filtering out ignored directories via glob
@@ -209,6 +210,7 @@ export class DirectoryScanner implements IDirectoryScanner {
         absolute: true,
         nodir: true,
         dot: false,
+        follow: false,
         ignore: FileIgnore.globs(),
         // Keep ignore matching case-sensitive on every platform. FileIgnore.match()
         // compares path segments exactly, so the macOS/Windows nocase default would
@@ -375,8 +377,30 @@ export class DirectoryScanner implements IDirectoryScanner {
         }
 
         try {
-          // Check file size
-          const stats = await withFsRetry(() => stat(filePath))
+          // Reject symlinks escaping the workspace root before reading file content
+          const lstats = await withFsRetry(() => lstat(filePath))
+          if (this._cancelled) {
+            return
+          }
+          let stats = lstats
+          if (lstats.isSymbolicLink()) {
+            const realTarget = await withFsRetry(() => realpath(filePath))
+            const contained = path.relative(realWorkspace, realTarget)
+            if (
+              !contained ||
+              contained === ".." ||
+              contained.startsWith(`..${path.sep}`) ||
+              path.isAbsolute(contained)
+            ) {
+              skippedCount++
+              return
+            }
+            stats = await withFsRetry(() => stat(realTarget))
+          }
+          if (!stats.isFile()) {
+            skippedCount++
+            return
+          }
           if (this._cancelled) {
             return
           }
@@ -630,34 +654,35 @@ export class DirectoryScanner implements IDirectoryScanner {
       await Promise.all(activeBatchPromises)
     }
 
-    // Handle deleted files
+    // Handle deleted files in batches via deletePointsByMultipleFilePaths
     const oldHashes = this.cacheManager.getAllHashes()
-    for (const cachedFilePath of Object.keys(oldHashes)) {
-      if (!processedFiles.has(cachedFilePath)) {
-        // File was deleted or is no longer supported/indexed
-        if (this.vectorStore) {
-          try {
-            await this.vectorStore.deletePointsByFilePath(cachedFilePath)
+    const deletedFiles = Object.keys(oldHashes).filter((cachedFilePath) => !processedFiles.has(cachedFilePath))
+    if (deletedFiles.length > 0 && this.vectorStore) {
+      const DELETE_CHUNK_SIZE = 200
+      for (let i = 0; i < deletedFiles.length; i += DELETE_CHUNK_SIZE) {
+        const chunk = deletedFiles.slice(i, i + DELETE_CHUNK_SIZE)
+        try {
+          await this.vectorStore.deletePointsByMultipleFilePaths(chunk)
+          for (const cachedFilePath of chunk) {
             this.cacheManager.deleteHash(cachedFilePath)
-          } catch (error: any) {
-            const errorStatus = error?.status || error?.response?.status || error?.statusCode
-            const errorMessage = error instanceof Error ? error.message : String(error)
+          }
+        } catch (error: any) {
+          const errorStatus = error?.status || error?.response?.status || error?.statusCode
+          const errorMessage = error instanceof Error ? error.message : String(error)
 
-            log.error(`Failed to delete points for ${cachedFilePath} in workspace ${scanWorkspace}`, {
-              error: sanitizeErrorMessage(errorMessage),
-              stack: error instanceof Error ? sanitizeErrorMessage(error.stack || "") : undefined,
-              location: "scanDirectory:deleteRemovedFiles",
-              errorStatus,
-            })
+          log.error(`Failed to delete points for ${chunk.length} removed file(s) in workspace ${scanWorkspace}`, {
+            error: sanitizeErrorMessage(errorMessage),
+            stack: error instanceof Error ? sanitizeErrorMessage(error.stack || "") : undefined,
+            location: "scanDirectory:deleteRemovedFiles",
+            errorStatus,
+          })
 
-            if (onError) {
-              // Report error to error handler
-              onError(
-                error instanceof Error
-                  ? new Error(`${error.message} (Workspace: ${scanWorkspace}, File: ${cachedFilePath})`)
-                  : new Error(`Unknown error deleting points for ${cachedFilePath} (Workspace: ${scanWorkspace})`),
-              )
-            }
+          if (onError) {
+            onError(
+              error instanceof Error
+                ? new Error(`${error.message} (Workspace: ${scanWorkspace}, Files: ${chunk.length})`)
+                : new Error(`Unknown error deleting points for ${chunk.length} removed files (Workspace: ${scanWorkspace})`),
+            )
           }
         }
       }
@@ -792,7 +817,9 @@ export class DirectoryScanner implements IDirectoryScanner {
 
         log.debug("Starting vector store upsert")
 
-        const skipDelete = skipDeleteOnFirstAttempt && attempts === 1
+        // On attempt 1, modified files were already deleted by filePath before queueing and new files
+        // have no prior rows, so skip redundant per-ID pre-deletes when the batch has no un-deleted updates.
+        const skipDelete = attempts === 1 && (skipDeleteOnFirstAttempt || uniqueFilePaths.length === 0)
         await this.vectorStore.upsertPoints(points, skipDelete ? { skipDelete: true } : undefined)
         log.debug("Completed vector store upsert")
 

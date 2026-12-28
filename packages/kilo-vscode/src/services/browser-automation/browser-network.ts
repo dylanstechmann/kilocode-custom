@@ -144,10 +144,12 @@ interface Challenge {
   authChallenge: { source?: string; origin: string; realm: string; scheme: string }
 }
 
+export type ApprovalDecision = boolean | { allowed: boolean; reason?: string }
+
 interface Options {
   url: URL
   proxy: BrowserProxy
-  approve: (url: URL) => Promise<boolean>
+  approve: (url: URL) => Promise<ApprovalDecision>
   blocked: (message: string) => void
   /** Called when the main frame commits a new document. Same-document navigations, such as pushState, do not call it. */
   committed?: () => void
@@ -157,7 +159,7 @@ interface Options {
 export class BrowserNetwork {
   private readonly origins = new Set<string>()
   private readonly challenges = new Set<string>()
-  private readonly approvals = new Map<string, Promise<boolean>>()
+  private readonly approvals = new Map<string, Promise<ApprovalDecision>>()
   private readonly frames = new Map<string, Frame>()
   private readonly documents = new Map<string, string | undefined>()
   private readonly send: Send = (method, params) => this.session.send(method, params)
@@ -352,16 +354,25 @@ export class BrowserNetwork {
     })
   }
 
+  private async approveOrigin(url: URL): Promise<{ allowed: boolean; reason?: string }> {
+    const approval = this.approvals.get(url.origin) ?? this.opts.approve(url)
+    this.approvals.set(url.origin, approval)
+    const decision = await approval.finally(() => {
+      if (this.approvals.get(url.origin) === approval) this.approvals.delete(url.origin)
+    })
+    return typeof decision === "boolean" ? { allowed: decision } : decision
+  }
+
   private async continue(event: Request, send: Send): Promise<void> {
     if (!this.active) return this.reject(event.requestId, send)
     const url = URL.parse(event.request.url)
     if (!url || url.username || url.password) return this.reject(event.requestId, send)
+    const isRootDoc = event.resourceType === "Document" && event.frameId === this.root
     if (url.protocol === "data:" || url.protocol === "blob:" || url.protocol === "about:") {
-      if (event.resourceType === "Document" && event.frameId === this.root) return this.reject(event.requestId, send)
-      return this.resume(event.requestId, send)
+      return isRootDoc ? this.reject(event.requestId, send) : this.resume(event.requestId, send)
     }
     if (!this.allowed(url, event.resourceType === "Document")) {
-      if (event.resourceType === "Document" && event.frameId === this.root) {
+      if (isRootDoc) {
         this.opts.blocked(
           this.opts.url.protocol === "http:"
             ? "Local browser navigation must stay on the approved origin."
@@ -370,17 +381,11 @@ export class BrowserNetwork {
       }
       return this.reject(event.requestId, send)
     }
-    if (event.resourceType !== "Document" || event.frameId !== this.root || this.origins.has(url.origin)) {
-      return this.resume(event.requestId, send)
-    }
-    const approval = this.approvals.get(url.origin) ?? this.opts.approve(url)
-    this.approvals.set(url.origin, approval)
-    const allowed = await approval.finally(() => {
-      if (this.approvals.get(url.origin) === approval) this.approvals.delete(url.origin)
-    })
+    if (!isRootDoc || this.origins.has(url.origin)) return this.resume(event.requestId, send)
+    const { allowed, reason } = await this.approveOrigin(url)
     if (!this.active) return this.reject(event.requestId, send)
     if (!allowed) {
-      this.opts.blocked(`Navigation to ${url.origin} was not approved.`)
+      this.opts.blocked(reason || `Navigation to ${url.origin} was not approved.`)
       return this.reject(event.requestId, send)
     }
     this.origins.add(url.origin)

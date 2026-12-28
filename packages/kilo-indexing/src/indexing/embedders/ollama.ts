@@ -72,20 +72,23 @@ export class CodeIndexOllamaEmbedder implements IEmbedder {
       const controller = new AbortController()
       const timeoutId = setTimeout(() => controller.abort(), OLLAMA_EMBEDDER_REQUEST_TIMEOUT_MS)
 
-      const response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: modelToUse,
-          input: processedTexts,
-          dimensions,
-        }),
-        signal: controller.signal,
-      })
-
-      clearTimeout(timeoutId)
+      let response: Response
+      try {
+        response = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: modelToUse,
+            input: processedTexts,
+            dimensions,
+          }),
+          signal: controller.signal,
+        })
+      } finally {
+        clearTimeout(timeoutId)
+      }
 
       if (!response.ok) {
         let errorBody = "Could not read error body"
@@ -145,14 +148,18 @@ export class CodeIndexOllamaEmbedder implements IEmbedder {
         const controller = new AbortController()
         const timeoutId = setTimeout(() => controller.abort(), OLLAMA_EMBEDDER_REQUEST_TIMEOUT_MS)
 
-        const modelsResponse = await fetch(modelsUrl, {
-          method: "GET",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          signal: controller.signal,
-        })
-        clearTimeout(timeoutId)
+        let modelsResponse: Response
+        try {
+          modelsResponse = await fetch(modelsUrl, {
+            method: "GET",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            signal: controller.signal,
+          })
+        } finally {
+          clearTimeout(timeoutId)
+        }
 
         if (!modelsResponse.ok) {
           if (modelsResponse.status === 404) {
@@ -196,18 +203,22 @@ export class CodeIndexOllamaEmbedder implements IEmbedder {
         const testController = new AbortController()
         const testTimeoutId = setTimeout(() => testController.abort(), OLLAMA_EMBEDDER_REQUEST_TIMEOUT_MS)
 
-        const testResponse = await fetch(testUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            model: this.defaultModelId,
-            input: ["test"],
-          }),
-          signal: testController.signal,
-        })
-        clearTimeout(testTimeoutId)
+        let testResponse: Response
+        try {
+          testResponse = await fetch(testUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              model: this.defaultModelId,
+              input: ["test"],
+            }),
+            signal: testController.signal,
+          })
+        } finally {
+          clearTimeout(testTimeoutId)
+        }
 
         if (!testResponse.ok) {
           return {

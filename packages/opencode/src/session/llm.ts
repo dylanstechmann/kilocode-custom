@@ -195,7 +195,7 @@ const live: Layer.Layer<
         mode: input.agent.mode,
       })
 
-      const [language, baseCfg, baseItem, info] = yield* Effect.all(
+      const [language, baseCfg, baseItem, info] = yield* Effect.all( // kilocode_change
         [
           provider.getLanguage(input.model),
           config.get(),

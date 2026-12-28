@@ -113,11 +113,13 @@ export const TaskTool = Tool.define(
       params: Schema.Schema.Type<typeof Parameters>,
       ctx: Tool.Context,
     ) {
+      // kilocode_change start
       const baseCfg = yield* config.get()
       const tabCfg = yield* resolveSessionTabConfig(ctx.sessionID).pipe(
         Effect.provideService(Session.Service, sessions),
       )
       const cfg = mergeSessionTabConfig(baseCfg, tabCfg)
+      // kilocode_change end
       const runInBackground = params.background === true
       if (runInBackground && !flags.experimentalBackgroundSubagents) {
         return yield* Effect.fail(new Error("Background subagents require KILO_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true"))

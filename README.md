@@ -1,3 +1,5 @@
+> **Personal hobby & learning fork (`custom/dev-build`)**: This repository preserves a personal AI-assisted fork of [Kilo-Org/kilocode](https://github.com/Kilo-Org/kilocode) (built on [OpenCode](https://github.com/anomalyco/opencode)) with custom per-tab settings/indexing, Globe vector DB management, OpenRouter routing controls, and container runtime improvements. See **[BACKUP.md](./BACKUP.md)** for fork details, rebuild/packaging steps, and sanitized settings restore notes. The upstream README follows below.
+
 # Important: `main` is not accepting new features
 
 All new feature pull requests must target the `v2` branch. Bug fixes for the current release may still go to `main`.

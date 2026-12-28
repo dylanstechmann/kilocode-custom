@@ -7,6 +7,7 @@ import {
   MAX_ITEM_TOKENS,
   MAX_BATCH_RETRIES as MAX_RETRIES,
   INITIAL_RETRY_DELAY_MS as INITIAL_DELAY_MS,
+  REMOTE_EMBEDDER_REQUEST_TIMEOUT_MS,
   REMOTE_EMBEDDER_VALIDATION_MAX_RETRIES,
   REMOTE_EMBEDDER_VALIDATION_TIMEOUT_MS,
 } from "../constants"
@@ -21,6 +22,7 @@ import { applyQueryPrefix, embedBatches } from "../shared/embedder-helpers"
 import {
   createRateLimitState,
   getRateLimitDelay,
+  maybeRetryEmbeddingError,
   projectEmbeddingResponse,
   updateRateLimitState,
   waitForRateLimit,
@@ -98,6 +100,7 @@ export class OpenAICompatibleEmbedder implements IEmbedder {
         baseURL: baseUrl,
         apiKey: this.apiKey ?? "EMPTY",
         defaultHeaders: options.headers,
+        timeout: REMOTE_EMBEDDER_REQUEST_TIMEOUT_MS,
         fetch: this.apiKey
           ? undefined
           : async (input, init) => {
@@ -340,8 +343,14 @@ export class OpenAICompatibleEmbedder implements IEmbedder {
       // Check global rate limit before attempting request
       if (!this.managed) await this.waitForGlobalRateLimit()
 
+      const ctl = this.isFullUrl && !this.managed ? new AbortController() : undefined
+      const timer = ctl ? setTimeout(() => ctl.abort(), REMOTE_EMBEDDER_REQUEST_TIMEOUT_MS) : undefined
       try {
-        const { projected } = await this.request(batchTexts, model)
+        const { projected } = await this.request(
+          batchTexts,
+          model,
+          ctl ? { signal: ctl.signal } : undefined,
+        )
         if (!projected) throw new Error("Invalid response from embedding endpoint")
 
         return projected
@@ -353,28 +362,23 @@ export class OpenAICompatibleEmbedder implements IEmbedder {
           attempt: attempts + 1,
         })
 
-        const hasMoreAttempts = attempts < MAX_RETRIES - 1
-
-        // Check if it's a rate limit error
-        const httpError = error as HttpError
-        if (httpError?.status === 429) {
-          // Update global rate limit state
-          await this.updateGlobalRateLimitState(httpError)
-
-          if (hasMoreAttempts) {
-            // Calculate delay based on global rate limit state
-            const baseDelay = INITIAL_DELAY_MS * Math.pow(2, attempts)
-            const globalDelay = await this.getGlobalRateLimitDelay()
-            const delayMs = Math.max(baseDelay, globalDelay)
-
-            log.warn(`Rate limit hit, retrying in ${delayMs}ms (attempt ${attempts + 1}/${MAX_RETRIES})`)
-            await new Promise((resolve) => setTimeout(resolve, delayMs))
-            continue
-          }
-        }
+        const shouldRetry = await maybeRetryEmbeddingError({
+          error,
+          attempts,
+          maxRetries: MAX_RETRIES,
+          initialDelayMs: INITIAL_DELAY_MS,
+          label: "embedding",
+          status: extractStatusCode(error),
+          onRateLimit: () => this.updateGlobalRateLimitState(error as HttpError),
+          getRateLimitDelay: () => this.getGlobalRateLimitDelay(),
+          warn: (msg) => log.warn(msg),
+        })
+        if (shouldRetry) continue
 
         // Format and throw the error
         throw formatEmbeddingError(error, MAX_RETRIES)
+      } finally {
+        if (timer) clearTimeout(timer)
       }
     }
 

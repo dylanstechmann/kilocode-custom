@@ -7,6 +7,7 @@ import {
   createSignal,
   createEffect,
   createMemo,
+  createUniqueId,
   on,
   onMount,
   For,
@@ -1968,10 +1969,40 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     if (pinnedRef) observer.observe(pinnedRef)
     onCleanup(() => observer.disconnect())
   })
+  const mentionListId = createUniqueId()
+  const slashListId = createUniqueId()
+  const activePopupOpen = () => mention.showMention() || slash.show()
+  const activePopupListId = () => {
+    if (slash.show()) return slashListId
+    if (mention.showMention() && !mention.sessionPicker() && !mention.worktreePicker()) return mentionListId
+    return undefined
+  }
+  const activePopupOptionId = () => {
+    if (slash.show() && slash.results().length > 0) return `${slashListId}-opt-${slash.index()}`
+    if (
+      mention.showMention() &&
+      !mention.sessionPicker() &&
+      !mention.worktreePicker() &&
+      mention.mentionResults().length > 0
+    ) {
+      return `${mentionListId}-opt-${mention.mentionIndex()}`
+    }
+    return undefined
+  }
+
   const foldable = createMemo(() => {
     const list: OverflowItem[] = []
     if (showIndexing()) {
-      const current = indexing.statusFor(sid())
+      const tabEnabled = session.sessionIndexing(sid())?.enabled === true
+      const current = tabEnabled
+        ? indexing.statusFor(sid())
+        : ({
+            state: "Disabled",
+            message: "Indexing disabled for this tab.",
+            processedFiles: 0,
+            totalFiles: 0,
+            percent: 0,
+          } as const)
       const tone = indexingTone(current)
       list.push({
         key: "indexing",
@@ -2091,7 +2122,13 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         />
       </div>
       <Show when={mention.showMention()}>
-        <div class="file-mention-dropdown" ref={dropdownRef}>
+        <div
+          id={mentionListId}
+          role={!mention.sessionPicker() && !mention.worktreePicker() ? "listbox" : undefined}
+          aria-label={!mention.sessionPicker() && !mention.worktreePicker() ? "Mention suggestions" : undefined}
+          class="file-mention-dropdown"
+          ref={dropdownRef}
+        >
           <Show
             when={!mention.sessionPicker()}
             fallback={
@@ -2142,6 +2179,9 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                       contentClass="file-mention-tooltip"
                     >
                       <div
+                        id={`${mentionListId}-opt-${index()}`}
+                        role="option"
+                        aria-selected={index() === mention.mentionIndex()}
                         class="file-mention-item"
                         data-type={item.type}
                         classList={{ "file-mention-item--active": index() === mention.mentionIndex() }}
@@ -2165,7 +2205,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         </div>
       </Show>
       <Show when={slash.show()}>
-        <div class="slash-command-dropdown" ref={slashDropdownRef}>
+        <div id={slashListId} role="listbox" aria-label="Slash commands" class="slash-command-dropdown" ref={slashDropdownRef}>
           <Show when={slash.results().length > 0} fallback={<div class="slash-command-empty">No commands found</div>}>
             {(() => {
               const all = slash.results()
@@ -2189,6 +2229,9 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                       <For each={group.items}>
                         {(cmd, idx) => (
                           <div
+                            id={`${slashListId}-opt-${idx() + group.offset}`}
+                            role="option"
+                            aria-selected={idx() + group.offset === slash.index()}
                             class="slash-command-item"
                             classList={{ "slash-command-item--active": idx() + group.offset === slash.index() }}
                             onMouseDown={(e) => {
@@ -2308,6 +2351,13 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
           </div>
           <textarea
             ref={textareaRef}
+            role="combobox"
+            aria-multiline="true"
+            aria-autocomplete="list"
+            aria-haspopup="listbox"
+            aria-expanded={activePopupOpen()}
+            aria-controls={activePopupListId()}
+            aria-activedescendant={activePopupOptionId()}
             class="prompt-input"
             classList={{
               "prompt-input--disabled": !server.isConnected() || readonly(),

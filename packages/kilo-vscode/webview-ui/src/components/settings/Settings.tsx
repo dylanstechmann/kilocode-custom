@@ -399,22 +399,13 @@ const Settings: Component<SettingsProps> = (props) => {
       style={{ display: "flex", "flex-direction": "column", height: "100%", "min-height": 0 }}
     >
       {/* Header */}
-      <div
-        style={{
-          padding: "12px 16px",
-          "border-bottom": "1px solid var(--border-weak-base)",
-          display: "flex",
-          "align-items": "center",
-          "flex-wrap": "wrap",
-          gap: "8px",
-        }}
-      >
+      <div class="settings-header">
         <Show when={props.onClose}>
           <Button variant="ghost" size="small" icon="arrow-left" onClick={() => props.onClose?.()}>
             Back
           </Button>
         </Show>
-        <div style={{ display: "flex", "align-items": "center", gap: "8px", flex: "1 1 140px", "min-width": 0 }}>
+        <div class="settings-header-title">
           <h2 style={{ "font-size": "var(--kilo-font-size-16)", "font-weight": "600", margin: 0 }}>
             {tabConfig?.isPerTab ? "Tab Settings" : language.t("sidebar.settings")}
           </h2>
@@ -437,25 +428,27 @@ const Settings: Component<SettingsProps> = (props) => {
             </span>
           </Show>
         </div>
-        <Show when={tabConfig?.isPerTab && tabConfig.hasOverrides()}>
-          <Tooltip value="Reset this tab's overrides back to imported defaults" placement="bottom">
-            <Button variant="ghost" size="small" onClick={() => tabConfig!.resetTabSettings()}>
-              Reset Tab
+        <div class="settings-header-actions">
+          <Show when={tabConfig?.isPerTab && tabConfig.hasOverrides()}>
+            <Tooltip value="Reset this tab's overrides back to imported defaults" placement="bottom">
+              <Button variant="ghost" size="small" onClick={() => tabConfig!.resetTabSettings()}>
+                Reset Tab
+              </Button>
+            </Tooltip>
+          </Show>
+          <Button variant="secondary" size="small" icon="edit" onClick={() => open("local")}>
+            {language.t("settings.openLocalConfig")}
+          </Button>
+          <Button variant="secondary" size="small" icon="edit" onClick={() => open("global")}>
+            {language.t("settings.openGlobalConfig")}
+          </Button>
+          <Tooltip value={language.t("common.reloadDescription")} placement="bottom">
+            <Button variant="secondary" size="small" onClick={() => vscode.postMessage({ type: "reload" })}>
+              <Icon name="reload" size="small" />
+              {language.t("common.reload")}
             </Button>
           </Tooltip>
-        </Show>
-        <Button variant="secondary" size="small" icon="edit" onClick={() => open("local")}>
-          {language.t("settings.openLocalConfig")}
-        </Button>
-        <Button variant="secondary" size="small" icon="edit" onClick={() => open("global")}>
-          {language.t("settings.openGlobalConfig")}
-        </Button>
-        <Tooltip value={language.t("common.reloadDescription")} placement="bottom">
-          <Button variant="secondary" size="small" onClick={() => vscode.postMessage({ type: "reload" })}>
-            <Icon name="reload" size="small" />
-            {language.t("common.reload")}
-          </Button>
-        </Tooltip>
+        </div>
       </div>
 
       {/* Settings tabs */}

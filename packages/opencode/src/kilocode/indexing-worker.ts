@@ -19,12 +19,13 @@ type Entry = {
   telemetry: { dispose(): void }
 }
 
-type Gate = PromiseWithResolvers<EmbeddingResponse | undefined>
+type Gate = PromiseWithResolvers<EmbeddingResponse | undefined> & { key: string }
 
 const managers = new Map<string, Entry>()
 const context = new AsyncLocalStorage<string>()
 const queues = new Map<string, Promise<void>>()
 const pending = new Map<number, Gate>()
+const epochs = new Map<string, number>()
 let next = 0
 
 function send(message: Message) {
@@ -46,7 +47,23 @@ console.log = (...args) => write("info", args)
 console.warn = (...args) => write("warn", args)
 console.error = (...args) => write("error", args)
 
+function bumpEpoch(key: string): number {
+  const value = (epochs.get(key) ?? 0) + 1
+  epochs.set(key, value)
+  return value
+}
+
+function abortPendingForKey(key: string) {
+  for (const [id, gate] of pending.entries()) {
+    if (gate.key !== key) continue
+    pending.delete(id)
+    gate.reject(new Error("Indexing configuration is no longer current."))
+  }
+}
+
 async function dispose(key: string) {
+  bumpEpoch(key)
+  abortPendingForKey(key)
   const entry = managers.get(key)
   if (!entry) return
   managers.delete(key)
@@ -57,7 +74,7 @@ async function dispose(key: string) {
 
 function dispatch(request: Extract<Request, { method: "init" }>, input: EmbeddingInput) {
   const id = next++
-  const gate = Promise.withResolvers<EmbeddingResponse | undefined>()
+  const gate = Object.assign(Promise.withResolvers<EmbeddingResponse | undefined>(), { key: request.key })
   pending.set(id, gate)
   send({ type: "embedding", id, key: request.key, generation: request.input.generation, ...input })
   return gate.promise
@@ -65,11 +82,16 @@ function dispatch(request: Extract<Request, { method: "init" }>, input: Embeddin
 
 async function init(request: Extract<Request, { method: "init" }>) {
   await dispose(request.key)
+  const epoch = epochs.get(request.key) ?? 0
   if (request.input.lancedbPath) process.env.KILO_LANCEDB_PATH = request.input.lancedbPath
   const [engine, status] = await Promise.all([
     import("@kilocode/kilo-indexing/engine"),
     import("@kilocode/kilo-indexing/status"),
   ])
+  if ((epochs.get(request.key) ?? 0) !== epoch) {
+    send({ type: "result", id: request.id, method: "init", ok: true, value: status.disabledIndexingStatus() })
+    return
+  }
   const manager = new engine.CodeIndexManager(
     request.input.directory,
     request.input.root,
@@ -95,8 +117,17 @@ async function init(request: Extract<Request, { method: "init" }>) {
   const telemetry = manager.onTelemetry.on((data) => {
     send({ type: "event", key: request.key, event: "telemetry", data })
   })
-  managers.set(request.key, { manager, progress, telemetry })
+  const entry: Entry = { manager, progress, telemetry }
+  managers.set(request.key, entry)
   await manager.initialize(request.input.config)
+  if ((epochs.get(request.key) ?? 0) !== epoch) {
+    if (managers.get(request.key) === entry) managers.delete(request.key)
+    progress.dispose()
+    telemetry.dispose()
+    await manager.dispose().catch(() => undefined)
+    send({ type: "result", id: request.id, method: "init", ok: true, value: status.disabledIndexingStatus() })
+    return
+  }
   send({ type: "result", id: request.id, method: "init", ok: true, value: status.normalizeIndexingStatus(manager) })
 }
 
@@ -153,6 +184,11 @@ onmessage = (event: MessageEvent<Request | EmbeddingReply>) => {
     pending.delete(request.id)
     if (request.ok) gate?.resolve(request.response)
     else gate?.reject(decodeError(request.error))
+    return
+  }
+  // Execute dispose out-of-band so a wedged init/scan/rescan cannot block cancellation.
+  if (request.method === "dispose") {
+    void context.run(request.key, () => handle(request))
     return
   }
   const prior = queues.get(request.key) ?? Promise.resolve()

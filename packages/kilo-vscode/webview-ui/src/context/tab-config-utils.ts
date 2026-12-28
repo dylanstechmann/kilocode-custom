@@ -29,8 +29,6 @@ const OVERRIDE_INDEXING_KEYS = new Set([
   "model",
   "dimension",
   "vectorStore",
-  "lancedbDirectory",
-  "qdrantUrl",
   "openrouterSpecificProvider",
   "includePaths",
   "fileExtensions",
@@ -79,14 +77,10 @@ const DELETABLE_INDEXING_KEYS = [
 ] as const
 
 const NESTED_INDEXING_KEYS: Array<{
-  source: "lancedbDirectory" | "qdrantUrl" | "openrouterSpecificProvider"
-  group: "lancedb" | "qdrant" | "openrouter"
+  source: "openrouterSpecificProvider"
+  group: "openrouter"
   prop: string
-}> = [
-  { source: "lancedbDirectory", group: "lancedb", prop: "directory" },
-  { source: "qdrantUrl", group: "qdrant", prop: "url" },
-  { source: "openrouterSpecificProvider", group: "openrouter", prop: "specificProvider" },
-]
+}> = [{ source: "openrouterSpecificProvider", group: "openrouter", prop: "specificProvider" }]
 
 /** Overlay a tab's SessionIndexingOverride onto an imported IndexingConfig. */
 export function applyIndexingOverrideToConfig(
@@ -187,7 +181,7 @@ export function mergeTabSettingsPatch(
   return result.config || result.settings ? result : null
 }
 
-const TRIMMED_OVERRIDE_KEYS = new Set(["model", "lancedbDirectory", "qdrantUrl", "openrouterSpecificProvider", "collectionId"])
+const TRIMMED_OVERRIDE_KEYS = new Set(["model", "openrouterSpecificProvider", "collectionId"])
 const INT_OVERRIDE_KEYS = new Set([
   "dimension",
   "searchMaxResults",

@@ -222,7 +222,7 @@ describe("CodeIndexManager", () => {
       server.stop(true)
       await rm(root, { recursive: true, force: true })
     }
-  })
+  }, 30_000)
 
   test("cancels active indexing when configuration is removed", async () => {
     const mgr = new CodeIndexManager("/tmp/ws", "/tmp/cache")

@@ -78,3 +78,62 @@ export async function getRateLimitDelay(state: RateLimitState): Promise<number> 
   release()
   return delay
 }
+
+const TRANSIENT_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EAI_AGAIN",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+])
+
+/**
+ * Classifies transient gateway/timeout/socket errors that are safe to retry with backoff.
+ * Note: HTTP 500 is intentionally excluded (treated as non-retryable per embedder retry contract).
+ */
+export function isTransientEmbeddingError(error: unknown, status: number | undefined): boolean {
+  if (status !== undefined) {
+    return status === 408 || status === 502 || status === 503 || status === 504
+  }
+  if (!(error instanceof Error)) return false
+  const code = (error as { code?: string }).code ?? (error as { cause?: { code?: string } }).cause?.code
+  if (code && TRANSIENT_ERROR_CODES.has(code)) return true
+  if (error.name === "AbortError" || error.name === "APIConnectionTimeoutError") return true
+  return /timed out|timeout|fetch failed|socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN/i.test(error.message)
+}
+
+export async function maybeRetryEmbeddingError(opts: {
+  error: unknown
+  attempts: number
+  maxRetries: number
+  initialDelayMs: number
+  label: string
+  status: number | undefined
+  onRateLimit: () => Promise<void>
+  getRateLimitDelay: () => Promise<number>
+  warn: (message: string) => void
+}): Promise<boolean> {
+  const hasMoreAttempts = opts.attempts < opts.maxRetries - 1
+  const httpError = opts.error as { status?: number }
+  if (httpError?.status === 429 || opts.status === 429) {
+    await opts.onRateLimit()
+    if (hasMoreAttempts) {
+      const baseDelay = opts.initialDelayMs * Math.pow(2, opts.attempts)
+      const globalDelay = await opts.getRateLimitDelay()
+      const delayMs = Math.max(baseDelay, globalDelay)
+      opts.warn(`Rate limit hit, retrying in ${delayMs}ms (attempt ${opts.attempts + 1}/${opts.maxRetries})`)
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+      return true
+    }
+  }
+  if (hasMoreAttempts && isTransientEmbeddingError(opts.error, opts.status)) {
+    const delayMs = opts.initialDelayMs * Math.pow(2, opts.attempts)
+    opts.warn(
+      `Transient ${opts.label} error (${opts.status ?? "network"}), retrying in ${delayMs}ms (attempt ${opts.attempts + 1}/${opts.maxRetries})`,
+    )
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
+    return true
+  }
+  return false
+}

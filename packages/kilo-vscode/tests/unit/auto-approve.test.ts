@@ -1,7 +1,26 @@
-import { describe, expect, it, spyOn } from "bun:test"
+import { afterEach, describe, expect, it, spyOn } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import * as vscode from "vscode"
+
+const originalWorkspaceGetConfiguration = vscode.workspace.getConfiguration
+const originalWorkspaceOnDidChangeConfiguration = vscode.workspace.onDidChangeConfiguration
+const originalWindowShowInformationMessage = vscode.window.showInformationMessage
+const originalWindowShowErrorMessage = vscode.window.showErrorMessage
+const originalCommandsRegisterCommand = vscode.commands.registerCommand
+
+afterEach(() => {
+  const api = vscode as unknown as {
+    workspace: Record<string, unknown>
+    window: Record<string, unknown>
+    commands: Record<string, unknown>
+  }
+  api.workspace.getConfiguration = originalWorkspaceGetConfiguration
+  api.workspace.onDidChangeConfiguration = originalWorkspaceOnDidChangeConfiguration
+  api.window.showInformationMessage = originalWindowShowInformationMessage
+  api.window.showErrorMessage = originalWindowShowErrorMessage
+  api.commands.registerCommand = originalCommandsRegisterCommand
+})
 import { registerToggleAutoApprove, type AutoApproveController } from "../../src/commands/toggle-auto-approve"
 import { createAutoApproveBridge } from "../../src/kilo-provider/auto-approve"
 import type { Event, KiloClient, PermissionManagedState } from "@kilocode/sdk/v2/client"

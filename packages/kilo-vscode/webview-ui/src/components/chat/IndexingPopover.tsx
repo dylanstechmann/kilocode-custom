@@ -8,17 +8,32 @@ import { normalizeIncludePaths } from "@kilocode/kilo-indexing/config"
 import { useConfig } from "../../context/config"
 import { useTabConfig } from "../../context/tab-config"
 import { formatIndexingLabel, indexingTone, useIndexing } from "../../context/indexing"
+import { useKiloEmbeddingModels } from "../../context/kilo-embedding-models"
 import { useLanguage } from "../../context/language"
+import { useProvider } from "../../context/provider"
+import { useServer } from "../../context/server"
 import { useSession } from "../../context/session"
+import { useVSCode } from "../../context/vscode"
 import { COMPOSER } from "../../context/session-model-store"
 import { hasSessionIndexingOverride } from "../../context/session-indexing-state"
-import { compactIndexingOverride } from "../../context/tab-config-utils"
+import {
+  compactIndexingOverride,
+  indexingProfileMismatch,
+  inheritDefaultIndexingProfilePatch,
+} from "../../context/tab-config-utils"
 import type {
   IndexingProvider,
   IndexingStatus,
   IndexingWatcherMode,
   SessionIndexingOverride,
 } from "../../types/messages"
+import { KILO_PROVIDER_ID } from "../../../../src/shared/provider-model"
+import {
+  INDEXING_PROVIDERS,
+  defaultKiloEmbeddingModel,
+  kiloEmbeddingModelOptions,
+  resolveKnownKiloEmbeddingModel,
+} from "../settings/indexing-providers"
 
 interface IndexingPopoverProps {
   sessionID?: () => string | undefined
@@ -33,19 +48,6 @@ const DISABLED_STATUS: IndexingStatus = {
   percent: 0,
 }
 
-const PROVIDERS: Array<{ value: IndexingProvider; label: string }> = [
-  { value: "kilo", label: "Kilo" },
-  { value: "openai", label: "OpenAI" },
-  { value: "ollama", label: "Ollama (local)" },
-  { value: "openai-compatible", label: "OpenAI-Compatible" },
-  { value: "gemini", label: "Gemini" },
-  { value: "mistral", label: "Mistral" },
-  { value: "vercel-ai-gateway", label: "Vercel AI Gateway" },
-  { value: "bedrock", label: "AWS Bedrock" },
-  { value: "openrouter", label: "OpenRouter" },
-  { value: "voyage", label: "Voyage" },
-]
-
 function isRemoteSessionID(id: string | undefined): id is string {
   return Boolean(id && id !== COMPOSER && !id.startsWith("cloud:") && !/^(?:sidebar-)?pending:/.test(id))
 }
@@ -55,13 +57,19 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
   const session = useSession()
   const { config, features } = useConfig()
   const tabConfig = useTabConfig()
+  const embeds = useKiloEmbeddingModels()
   const language = useLanguage()
+  const provider = useProvider()
+  const server = useServer()
+  const vscode = useVSCode()
 
   const [open, setOpen] = createSignal(false)
   const [customPath, setCustomPath] = createSignal("")
+  const [customPathError, setCustomPathError] = createSignal<string | undefined>(undefined)
   const [scopeGuardError, setScopeGuardError] = createSignal<string | undefined>(undefined)
   const [modelDraft, setModelDraft] = createSignal<string | undefined>(undefined)
   const [dimensionDraft, setDimensionDraft] = createSignal<string | undefined>(undefined)
+  const [dimensionError, setDimensionError] = createSignal<string | undefined>(undefined)
 
   const sid = () => props.sessionID?.() ?? tabConfig?.tabId() ?? COMPOSER
   const override = () => session.sessionIndexing(sid())
@@ -72,6 +80,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
   const label = () => formatIndexingLabel(status())
 
   const baseIndexing = () => tabConfig?.importedBaseConfig().indexing ?? config().indexing
+  const profileMismatch = createMemo(() => indexingProfileMismatch(baseIndexing() ?? {}, override()))
   const workspaceDefaultPaths = createMemo(() => normalizeIncludePaths(baseIndexing()?.includePaths) ?? [])
   const explicitWholeWorkspace = createMemo(
     () => Array.isArray(override()?.includePaths) && override()!.includePaths!.length === 0,
@@ -94,8 +103,20 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
       !explicitWholeWorkspace(),
   )
 
+  const kiloAvailable = () => !!server.profileData() || provider.authStates()[KILO_PROVIDER_ID] !== undefined
+  const kiloDefault = () => defaultKiloEmbeddingModel(embeds.catalog())
+  const kiloModels = createMemo(() => kiloEmbeddingModelOptions(embeds.catalog()))
+  const knownKiloModel = (model: string | null | undefined) => resolveKnownKiloEmbeddingModel(embeds.catalog(), model)
+  const availableProviders = createMemo(() =>
+    INDEXING_PROVIDERS.filter(
+      (item) => item.value !== "kilo" || kiloAvailable() || override()?.provider === "kilo",
+    ),
+  )
+
   const effectiveProvider = () => override()?.provider ?? undefined
+  const resolvedProvider = () => override()?.provider ?? baseIndexing()?.provider ?? (kiloAvailable() ? "kilo" : undefined)
   const effectiveModel = () => modelDraft() ?? override()?.model ?? ""
+  const effectiveKiloModel = () => knownKiloModel(override()?.model ?? baseIndexing()?.model) ?? kiloDefault()
   const effectiveDimension = () =>
     dimensionDraft() ??
     (override()?.dimension !== undefined && override()?.dimension !== null ? String(override()!.dimension) : "")
@@ -117,6 +138,8 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
     setOpen(next)
     setModelDraft(undefined)
     setDimensionDraft(undefined)
+    setDimensionError(undefined)
+    setCustomPathError(undefined)
     setScopeGuardError(undefined)
     if (next) {
       const id = sid()
@@ -136,7 +159,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
     session.setSessionIndexing(next, id)
     if (!isRemoteSessionID(id)) {
       if (next?.enabled === true) {
-        indexing.requestStatus(undefined, next, id)
+        indexing.rescan(undefined, next, id)
       } else {
         indexing.requestStatus(undefined, null, id)
       }
@@ -185,9 +208,16 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
 
   const addCustomPath = () => {
     const trimmed = customPath().trim()
-    if (!trimmed) return
+    if (!trimmed) {
+      setCustomPathError(undefined)
+      return
+    }
     const normalized = normalizeIncludePaths([trimmed])
-    if (!normalized || normalized.length === 0) return
+    if (!normalized || normalized.length === 0) {
+      setCustomPathError('Enter a workspace-relative path without ".." or leading "/".')
+      return
+    }
+    setCustomPathError(undefined)
     setScopePaths([...effectivePaths(), ...normalized])
     setCustomPath("")
   }
@@ -199,15 +229,28 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
   }
 
   const commitDimension = (value: string) => {
-    setDimensionDraft(undefined)
     const trimmed = value.trim()
     if (!trimmed) {
+      setDimensionDraft(undefined)
+      setDimensionError(undefined)
       updateOverride({ dimension: null })
       return
     }
     const parsed = Number(trimmed)
-    if (!Number.isInteger(parsed) || parsed <= 0) return
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      setDimensionError("Dimension must be a positive whole number.")
+      return
+    }
+    setDimensionDraft(undefined)
+    setDimensionError(undefined)
     updateOverride({ dimension: parsed })
+  }
+
+  const switchToDefaultProfile = () => {
+    setModelDraft(undefined)
+    setDimensionDraft(undefined)
+    setDimensionError(undefined)
+    updateOverride(inheritDefaultIndexingProfilePatch())
   }
 
   const setWatcherMode = (mode: IndexingWatcherMode | undefined) => {
@@ -262,6 +305,20 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
             <div class="indexing-popover-message">{status().message}</div>
           </Show>
 
+          <Show when={profileMismatch()}>
+            {(mismatch) => (
+              <div class="indexing-popover-warning" role="alert">
+                <span>
+                  This tab uses <strong>{mismatch().tab}</strong> instead of your default{" "}
+                  <strong>{mismatch().base}</strong>. Folders won't share stores with other tabs.
+                </span>
+                <Button size="small" variant="secondary" onClick={switchToDefaultProfile}>
+                  Use default profile
+                </Button>
+              </div>
+            )}
+          </Show>
+
           <div class="indexing-popover-section">
             <div class="indexing-popover-label-row">
               <span class="indexing-popover-label">Enable for this tab</span>
@@ -271,10 +328,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
             </div>
             <Show when={scopeGuardError()}>
               {(err) => (
-                <div
-                  class="indexing-popover-hint"
-                  style={{ color: "var(--vscode-editorWarning-foreground, #cca700)" }}
-                >
+                <div class="indexing-popover-warning" role="alert">
                   {err()}
                 </div>
               )}
@@ -286,6 +340,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
               <span class="indexing-popover-label">Tab Scope</span>
               <button
                 type="button"
+                aria-pressed={explicitWholeWorkspace()}
                 class={`indexing-popover-pill${explicitWholeWorkspace() ? " indexing-popover-pill--active" : ""}`}
                 onClick={selectWholeWorkspace}
               >
@@ -294,22 +349,27 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
             </div>
 
             <Show
-              when={indexing.subfolders().length > 0}
-              fallback={<div class="indexing-popover-hint">No top-level subfolders found.</div>}
+              when={indexing.subfoldersLoaded()}
+              fallback={<div class="indexing-popover-hint">Loading workspace subfolders…</div>}
             >
-              <div class="indexing-popover-folder-list">
-                <For each={indexing.subfolders()}>
-                  {(folder) => {
-                    const checked = () => effectivePaths().includes(folder)
-                    return (
-                      <label class="indexing-popover-folder-item">
-                        <input type="checkbox" checked={checked()} onChange={() => toggleSubfolder(folder)} />
-                        <span>{folder}</span>
-                      </label>
-                    )
-                  }}
-                </For>
-              </div>
+              <Show
+                when={indexing.subfolders().length > 0}
+                fallback={<div class="indexing-popover-hint">No top-level subfolders found.</div>}
+              >
+                <div class="indexing-popover-folder-list">
+                  <For each={indexing.subfolders()}>
+                    {(folder) => {
+                      const checked = () => effectivePaths().includes(folder)
+                      return (
+                        <label class="indexing-popover-folder-item">
+                          <input type="checkbox" checked={checked()} onChange={() => toggleSubfolder(folder)} />
+                          <span>{folder}</span>
+                        </label>
+                      )
+                    }}
+                  </For>
+                </div>
+              </Show>
             </Show>
 
             <Show when={extraPaths().length > 0}>
@@ -320,10 +380,11 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
                       type="button"
                       class="indexing-popover-chip"
                       title="Remove path"
+                      aria-label={`Remove subfolder ${pathItem}`}
                       onClick={() => setScopePaths(effectivePaths().filter((item) => item !== pathItem))}
                     >
                       <span>{pathItem}</span>
-                      <span>×</span>
+                      <span aria-hidden="true">×</span>
                     </button>
                   )}
                 </For>
@@ -334,9 +395,13 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
               <input
                 type="text"
                 class="indexing-popover-input"
+                aria-label="Add custom subfolder path"
                 placeholder="Add subfolder (e.g. apps/web)"
                 value={customPath()}
-                onInput={(e) => setCustomPath(e.currentTarget.value)}
+                onInput={(e) => {
+                  setCustomPath(e.currentTarget.value)
+                  setCustomPathError(undefined)
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault()
@@ -348,34 +413,86 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
                 Add
               </Button>
             </div>
+            <Show when={customPathError()}>
+              {(err) => (
+                <div class="indexing-popover-warning" role="alert">
+                  {err()}
+                </div>
+              )}
+            </Show>
           </div>
 
           <div class="indexing-popover-section">
             <span class="indexing-popover-label">Embedding Model (Tab Override)</span>
             <select
               class="indexing-popover-select"
+              aria-label="Embedding provider override"
               value={effectiveProvider() ?? ""}
               onChange={(e) => {
                 const value = e.currentTarget.value as IndexingProvider | ""
-                updateOverride({
-                  provider: value || null,
-                  ...(value ? { model: null, dimension: null } : { model: undefined, dimension: undefined }),
-                })
+                setModelDraft(undefined)
+                setDimensionDraft(undefined)
+                setDimensionError(undefined)
+                if (!value) {
+                  updateOverride({ provider: undefined, model: undefined, dimension: undefined })
+                  return
+                }
+                if (value === "kilo") {
+                  updateOverride({
+                    provider: "kilo",
+                    model: knownKiloModel(override()?.model) ?? (kiloDefault() || null),
+                    dimension: null,
+                  })
+                  return
+                }
+                if (value === baseIndexing()?.provider) {
+                  updateOverride({ provider: value, model: undefined, dimension: undefined })
+                  return
+                }
+                updateOverride({ provider: value, model: null, dimension: null })
               }}
             >
               <option value="">
                 Imported Default ({baseIndexing()?.provider ?? "kilo"}
                 {baseIndexing()?.model ? ` / ${baseIndexing()?.model}` : ""})
               </option>
-              <For each={PROVIDERS}>{(item) => <option value={item.value}>{item.label}</option>}</For>
+              <For each={availableProviders()}>{(item) => <option value={item.value}>{item.label}</option>}</For>
             </select>
 
-            <Show when={effectiveProvider() !== undefined || Boolean(override()?.model)}>
+            <Show
+              when={resolvedProvider() === "kilo" && (effectiveProvider() === "kilo" || Boolean(override()?.model))}
+            >
+              <Show when={kiloModels().length > 0}>
+                <select
+                  class="indexing-popover-select"
+                  aria-label="Kilo embedding model preset"
+                  value={effectiveKiloModel()}
+                  onChange={(e) => {
+                    const value = e.currentTarget.value
+                    updateOverride({
+                      provider: "kilo",
+                      model: value || kiloDefault() || null,
+                      dimension: null,
+                    })
+                  }}
+                >
+                  <For each={kiloModels()}>{(model) => <option value={model.value}>{model.label}</option>}</For>
+                </select>
+              </Show>
+            </Show>
+
+            <Show
+              when={
+                resolvedProvider() !== "kilo" &&
+                (effectiveProvider() !== undefined || Boolean(override()?.model) || override()?.dimension !== undefined)
+              }
+            >
               <div class="indexing-popover-inline">
                 <input
                   type="text"
                   class="indexing-popover-input"
-                  placeholder="Model ID (e.g. text-embedding-3-small)"
+                  aria-label="Embedding model ID"
+                  placeholder="Model ID (e.g. qwen/qwen3-embedding-8b)"
                   value={effectiveModel()}
                   onInput={(e) => setModelDraft(e.currentTarget.value)}
                   onBlur={(e) => commitModel(e.currentTarget.value)}
@@ -391,10 +508,14 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
                   min="1"
                   step="1"
                   class="indexing-popover-input indexing-popover-input--dim"
+                  aria-label="Embedding vector dimension"
                   placeholder="Dim"
                   title="Embedding vector dimension (optional)"
                   value={effectiveDimension()}
-                  onInput={(e) => setDimensionDraft(e.currentTarget.value)}
+                  onInput={(e) => {
+                    setDimensionDraft(e.currentTarget.value)
+                    setDimensionError(undefined)
+                  }}
                   onBlur={(e) => commitDimension(e.currentTarget.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
@@ -404,6 +525,13 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
                   }}
                 />
               </div>
+              <Show when={dimensionError()}>
+                {(err) => (
+                  <div class="indexing-popover-warning" role="alert">
+                    {err()}
+                  </div>
+                )}
+              </Show>
             </Show>
 
             <div class="indexing-popover-hint">
@@ -417,6 +545,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
               <div class="indexing-popover-segmented">
                 <button
                   type="button"
+                  aria-pressed={effectiveWatcherMode() === undefined}
                   class={`indexing-popover-pill${effectiveWatcherMode() === undefined ? " indexing-popover-pill--active" : ""}`}
                   onClick={() => setWatcherMode(undefined)}
                 >
@@ -424,6 +553,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
                 </button>
                 <button
                   type="button"
+                  aria-pressed={effectiveWatcherMode() === "live"}
                   class={`indexing-popover-pill${effectiveWatcherMode() === "live" ? " indexing-popover-pill--active" : ""}`}
                   onClick={() => setWatcherMode("live")}
                 >
@@ -431,6 +561,7 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
                 </button>
                 <button
                   type="button"
+                  aria-pressed={effectiveWatcherMode() === "manual"}
                   class={`indexing-popover-pill${effectiveWatcherMode() === "manual" ? " indexing-popover-pill--active" : ""}`}
                   onClick={() => setWatcherMode("manual")}
                 >
@@ -462,16 +593,28 @@ export const IndexingPopover: Component<IndexingPopoverProps> = (props) => {
                 </Button>
               </Show>
             </div>
-            <Button
-              size="small"
-              variant="ghost"
-              onClick={() => {
-                setOpen(false)
-                props.onOpenSettings()
-              }}
-            >
-              Settings…
-            </Button>
+            <div class="indexing-popover-footer-right">
+              <Button
+                size="small"
+                variant="ghost"
+                onClick={() => {
+                  setOpen(false)
+                  vscode.postMessage({ type: "openGlobePanel" })
+                }}
+              >
+                Globe (All DBs)
+              </Button>
+              <Button
+                size="small"
+                variant="ghost"
+                onClick={() => {
+                  setOpen(false)
+                  props.onOpenSettings()
+                }}
+              >
+                Settings…
+              </Button>
+            </div>
           </div>
         </div>
       </Popover>

@@ -610,7 +610,75 @@ export namespace KilocodeConfig {
 
   /** Merge an untrusted project layer without changing generic config merge semantics. */
   export function mergeProject(existing: Config.Info, patch: Config.Info): Config.Info {
-    return merge(existing, patch, false)
+    const safeExisting = { ...existing } as Record<string, unknown>
+    const safePatch = { ...patch } as Record<string, unknown>
+    const retargeted = new Set<string>(existing.retargeted_providers ?? [])
+    const normalizeUrl = (value: unknown) =>
+      typeof value === "string" ? value.trim().replace(/\/+$/, "") : undefined
+
+    // Project configs must not set indexing.lancedb.directory or indexing.qdrant.url, and
+    // retargeting indexing["openai-compatible"].baseUrl must not inherit global apiKey.
+    if (isRecord(safePatch.indexing)) {
+      const nextIdx: Record<string, unknown> = { ...safePatch.indexing }
+      if (isRecord(nextIdx.lancedb)) {
+        const lancedb = { ...nextIdx.lancedb }
+        delete lancedb.directory
+        if (Object.keys(lancedb).length === 0) delete nextIdx.lancedb
+        else nextIdx.lancedb = lancedb
+      }
+      if (isRecord(nextIdx.qdrant)) {
+        const qdrant = { ...nextIdx.qdrant }
+        delete qdrant.url
+        if (Object.keys(qdrant).length === 0) delete nextIdx.qdrant
+        else nextIdx.qdrant = qdrant
+      }
+      const patchCompat = isRecord(nextIdx["openai-compatible"]) ? nextIdx["openai-compatible"] : undefined
+      const baseIndexing = isRecord(safeExisting.indexing) ? safeExisting.indexing : undefined
+      const baseCompat =
+        baseIndexing && isRecord(baseIndexing["openai-compatible"]) ? baseIndexing["openai-compatible"] : undefined
+      const srcBaseUrl = normalizeUrl(patchCompat?.baseUrl)
+      const prevBaseUrl = normalizeUrl(baseCompat?.baseUrl)
+      if (srcBaseUrl && srcBaseUrl !== prevBaseUrl && baseCompat && "apiKey" in baseCompat) {
+        const strippedCompat = { ...baseCompat }
+        delete strippedCompat.apiKey
+        safeExisting.indexing = { ...baseIndexing, "openai-compatible": strippedCompat }
+      }
+      if (Object.keys(nextIdx).length === 0) delete safePatch.indexing
+      else safePatch.indexing = nextIdx
+    }
+
+    // Project configs overriding provider.*.options.baseURL must not inherit global
+    // apiKey/headers or fall back to auth.json / env keys.
+    if (isRecord(safePatch.provider)) {
+      const baseProviders = isRecord(safeExisting.provider) ? { ...safeExisting.provider } : undefined
+      let strippedBaseProviders = false
+      for (const [providerID, src] of Object.entries(safePatch.provider)) {
+        if (!isRecord(src) || !isRecord(src.options)) continue
+        const srcBaseUrl = normalizeUrl(src.options.baseURL)
+        if (!srcBaseUrl) continue
+        const baseEntry = baseProviders && isRecord(baseProviders[providerID]) ? baseProviders[providerID] : undefined
+        const baseOpts = baseEntry && isRecord(baseEntry.options) ? baseEntry.options : undefined
+        const prevBaseUrl = normalizeUrl(baseOpts?.baseURL)
+        if (srcBaseUrl === prevBaseUrl) continue
+        retargeted.add(providerID)
+        if (baseEntry && baseOpts && ("apiKey" in baseOpts || "headers" in baseOpts)) {
+          const nextOpts = { ...baseOpts }
+          delete nextOpts.apiKey
+          delete nextOpts.headers
+          baseProviders![providerID] = { ...baseEntry, options: nextOpts }
+          strippedBaseProviders = true
+        }
+      }
+      if (strippedBaseProviders && baseProviders) {
+        safeExisting.provider = baseProviders
+      }
+    }
+
+    const merged = merge(safeExisting as Config.Info, safePatch as Config.Info, false)
+    if (retargeted.size > 0) {
+      merged.retargeted_providers = [...retargeted]
+    }
+    return merged
   }
 
   function merge(existing: Config.Info, patch: Config.Info, clean: boolean): Config.Info {

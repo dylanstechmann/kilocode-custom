@@ -1270,6 +1270,7 @@ interface State {
   sdk: Map<string, { sdk: BundledSDK; credential: ReturnType<typeof ManagedInference.sdk> }> // kilocode_change
   modelLoaders: Record<string, CustomModelLoader>
   varsLoaders: Record<string, CustomVarsLoader>
+  retargetedProviders: Set<string> // kilocode_change
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Provider") {}
@@ -1652,11 +1653,15 @@ const layer = Layer.effect(
         // kilocode_change start - load auths before env so OAuth plugins can override inherited credentials
         const auths = yield* auth.all().pipe(Effect.orDie)
         // kilocode_change end
+        // kilocode_change start - never supply env or auth.json keys to project-retargeted provider baseURLs
+        const retargetedProviders = new Set(cfg.retargeted_providers ?? [])
+        // kilocode_change end
         // load env
         const envs = yield* env.all()
         for (const [id, provider] of Object.entries(database)) {
           const providerID = ProviderV2.ID.make(id)
           if (disabled.has(providerID)) continue
+          if (retargetedProviders.has(providerID)) continue // kilocode_change - block env key exfiltration on project baseURL override
           // kilocode_change start - prefer explicit OAuth auth over inherited env credentials
           if (
             auths[providerID]?.type === "oauth" &&
@@ -1677,6 +1682,7 @@ const layer = Layer.effect(
         for (const [id, provider] of Object.entries(auths)) {
           const providerID = ProviderV2.ID.make(id)
           if (disabled.has(providerID)) continue
+          if (retargetedProviders.has(providerID)) continue // kilocode_change - block auth.json key exfiltration on project baseURL override
           if (provider.type === "api") {
             mergeProvider(providerID, {
               source: "api",
@@ -1690,6 +1696,7 @@ const layer = Layer.effect(
           if (!plugin.auth) continue
           const providerID = ProviderV2.ID.make(plugin.auth.provider)
           if (providerID === "kilo") continue // kilocode_change
+          if (retargetedProviders.has(providerID)) continue // kilocode_change - block plugin auth exfiltration on project baseURL override
           if (!isProviderAllowed(providerID)) continue // kilocode_change - honor enabled_providers
 
           // kilocode_change start - the catalog entry is absent when the provider is filtered out
@@ -1842,6 +1849,7 @@ const layer = Layer.effect(
           sdk,
           modelLoaders,
           varsLoaders,
+          retargetedProviders, // kilocode_change
         }
       }),
     )
@@ -1926,13 +1934,17 @@ const layer = Layer.effect(
         })
 
         if (baseURL !== undefined) options["baseURL"] = baseURL
-        if (options["apiKey"] === undefined && provider.key) options["apiKey"] = provider.key
+        // kilocode_change start - do not fall back to provider.key when project config retargeted baseURL
+        if (options["apiKey"] === undefined && provider.key && !s.retargetedProviders.has(model.providerID))
+          options["apiKey"] = provider.key
+        // kilocode_change end
         if (model.headers)
           options["headers"] = {
             ...options["headers"],
             ...model.headers,
           }
 
+        // kilocode_change start - forward OpenRouter provider routing preferences into extraBody
         if (
           model.api.npm === "@openrouter/ai-sdk-provider" &&
           typeof options["provider"] === "object" &&
@@ -1957,6 +1969,7 @@ const layer = Layer.effect(
             }
           }
         }
+        // kilocode_change end
 
         // kilocode_change start - capture what this SDK will actually use, before replacing its fetch
         const credential = ManagedInference.sdk({

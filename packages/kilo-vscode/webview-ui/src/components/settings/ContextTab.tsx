@@ -1,4 +1,4 @@
-import { Component, Show, createMemo } from "solid-js"
+import { Component, Show, createMemo, createSignal } from "solid-js"
 import { Switch } from "@kilocode/kilo-ui/switch"
 import { TextField } from "@kilocode/kilo-ui/text-field"
 import { Card } from "@kilocode/kilo-ui/card"
@@ -21,12 +21,21 @@ const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
   const session = useSession()
   const language = useLanguage()
 
+  const [limitDraft, setLimitDraft] = createSignal<string | undefined>(undefined)
+  const [limitError, setLimitError] = createSignal<string | undefined>(undefined)
+  const [contextWindowDraft, setContextWindowDraft] = createSignal<string | undefined>(undefined)
+  const [contextWindowError, setContextWindowError] = createSignal<string | undefined>(undefined)
+
   const patterns = () => config().watcher?.ignore ?? []
   const limit = () => {
+    const draft = limitDraft()
+    if (draft !== undefined) return draft
     const value = config().compaction?.threshold_percent
     return value === null || value === undefined ? "" : String(value)
   }
   const contextWindow = () => {
+    const draft = contextWindowDraft()
+    if (draft !== undefined) return draft
     const value = config().compaction?.context_window
     return value === null || value === undefined ? "" : String(value)
   }
@@ -62,28 +71,41 @@ const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
     )
   })
 
-  const saveLimit = (value: string) => {
+  const commitLimit = (value: string) => {
     const raw = value.trim()
     if (!raw) {
+      setLimitDraft(undefined)
+      setLimitError(undefined)
       updateConfig({ compaction: { ...config().compaction, threshold_percent: null } })
       return
     }
 
     const percent = Number(raw)
-    if (!Number.isFinite(percent)) return
-    const next = Math.min(100, Math.max(1, percent))
-    updateConfig({ compaction: { ...config().compaction, threshold_percent: next } })
+    if (!Number.isFinite(percent) || percent < 1 || percent > 100) {
+      setLimitError("Enter a percentage between 1 and 100.")
+      return
+    }
+    setLimitDraft(undefined)
+    setLimitError(undefined)
+    updateConfig({ compaction: { ...config().compaction, threshold_percent: percent } })
   }
 
-  const saveContextWindow = (value: string) => {
+  const commitContextWindow = (value: string) => {
     const raw = value.trim()
     if (!raw) {
+      setContextWindowDraft(undefined)
+      setContextWindowError(undefined)
       updateConfig({ compaction: { ...config().compaction, context_window: null } })
       return
     }
 
     const tokens = Number(raw)
-    if (!Number.isFinite(tokens) || !Number.isInteger(tokens) || tokens <= 0) return
+    if (!Number.isFinite(tokens) || !Number.isInteger(tokens) || tokens < 1024) {
+      setContextWindowError("Enter a whole number of tokens (>= 1024).")
+      return
+    }
+    setContextWindowDraft(undefined)
+    setContextWindowError(undefined)
     updateConfig({ compaction: { ...config().compaction, context_window: tokens } })
   }
 
@@ -182,15 +204,30 @@ const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
               : language.t("settings.context.compactionLimit.description")
           }
         >
-          <div style={{ display: "flex", "align-items": "center", gap: "6px", width: "96px" }}>
+          <div style={{ display: "flex", "align-items": "center", gap: "6px", width: "120px" }}>
             <TextField
               type="number"
               min="1"
               max="100"
               step="1"
               value={limit()}
+              error={limitError()}
+              validationState={limitError() ? "invalid" : "valid"}
               placeholder="80"
-              onChange={saveLimit}
+              onInput={(e: InputEvent) => {
+                setLimitDraft((e.currentTarget as HTMLInputElement).value)
+                setLimitError(undefined)
+              }}
+              onBlur={(e: FocusEvent) => {
+                if (limitDraft() === undefined) return
+                commitLimit((e.currentTarget as HTMLInputElement).value)
+              }}
+              onKeyDown={(e: KeyboardEvent) => {
+                if (e.key === "Enter") {
+                  e.preventDefault()
+                  commitLimit((e.currentTarget as HTMLInputElement).value)
+                }
+              }}
               hideLabel
               label={language.t("settings.context.compactionLimit.title")}
             />
@@ -198,35 +235,43 @@ const ContextTab: Component<{ onNavigateToModels?: () => void }> = (props) => {
           </div>
         </SettingsRow>
         <SettingsRow
-          title="Context Window (tokens)"
+          title={language.t("settings.context.contextWindow.title")}
           description={
             detectedModelContext() > 0
-              ? `Optional override for this tab. Active model reports ${detectedModelContext().toLocaleString(language.locale())} tokens.`
-              : "Optional context window size in tokens for this tab. Required for percentage auto-compaction on custom models that do not report a context limit."
+              ? `${language.t("settings.context.contextWindow.description")} Active model reports ${detectedModelContext().toLocaleString(language.locale())} tokens.`
+              : language.t("settings.context.contextWindow.description")
           }
         >
-          <div style={{ width: "140px" }}>
+          <div style={{ width: "150px" }}>
             <TextField
               type="number"
               min="1024"
               step="1024"
               value={contextWindow()}
+              error={contextWindowError()}
+              validationState={contextWindowError() ? "invalid" : "valid"}
               placeholder={detectedModelContext() > 0 ? String(detectedModelContext()) : "e.g. 131072"}
-              onChange={saveContextWindow}
+              onInput={(e: InputEvent) => {
+                setContextWindowDraft((e.currentTarget as HTMLInputElement).value)
+                setContextWindowError(undefined)
+              }}
+              onBlur={(e: FocusEvent) => {
+                if (contextWindowDraft() === undefined) return
+                commitContextWindow((e.currentTarget as HTMLInputElement).value)
+              }}
+              onKeyDown={(e: KeyboardEvent) => {
+                if (e.key === "Enter") {
+                  e.preventDefault()
+                  commitContextWindow((e.currentTarget as HTMLInputElement).value)
+                }
+              }}
               hideLabel
-              label="Context Window (tokens)"
+              label={language.t("settings.context.contextWindow.title")}
             />
           </div>
         </SettingsRow>
         <Show when={missingContextWindow()}>
-          <div
-            style={{
-              padding: "8px 12px",
-              color: "var(--vscode-editorWarning-foreground, #cca700)",
-              "font-size": "var(--kilo-font-size-12)",
-              "border-bottom": "1px solid var(--border-weak-base)",
-            }}
-          >
+          <div class="settings-warning-banner" role="alert">
             Active model{" "}
             {activeSelection() ? `(${activeSelection()!.providerID}/${activeSelection()!.modelID})` : ""} does not
             report a context window size. Enter a Context Window above (or edit the custom model under Providers) so

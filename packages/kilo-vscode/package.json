@@ -1072,11 +1072,13 @@
         "kilo-code.new.claudeCodeCompat": {
           "type": "boolean",
           "default": false,
+          "scope": "machine",
           "description": "Load CLAUDE.md instructions and skills from your Claude Code configuration directory into Kilo sessions. Enable this if you want Kilo to use your Claude Code instructions and skills."
         },
         "kilo-code.new.extraCaCerts": {
           "type": "string",
           "default": "",
+          "scope": "machine",
           "description": "Absolute path to a PEM file containing extra CA certificates to trust when the Kilo backend makes HTTPS requests (sets NODE_EXTRA_CA_CERTS on the CLI process). Use this if you're behind a corporate proxy that performs SSL inspection. Leave empty to rely on the OS trust store."
         },
         "kilo-code.new.autoApprove.enabled": {
@@ -1101,16 +1103,19 @@
         "kilo-code.new.browserAutomation.enabled": {
           "type": "boolean",
           "default": false,
+          "scope": "machine",
           "description": "Enable browser automation powered by Playwright. When enabled, the AI agent can interact with web pages in a visible Chrome window."
         },
         "kilo-code.new.browserAutomation.useSystemChrome": {
           "type": "boolean",
           "default": true,
+          "scope": "machine",
           "description": "Use your system's installed Chrome browser instead of downloading a separate Chromium instance."
         },
         "kilo-code.new.browserAutomation.headless": {
           "type": "boolean",
           "default": false,
+          "scope": "machine",
           "description": "Run browser automation in headless mode (no visible window). When disabled, you can watch the agent interact with the browser."
         },
         "kilo-code.new.agentManager.browser.useSystemChrome": {

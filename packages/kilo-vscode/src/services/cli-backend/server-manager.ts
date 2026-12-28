@@ -5,6 +5,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import * as vscode from "vscode"
+import { inspectGlobalSetting } from "../../shared/machine-setting"
 import { resolveLocalBwrapEnv, resolveTreeSitterEnv } from "./cli-resources"
 import { t } from "./i18n"
 import { ensureServerCwd, scanServerPort } from "./server-utils"
@@ -328,6 +329,7 @@ export class ServerManager {
   private pendingProcess: ChildProcess | null = null
   private abortStartup: (() => void) | null = null
   private disposed = false
+  private disposePromise: Promise<void> | null = null
   private discoveryFile: string | null = null
   private discoveryChildPid: number | undefined
 
@@ -375,9 +377,13 @@ export class ServerManager {
         this.discoveryChildPid = undefined
         throw new Error("ServerManager has been disposed")
       }
-      this.instance = server
-      console.log("[Kilo New] ServerManager: ✅ Server started successfully:", { port: this.instance.port })
-      return this.instance
+      const active = this.getInstance()
+      if (server.process.exitCode !== null || server.process.signalCode !== null || active !== server) {
+        if (active === server) this.instance = null
+        throw new Error("CLI server exited immediately after startup")
+      }
+      console.log("[Kilo New] ServerManager: ✅ Server started successfully:", { port: server.port })
+      return server
     } finally {
       this.startupPromise = null
     }
@@ -388,12 +394,11 @@ export class ServerManager {
     folders: readonly WorkspaceFolderLike[] | undefined,
     extraEnv: Record<string, string> | undefined,
   ): NodeJS.ProcessEnv {
-    const cfg = vscode.workspace.getConfiguration("kilo-code.new")
-    const claudeCompat = cfg.get<boolean>("claudeCodeCompat", false)
+    const claudeCompat = inspectGlobalSetting<boolean>("kilo-code.new", "claudeCodeCompat", false) === true
     const inheritedEnv: NodeJS.ProcessEnv = { ...process.env, ...extraEnv }
     const claudeMigration = resolveClaudeMigrationEnv(
       inheritedEnv,
-      cfg.get<boolean>("experimental.claudeMigration", false),
+      inspectGlobalSetting<boolean>("kilo-code.new", "experimental.claudeMigration", false) === true,
     )
     const indexingEnv = resolveIndexingEnv(folders)
     const localCli =
@@ -410,7 +415,7 @@ export class ServerManager {
     //     from verification, matching what VS Code already does for its own
     //     requests. Users explicitly set that; we don't flip it ourselves.
     // All three are overridable by the user's environment.
-    const rawExtraCaCerts = cfg.get<unknown>("extraCaCerts", "")
+    const rawExtraCaCerts = inspectGlobalSetting<unknown>("kilo-code.new", "extraCaCerts", "")
     const extraCaCerts = typeof rawExtraCaCerts === "string" ? rawExtraCaCerts.trim() : ""
     const proxyStrictSSL = vscode.workspace.getConfiguration("http").get<boolean>("proxyStrictSSL", true)
     const spawnEnv = resolveLocaleEnv({
@@ -532,9 +537,12 @@ export class ServerManager {
       if (!settled) pushStderr(clean)
     })
 
+    const debugStdout = process.env.KILO_DEBUG_CLI_STDOUT === "1"
     const stdoutBuffer = createLineBuffer(MAX_LINE_BYTES, (rawLine) => {
       const clean = redactSecrets(rawLine, runtimeSecrets)
-      console.log("[Kilo New] ServerManager: 📥 CLI Server stdout:", clean)
+      if (!settled || debugStdout) {
+        console.log("[Kilo New] ServerManager: 📥 CLI Server stdout:", clean)
+      }
       if (settled) return
       if (this.disposed) {
         if (!finishStartup()) return
@@ -568,7 +576,11 @@ export class ServerManager {
         this.discoveryFile = written
         this.discoveryChildPid = serverProcess.pid
       }
-      deferred.resolve({ port: state.port, password, process: serverProcess })
+      const instance: ServerInstance = { port: state.port, password, process: serverProcess }
+      if (serverProcess.exitCode === null && serverProcess.signalCode === null && !this.disposed) {
+        this.instance = instance
+      }
+      deferred.resolve(instance)
     })
 
     const startupTimer = setTimeout(() => {
@@ -705,12 +717,7 @@ export class ServerManager {
     proc.once("exit", () => clearTimeout(timer))
   }
 
-  dispose(): void {
-    this.disposed = true
-    removeDiscoveryFile(this.discoveryFile, this.discoveryChildPid)
-    this.discoveryFile = null
-    this.discoveryChildPid = undefined
-
+  private collectLiveProcesses(): ChildProcess[] {
     const procs: ChildProcess[] = []
     if (this.pendingProcess) {
       procs.push(this.pendingProcess)
@@ -722,6 +729,16 @@ export class ServerManager {
       }
       this.instance = null
     }
+    return procs
+  }
+
+  dispose(): void {
+    this.disposed = true
+    removeDiscoveryFile(this.discoveryFile, this.discoveryChildPid)
+    this.discoveryFile = null
+    this.discoveryChildPid = undefined
+
+    const procs = this.collectLiveProcesses()
 
     this.abortStartup?.()
     this.abortStartup = null
@@ -729,6 +746,39 @@ export class ServerManager {
     for (const proc of procs) {
       this.terminateProcess(proc)
     }
+  }
+
+  disposeAsync(timeoutMs = 2000): Promise<void> {
+    if (this.disposePromise) return this.disposePromise
+    const procs = this.collectLiveProcesses()
+    this.disposed = true
+    removeDiscoveryFile(this.discoveryFile, this.discoveryChildPid)
+    this.discoveryFile = null
+    this.discoveryChildPid = undefined
+    this.abortStartup?.()
+    this.abortStartup = null
+
+    const waiting = procs.map((proc) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve()
+      this.terminateProcess(proc)
+      return new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(() => {
+          proc.off("exit", done)
+          if (proc.exitCode === null && proc.signalCode === null) {
+            this.killProcess(proc, "SIGKILL")
+          }
+          resolve()
+        }, timeoutMs)
+        timer.unref?.()
+        proc.once("exit", done)
+      })
+    })
+    this.disposePromise = Promise.allSettled(waiting).then(() => undefined)
+    return this.disposePromise
   }
 }
 
@@ -767,7 +817,7 @@ export function buildProxyEnv(): Record<string, string> {
     return { HTTP_PROXY: "", HTTPS_PROXY: "", NO_PROXY: "", http_proxy: "", https_proxy: "", no_proxy: "" }
   }
 
-  const proxy = httpConfig.get<string>("proxy")
+  const proxy = httpConfig.get<unknown>("proxy")
   const noProxy = httpConfig.get<string[]>("noProxy")
   const proxySet =
     proxyInfo !== undefined &&
@@ -790,13 +840,13 @@ export function buildProxyEnv(): Record<string, string> {
       noProxyInfo.workspaceFolderLanguageValue,
     ].some((value) => value !== undefined)
   const env: Record<string, string> = {}
-  if (proxy && proxy.trim() !== "") {
+  if (typeof proxy === "string" && proxy.trim() !== "") {
     env.HTTP_PROXY = proxy
     env.HTTPS_PROXY = proxy
     env.http_proxy = proxy
     env.https_proxy = proxy
   }
-  if (proxySet && proxy !== undefined && proxy.trim() === "") {
+  if (proxySet && typeof proxy === "string" && proxy.trim() === "") {
     env.HTTP_PROXY = ""
     env.HTTPS_PROXY = ""
     env.http_proxy = ""

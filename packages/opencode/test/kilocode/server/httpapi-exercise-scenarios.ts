@@ -275,6 +275,54 @@ export const kiloScenarios: Scenario[] = [
     .mutating()
     .at((ctx) => ({ path: "/indexing/consent", headers: ctx.headers(), body: { enabled: false } }))
     .json(200, object),
+  http.protected
+    .post("/indexing/rescan", "indexing.rescan")
+    .mutating()
+    .at((ctx) => ({ path: "/indexing/rescan", headers: ctx.headers() }))
+    .json(200, object),
+  http.protected.get("/indexing/databases", "indexing.databases").json(200, (body) => {
+    object(body)
+    array(body.databases)
+  }),
+  http.protected
+    .post("/indexing/databases", "indexing.createDatabase")
+    .mutating()
+    .at((ctx) => ({
+      path: "/indexing/databases",
+      headers: ctx.headers(),
+      body: { includePaths: ["missing-subdir"], startNow: false },
+    }))
+    .json(200, (body) => {
+      object(body)
+      check(typeof body.ok === "boolean", "createDatabase should return boolean ok")
+      array(body.databases)
+    }),
+  http.protected
+    .post("/indexing/databases/action", "indexing.databaseAction")
+    .mutating()
+    .at((ctx) => ({
+      path: "/indexing/databases/action",
+      headers: ctx.headers(),
+      body: { id: "nonexistent-db-id", action: "pause" },
+    }))
+    .json(200, (body) => {
+      object(body)
+      check(body.ok === false, "action on nonexistent db should return ok=false")
+      array(body.databases)
+    }),
+  http.protected
+    .post("/indexing/databases/merge", "indexing.mergeDatabases")
+    .mutating()
+    .at((ctx) => ({
+      path: "/indexing/databases/merge",
+      headers: ctx.headers(),
+      body: { name: "httpapi-merge", sourceIds: ["a", "b"], mode: "virtual" },
+    }))
+    .json(200, (body) => {
+      object(body)
+      check(body.ok === false, "merge of nonexistent sourceIds should return ok=false")
+      array(body.databases)
+    }),
   http.protected.get("/memory/status", "memory.status").json(200, (body) => {
     object(body)
     object(body.state)

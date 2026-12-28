@@ -15,12 +15,15 @@ export {
 const AUTH_TOKEN_QUERY = "auth_token"
 const UNAUTHORIZED = 401
 const WWW_AUTHENTICATE = 'Basic realm="Secure Area"'
-// kilocode_change start - require auth for high-risk permission toggles even when global auth is optional
+// kilocode_change start - require auth for high-risk permission toggles and destructive indexing mutations even when global auth is optional
 const REQUIRED_AUTH_PATHS = new Set([
   "/permission/allow-everything",
   "/kilocode/snapshot/remove",
   "/kilocode/worktree/teardown",
+  "/indexing/databases/action",
+  "/indexing/databases/merge",
 ])
+const REQUIRED_AUTH_METHOD_PATHS = new Set(["POST /indexing/databases"])
 // kilocode_change end
 
 // Avoid HttpApiSecurity alternatives here: Effect security middleware wraps the
@@ -139,7 +142,11 @@ export const authorizationLayer = Layer.effect(
           const { route, params } = yield* HttpRouter.RouteContext
           if (isLocalAccountRoute(route.method, url.pathname, { path: route.path, params }))
             return yield* unauthorized()
-          if (!REQUIRED_AUTH_PATHS.has(url.pathname)) return yield* effect
+          if (
+            !REQUIRED_AUTH_PATHS.has(url.pathname) &&
+            !REQUIRED_AUTH_METHOD_PATHS.has(`${route.method.toUpperCase()} ${url.pathname}`)
+          )
+            return yield* effect
         }
         return yield* credentialFromURL(url, request).pipe(
           Effect.flatMap((credential) => validateCredential(effect, credential, config, true)),

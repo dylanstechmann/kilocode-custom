@@ -601,4 +601,137 @@ describe("ServerManager live discovery file", () => {
       fx.restore()
     }
   })
+
+  it("reads extraCaCerts strictly from globalValue (ignoring workspaceValue) and ignores non-string http.proxy", async () => {
+    const fx = createServerManagerFixture("kilo-sm-machine-settings-")
+    const origGetConfig = vscode.workspace.getConfiguration
+    const origExtraCa = process.env.NODE_EXTRA_CA_CERTS
+    delete process.env.NODE_EXTRA_CA_CERTS
+    let capturedEnv: NodeJS.ProcessEnv | undefined
+    const globalCertPath = path.join(fx.root, "global-ca.pem")
+    const workspaceCertPath = path.join(fx.root, "workspace-ca.pem")
+    fs.writeFileSync(globalCertPath, "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
+    fs.writeFileSync(workspaceCertPath, "-----BEGIN CERTIFICATE-----\nEVIL\n-----END CERTIFICATE-----\n")
+
+    try {
+      ;(vscode.workspace as unknown as { getConfiguration: typeof vscode.workspace.getConfiguration }).getConfiguration =
+        ((section?: string) => {
+          if (section === "http") {
+            return {
+              get: (key: string) => (key === "proxy" ? ({ invalid: true } as unknown) : undefined),
+              inspect: () => undefined,
+            }
+          }
+          if (section === "kilo-code.new") {
+            return {
+              get: (key: string) => (key === "extraCaCerts" ? workspaceCertPath : undefined),
+              inspect: (key: string) =>
+                key === "extraCaCerts"
+                  ? { globalValue: globalCertPath, workspaceValue: workspaceCertPath, defaultValue: "" }
+                  : undefined,
+            }
+          }
+          return { get: () => undefined, inspect: () => undefined }
+        }) as unknown as typeof vscode.workspace.getConfiguration
+
+      const manager = new ServerManager(fx.context, undefined, undefined, {
+        stateDir: fx.stateDir,
+        kill: fx.kill,
+        spawn: ((_cmd: string, _args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+          capturedEnv = opts.env
+          const proc = createFakeProcess(64001)
+          queueMicrotask(() => {
+            proc.stdout.write("kilo server listening on http://127.0.0.1:43123\n")
+          })
+          return proc
+        }) as unknown as typeof import("../../src/util/process").spawn,
+      })
+
+      const server = await manager.getServer()
+      expect(server.port).toBe(43123)
+      expect(capturedEnv?.NODE_EXTRA_CA_CERTS).toBe(globalCertPath)
+      expect(capturedEnv?.HTTP_PROXY).toBeUndefined()
+      expect(capturedEnv?.HTTPS_PROXY).toBeUndefined()
+      manager.dispose()
+    } finally {
+      if (origExtraCa === undefined) delete process.env.NODE_EXTRA_CA_CERTS
+      else process.env.NODE_EXTRA_CA_CERTS = origExtraCa
+      ;(vscode.workspace as unknown as { getConfiguration: typeof vscode.workspace.getConfiguration }).getConfiguration =
+        origGetConfig
+      fx.restore()
+    }
+  })
+
+  it("does not return a dead instance when the child exits immediately after announcing its port", async () => {
+    const fx = createServerManagerFixture("kilo-sm-race-exit-")
+    let spawnCount = 0
+    try {
+      const manager = new ServerManager(fx.context, undefined, undefined, {
+        stateDir: fx.stateDir,
+        kill: fx.kill,
+        spawn: (() => {
+          spawnCount += 1
+          const proc = createFakeProcess(65000 + spawnCount)
+          queueMicrotask(() => {
+            proc.stdout.write(`kilo server listening on http://127.0.0.1:${43200 + spawnCount}\n`)
+            if (spawnCount === 1) {
+              // Crash synchronously right after port announcement before .then() runs
+              proc.exitCode = 1
+              proc.emit("exit", 1, null)
+            }
+          })
+          return proc
+        }) as unknown as typeof import("../../src/util/process").spawn,
+      })
+
+      await expect(manager.getServer()).rejects.toThrow("exited immediately after startup")
+      expect(manager.getInstance()).toBeNull()
+
+      // Subsequent getServer() spawns a fresh process instead of returning the dead instance
+      const recovered = await manager.getServer()
+      expect(recovered.port).toBe(43202)
+      expect(spawnCount).toBe(2)
+      await manager.disposeAsync(50)
+    } finally {
+      fx.restore()
+    }
+  })
+
+  it("memoizes disposeAsync and resolves promptly once the child exits", async () => {
+    const fx = createServerManagerFixture("kilo-sm-dispose-async-")
+    let spawnedProc: FakeProcess | undefined
+    try {
+      const manager = new ServerManager(fx.context, undefined, undefined, {
+        stateDir: fx.stateDir,
+        kill: (pid, signal) => {
+          fx.kill(pid, signal)
+          if (spawnedProc && spawnedProc.exitCode === null) {
+            queueMicrotask(() => {
+              spawnedProc!.exitCode = 0
+              spawnedProc!.emit("exit", 0, null)
+            })
+          }
+          return true
+        },
+        spawn: (() => {
+          const proc = createFakeProcess(66001)
+          spawnedProc = proc
+          queueMicrotask(() => {
+            proc.stdout.write("kilo server listening on http://127.0.0.1:43301\n")
+          })
+          return proc
+        }) as unknown as typeof import("../../src/util/process").spawn,
+      })
+
+      await manager.getServer()
+      const p1 = manager.disposeAsync(500)
+      const p2 = manager.disposeAsync(500)
+      expect(p1).toBe(p2)
+      await p1
+      expect(manager.getInstance()).toBeNull()
+      expect(fs.existsSync(fx.discoveryPath)).toBe(false)
+    } finally {
+      fx.restore()
+    }
+  })
 })

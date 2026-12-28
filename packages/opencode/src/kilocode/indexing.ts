@@ -1,7 +1,8 @@
 import z from "zod"
 import { createHash } from "crypto"
 import path from "path"
-import { existsSync, realpathSync, statSync } from "node:fs"
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs"
+import fs from "node:fs/promises"
 import { Effect, Schema } from "effect"
 import {
   CacheManager,
@@ -396,6 +397,32 @@ export namespace KiloIndexing {
     dispose(): Promise<void>
   }
 
+  type EmbeddingProfile = {
+    provider: EmbedderProvider
+    modelId: string
+    dimension: number
+  }
+
+  async function pathExists(filePath: string): Promise<boolean> {
+    try {
+      await fs.access(filePath)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  function cacheMatchesProfile(
+    item: Cache,
+    profile?: { provider: EmbedderProvider; modelId?: string; dimension?: number },
+  ): boolean {
+    if (!profile || !item.profile) return true
+    if (item.profile.provider !== profile.provider) return false
+    if (profile.modelId && item.profile.modelId && item.profile.modelId !== profile.modelId) return false
+    if (profile.dimension && item.profile.dimension && item.profile.dimension !== profile.dimension) return false
+    return true
+  }
+
   type UnitSpec = {
     key: string
     workspaceDir: string
@@ -408,6 +435,7 @@ export namespace KiloIndexing {
     watcherMode: IndexingWatcherMode
     sessionOverride: SessionIndexingOverride | null
     openRouterProviderSort?: OpenRouterProviderSort
+    profile?: EmbeddingProfile
     fingerprint: string
   }
 
@@ -423,6 +451,7 @@ export namespace KiloIndexing {
     watcherMode: IndexingWatcherMode
     sessionOverride: SessionIndexingOverride | null
     openRouterProviderSort?: OpenRouterProviderSort
+    profile?: EmbeddingProfile
     lastUsedAt: number
     instance: InstanceContext
     fingerprint?: string
@@ -431,6 +460,7 @@ export namespace KiloIndexing {
     resolve(entry: Entry): void
     reject(err: unknown): void
     entry?: Entry
+    slicing?: Promise<unknown>
     disposed?: boolean
     controller: AbortController
     retryTimer?: ReturnType<typeof setTimeout>
@@ -579,16 +609,6 @@ export namespace KiloIndexing {
     } else if (override.vectorStore !== undefined) {
       next.vectorStore = override.vectorStore
     }
-    if (override.lancedbDirectory === null) {
-      if (next.lancedb) next.lancedb = { ...next.lancedb, directory: undefined }
-    } else if (override.lancedbDirectory !== undefined) {
-      next.lancedb = { ...next.lancedb, directory: override.lancedbDirectory }
-    }
-    if (override.qdrantUrl === null) {
-      if (next.qdrant) next.qdrant = { ...next.qdrant, url: undefined }
-    } else if (override.qdrantUrl !== undefined) {
-      next.qdrant = { ...next.qdrant, url: override.qdrantUrl }
-    }
     if (override.openrouterSpecificProvider === null) {
       if (next.openrouter) next.openrouter = { ...next.openrouter, specificProvider: undefined }
     } else if (override.openrouterSpecificProvider !== undefined) {
@@ -670,7 +690,7 @@ export namespace KiloIndexing {
     }
   }
 
-  function computeStorageIdentity(input: {
+  type IdentityInput = {
     unitDir: string
     ancestorRoot?: string
     disabledEnv: boolean
@@ -680,9 +700,11 @@ export namespace KiloIndexing {
     baseline?: string
     resolved: IndexingConfigInput
     managed: boolean
-  }) {
+  }
+
+  function storageIdentityFields(input: IdentityInput) {
     const r = input.resolved
-    return JSON.stringify({
+    return {
       unitDir: input.unitDir,
       ancestorRoot: input.ancestorRoot ?? "",
       disabledEnv: input.disabledEnv,
@@ -700,38 +722,17 @@ export namespace KiloIndexing {
       qdrantApiKey: r.qdrantApiKey ?? "",
       fileExtensions: r.fileExtensions ?? [],
       providerAuth: providerFingerprint(r, input.managed),
-    })
+    }
   }
 
-  function computeFingerprint(input: {
-    unitDir: string
-    ancestorRoot?: string
-    disabledEnv: boolean
-    platform: string
-    consented: boolean
-    hasPlugin: boolean
-    baseline?: string
-    resolved: IndexingConfigInput
-    managed: boolean
-  }) {
+  function computeStorageIdentity(input: IdentityInput) {
+    return JSON.stringify(storageIdentityFields(input))
+  }
+
+  function computeFingerprint(input: IdentityInput) {
     const r = input.resolved
     return JSON.stringify({
-      unitDir: input.unitDir,
-      ancestorRoot: input.ancestorRoot ?? "",
-      disabledEnv: input.disabledEnv,
-      platform: input.platform,
-      consented: input.consented,
-      hasPlugin: input.hasPlugin,
-      baseline: input.baseline ?? "",
-      enabled: r.enabled,
-      embedderProvider: r.embedderProvider,
-      modelId: r.modelId ?? "",
-      modelDimension: r.modelDimension ?? null,
-      vectorStoreProvider: r.vectorStoreProvider ?? "",
-      lancedbDir: r.lancedbVectorStoreDirectory ?? "",
-      qdrantUrl: r.qdrantUrl ?? "",
-      qdrantApiKey: r.qdrantApiKey ?? "",
-      fileExtensions: r.fileExtensions ?? [],
+      ...storageIdentityFields(input),
       watcherDebounceMs: r.watcherDebounceMs ?? null,
       watcherMode: r.watcherMode ?? "live",
       searchMinScore: r.searchMinScore ?? null,
@@ -740,7 +741,6 @@ export namespace KiloIndexing {
       scannerMaxBatchRetries: r.scannerMaxBatchRetries ?? null,
       scannerBatchConcurrency: r.scannerBatchConcurrency ?? null,
       openRouterProviderSort: r.openRouterProviderSort ?? null,
-      providerAuth: providerFingerprint(r, input.managed),
     })
   }
 
@@ -752,6 +752,7 @@ export namespace KiloIndexing {
     unitBaseline?: string,
     sessionID?: string,
     openRouterSortOverride?: OpenRouterProviderSort,
+    readOnly = false,
   ) {
     const dir = instance.directory
     const disabledEnv = process.env["KILO_DISABLE_CODEBASE_INDEXING"] === "vscode-no-workspace"
@@ -769,8 +770,13 @@ export namespace KiloIndexing {
     const project = (await AppRuntime.runPromise(primaryWorktree(dir))) ?? dir
     const explicitTabEnable = sessionOverride?.enabled === true
     const explicitTabDisable = sessionOverride?.enabled === false
-    // Explicit per-tab enable acts as consent for this tab's scoped folders without requiring workspace-wide consent.
-    const consented = platform === "vscode" ? (explicitTabEnable ? true : consent.get(project) === true) : true
+    // Read-only HTTP GET requests must never bypass VS Code project consent.
+    const consented =
+      platform === "vscode"
+        ? !readOnly && explicitTabEnable
+          ? true
+          : consent.get(project) === true
+        : true
     const hasPlugin = hasIndexingPlugin(startup.cfg.plugin)
     const auth = kiloAuth()
     const global = startup.globalConfig.indexing
@@ -833,6 +839,12 @@ export namespace KiloIndexing {
     const resolvedUnits: Array<{ relPath: string; unitDir: string; ancestorRoot?: string; baseline?: string }> = []
     const missingPaths: string[] = []
     const rootResolved = path.resolve(workspaceDir)
+    let realRoot: string
+    try {
+      realRoot = realpathSync(rootResolved)
+    } catch {
+      realRoot = rootResolved
+    }
 
     for (const rel of normalized) {
       const candidate = path.resolve(rootResolved, rel)
@@ -842,7 +854,24 @@ export namespace KiloIndexing {
         continue
       }
       try {
-        if (!statSync(candidate).isDirectory()) {
+        const linkStat = lstatSync(candidate)
+        if (linkStat.isSymbolicLink()) {
+          missingPaths.push(rel)
+          continue
+        }
+        const realCandidate = realpathSync(candidate)
+        const realCheck = path.relative(realRoot, realCandidate)
+        if (
+          !realCheck ||
+          realCheck === "." ||
+          realCheck === ".." ||
+          realCheck.startsWith(`..${path.sep}`) ||
+          path.isAbsolute(realCheck)
+        ) {
+          missingPaths.push(rel)
+          continue
+        }
+        if (!statSync(realCandidate).isDirectory()) {
           missingPaths.push(rel)
           continue
         }
@@ -1305,7 +1334,7 @@ export namespace KiloIndexing {
           )
           if (sliceProfile) {
             const lancedbDir = cfgInput.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
-            const sliced = await tryAutoSliceSubfolderDatabase({
+            const sliceTask = tryAutoSliceSubfolderDatabase({
               workspacePath: hit.workspaceDir,
               subfolder: hit.relPath,
               cacheDirectory: root,
@@ -1318,6 +1347,10 @@ export namespace KiloIndexing {
                 subfolder: hit.relPath,
               })
               return null
+            })
+            hit.slicing = sliceTask
+            const sliced = await sliceTask.finally(() => {
+              if (hit.slicing === sliceTask) hit.slicing = undefined
             })
             if (sliced?.sliced) {
               log.info("auto-sliced subfolder unit from existing index before worker boot", {
@@ -1416,6 +1449,7 @@ export namespace KiloIndexing {
       watcherMode: hit.watcherMode,
       sessionOverride: hit.sessionOverride,
       openRouterProviderSort: hit.openRouterProviderSort,
+      profile: hit.profile,
       fingerprint: hit.fingerprint ?? "",
     }
   }
@@ -1457,13 +1491,14 @@ export namespace KiloIndexing {
     hit.retryTimer.unref?.()
   }
 
-  function retire(hit: Cache) {
+  async function retire(hit: Cache) {
     hit.disposed = true
     hit.controller.abort()
     clearTimeout(hit.managed?.timer)
     clearTimeout(hit.retryTimer)
     hit.retryTimer = undefined
-    return hit.entry?.dispose()
+    await hit.slicing?.catch(() => undefined)
+    await hit.entry?.dispose()
   }
 
   /** True when a scope other than `except` asked for this unit recently enough to still need it. */
@@ -1472,6 +1507,8 @@ export namespace KiloIndexing {
     if (!demands) return false
     for (const scope of demands.keys()) {
       if (scope === except) continue
+      // Transient draft probes (__draft__) must never block a real session tab from applying its own tuning updates.
+      if (except && !except.endsWith("\0__draft__") && scope.endsWith("\0__draft__")) continue
       if (now - (scopeLastSeen.get(scope) ?? 0) < IDLE_EVICT_MS) return true
     }
     return false
@@ -1569,6 +1606,7 @@ export namespace KiloIndexing {
       watcherMode: spec.watcherMode,
       sessionOverride: spec.sessionOverride,
       openRouterProviderSort: spec.openRouterProviderSort,
+      profile: spec.profile,
       lastUsedAt: Date.now(),
       instance,
       fingerprint: spec.fingerprint || undefined,
@@ -1600,14 +1638,48 @@ export namespace KiloIndexing {
     return next
   }
 
+  function getOrStartFallbackUnit(
+    workspaceDir: string,
+    root: string,
+    sessionOverride: SessionIndexingOverride | null,
+    instance: InstanceContext,
+    readOnly: boolean,
+  ): Cache | undefined {
+    const fallbackKey = zeroID(workspaceDir, root)
+    const existing = units.get(fallbackKey)
+    if (existing && !existing.disposed) {
+      existing.instance = instance
+      existing.lastUsedAt = Date.now()
+      return existing
+    }
+    if (readOnly) return undefined
+    return startUnit(
+      {
+        key: fallbackKey,
+        workspaceDir,
+        unitDir: workspaceDir,
+        relPath: "",
+        isDefault: !sessionOverride,
+        isDefaultConfig: !sessionOverride,
+        watcherMode: "live",
+        sessionOverride,
+        fingerprint: "",
+      },
+      instance,
+    )
+  }
+
   async function resolveTargets(
     sessionID?: string,
     inlineOverride?: SessionIndexingOverride | null,
+    opts?: { readOnly?: boolean },
   ): Promise<{
     caches: Cache[]
     missing: string[]
     maxResults: number
+    unconsented?: boolean
   }> {
+    const readOnly = opts?.readOnly === true
     const instance = Instance.current
     const workspaceDir = instance.directory
     const root = path.join(Global.Path.state, "indexing")
@@ -1636,61 +1708,32 @@ export namespace KiloIndexing {
 
     const disabledEnv = process.env["KILO_DISABLE_CODEBASE_INDEXING"] === "vscode-no-workspace"
     let dirAllowed = false
-    try {
-      dirAllowed = !disabledEnv && allowed(realpathSync.native(workspaceDir))
-    } catch {
-      // Directory missing/unreadable; let boot() report the exact ENOENT/error status cleanly.
-      const fallbackKey = zeroID(workspaceDir, root)
-      const existing = units.get(fallbackKey)
-      if (existing && !existing.disposed) {
-        existing.instance = instance
-        existing.lastUsedAt = Date.now()
-        return { caches: [existing], missing: [], maxResults: DEFAULT_SEARCH_LIMIT }
+    if (!disabledEnv) {
+      try {
+        dirAllowed = allowed(realpathSync.native(workspaceDir))
+      } catch {
+        dirAllowed = false
       }
-      const created = startUnit(
-        {
-          key: fallbackKey,
-          workspaceDir,
-          unitDir: workspaceDir,
-          relPath: "",
-          isDefault: !sessionOverride,
-          isDefaultConfig: !sessionOverride,
-          watcherMode: "live",
-          sessionOverride,
-          fingerprint: "",
-        },
-        instance,
-      )
-      return { caches: [created], missing: [], maxResults: DEFAULT_SEARCH_LIMIT }
     }
-
     if (disabledEnv || !dirAllowed) {
-      const fallbackKey = zeroID(workspaceDir, root)
-      const existing = units.get(fallbackKey)
-      if (existing && !existing.disposed) {
-        existing.instance = instance
-        existing.lastUsedAt = Date.now()
-        return { caches: [existing], missing: [], maxResults: DEFAULT_SEARCH_LIMIT }
-      }
-      const created = startUnit(
-        {
-          key: fallbackKey,
-          workspaceDir,
-          unitDir: workspaceDir,
-          relPath: "",
-          isDefault: !sessionOverride,
-          isDefaultConfig: !sessionOverride,
-          watcherMode: "live",
-          sessionOverride,
-          fingerprint: "",
-        },
-        instance,
-      )
-      return { caches: [created], missing: [], maxResults: DEFAULT_SEARCH_LIMIT }
+      const unit = getOrStartFallbackUnit(workspaceDir, root, sessionOverride, instance, readOnly)
+      return { caches: unit ? [unit] : [], missing: [], maxResults: DEFAULT_SEARCH_LIMIT }
     }
 
-    const effective = await resolveEffectiveConfig(instance, sessionOverride, undefined, undefined, undefined, sessionID)
+    const effective = await resolveEffectiveConfig(
+      instance,
+      sessionOverride,
+      undefined,
+      undefined,
+      undefined,
+      sessionID,
+      undefined,
+      readOnly,
+    )
     const maxResults = effective.resolved.searchMaxResults ?? DEFAULT_SEARCH_LIMIT
+    if (readOnly && !effective.consented) {
+      return { caches: [], missing: [], maxResults, unconsented: true }
+    }
     // Folders the workspace root ignore files exclude only ever produce empty stores and idle watchers.
     const requestedPaths = normalizeIncludePaths(effective.resolved.includePaths)
     let includePaths = effective.resolved.includePaths
@@ -1712,6 +1755,11 @@ export namespace KiloIndexing {
     const scopeKey = `${workspaceDir}\0${sessionID ?? (inlineOverride !== undefined ? "__draft__" : "__default__")}`
     const demandedMode: IndexingWatcherMode = effective.resolved.watcherMode === "manual" ? "manual" : "live"
     const platform = process.env["KILO_PLATFORM"] ?? ""
+    const resolvedProfile = resolveEmbeddingProfile(
+      effective.resolved.embedderProvider,
+      effective.resolved.modelId,
+      effective.resolved.modelDimension,
+    )
 
     const planned = folderSpecs.map((spec) => {
       const storageIdentity = computeStorageIdentity({
@@ -1732,8 +1780,37 @@ export namespace KiloIndexing {
       return { spec, key }
     })
 
+    if (readOnly) {
+      const existingCaches: Cache[] = []
+      for (const { spec, key } of planned) {
+        const direct = units.get(key)
+        if (direct && !direct.disposed) {
+          existingCaches.push(direct)
+          continue
+        }
+        // Also find an already-running live unit for this folder + embedding profile (e.g. started with consent or via Globe)
+        const matchingLive = [...units.values()].find(
+          (item) =>
+            !item.disposed &&
+            path.resolve(item.unitDir) === path.resolve(spec.unitDir) &&
+            cacheMatchesProfile(item, resolvedProfile ?? { provider: effective.resolved.embedderProvider, modelId: effective.resolved.modelId ?? "", dimension: effective.resolved.modelDimension ?? 0 }),
+        )
+        if (matchingLive) existingCaches.push(matchingLive)
+      }
+      return { caches: existingCaches, missing, maxResults }
+    }
+
     const keepKeys = new Set(planned.map((item) => item.key))
     recordSessionWatcherDemands(scopeKey, keepKeys, demandedMode)
+    // Once a real session claims a unit, clear any stale transient __draft__ demand on that unit.
+    if (sessionID) {
+      const draftScope = `${workspaceDir}\0__draft__`
+      for (const key of keepKeys) {
+        const demands = unitWatcherDemands.get(key)
+        if (demands?.delete(draftScope) && demands.size === 0) unitWatcherDemands.delete(key)
+        sessionUnitKeys.get(draftScope)?.delete(key)
+      }
+    }
 
     const resolvedCaches: Cache[] = []
 
@@ -1772,6 +1849,7 @@ export namespace KiloIndexing {
       ) {
         existing.instance = instance
         existing.lastUsedAt = Date.now()
+        if (resolvedProfile && !existing.profile) existing.profile = resolvedProfile
         if (isDefaultScope) {
           existing.isDefaultConfig = true
           if (folderSpecs.length === 1) {
@@ -1798,6 +1876,7 @@ export namespace KiloIndexing {
           watcherMode: effectiveWatcherMode,
           sessionOverride: effectiveOverride,
           openRouterProviderSort: effective.resolved.openRouterProviderSort,
+          profile: resolvedProfile ?? undefined,
           fingerprint: unitFingerprint,
         },
         instance,
@@ -1876,7 +1955,7 @@ export namespace KiloIndexing {
           existing.ancestorRoot,
           expectedBaseline ?? "",
           undefined,
-          existing.openRouterProviderSort,
+          undefined,
         )
         const defaultScopeChanged =
           existing.isDefaultConfig &&
@@ -1978,15 +2057,25 @@ export namespace KiloIndexing {
   export async function current(
     sessionID?: string,
     inlineOverride?: SessionIndexingOverride | null,
+    opts?: { readOnly?: boolean },
   ): Promise<Status> {
     const instance = Instance.current
     const physical = await resolvePhysicalCollectionOverride(instance, sessionID, inlineOverride)
     if (physical) {
       const root = path.join(Global.Path.state, "indexing")
-      const effective = await resolveEffectiveConfig(instance, physical.override, instance.directory, undefined, "", sessionID)
+      const effective = await resolveEffectiveConfig(
+        instance,
+        physical.override,
+        instance.directory,
+        undefined,
+        "",
+        sessionID,
+        undefined,
+        opts?.readOnly === true,
+      )
       const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
       const dbPath = path.join(lancedbDir, physical.collection.dbName!)
-      if (!existsSync(dbPath)) {
+      if (!(await pathExists(dbPath))) {
         return failed(new Error(`Merged snapshot "${physical.collection.name}" is missing from disk.`))
       }
       return {
@@ -1998,8 +2087,9 @@ export namespace KiloIndexing {
       }
     }
 
-    const { caches, missing } = await resolveTargets(sessionID, inlineOverride)
+    const { caches, missing, unconsented } = await resolveTargets(sessionID, inlineOverride, opts)
     if (caches.length === 0) {
+      if (unconsented) return noConsent()
       if (missing.length > 0) {
         return failed(new Error(`Selected indexing folder(s) not found: ${missing.join(", ")}`))
       }
@@ -2022,6 +2112,10 @@ export namespace KiloIndexing {
     if (physical) {
       return current(sessionID, inlineOverride)
     }
+    const previouslyInitialized = new Set<string>()
+    for (const [k, item] of units.entries()) {
+      if (!item.disposed && item.entry?.initialized) previouslyInitialized.add(k)
+    }
     const { caches, missing } = await resolveTargets(sessionID, inlineOverride)
     if (caches.length === 0) {
       if (missing.length > 0) {
@@ -2031,7 +2125,15 @@ export namespace KiloIndexing {
     }
     const entries = await Promise.all(caches.map((item) => item.promise))
     for (const entry of entries) entry.scope(WorkspaceContext.workspaceID)
-    const statuses = await Promise.all(entries.map((entry) => (entry.rescan ? entry.rescan() : Promise.resolve(entry.current()))))
+    const statuses = await Promise.all(
+      entries.map((entry, idx) => {
+        const cache = caches[idx]!
+        if (!previouslyInitialized.has(cache.key) && entry.current().state === "Complete") {
+          return Promise.resolve(entry.current())
+        }
+        return entry.rescan ? entry.rescan() : Promise.resolve(entry.current())
+      }),
+    )
     return aggregateStatuses(statuses, caches.length)
   }
 
@@ -2042,8 +2144,10 @@ export namespace KiloIndexing {
   export async function warnings(
     sessionID?: string,
     inlineOverride?: SessionIndexingOverride | null,
+    opts?: { readOnly?: boolean },
   ): Promise<IndexingWarning[]> {
-    const { caches } = await resolveTargets(sessionID, inlineOverride)
+    const { caches } = await resolveTargets(sessionID, inlineOverride, opts)
+    if (caches.length === 0) return []
     const entries = await Promise.all(caches.map((item) => item.ready))
     const merged = new Map<string, IndexingWarning>()
     for (const entry of entries) {
@@ -2072,7 +2176,7 @@ export namespace KiloIndexing {
       const root = path.join(Global.Path.state, "indexing")
       const effective = await resolveEffectiveConfig(instance, physical.override, instance.directory, undefined, "", sessionID)
       const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
-      return existsSync(path.join(lancedbDir, physical.collection.dbName!))
+      return pathExists(path.join(lancedbDir, physical.collection.dbName!))
     }
     const { caches } = await resolveTargets(sessionID)
     if (caches.length === 0) return false
@@ -2209,24 +2313,36 @@ export namespace KiloIndexing {
     return { root, lancedbDir, effective }
   }
 
-  function findLiveUnitsForTarget(workspaceDir: string, includePaths: string[]): Cache[] {
+  function findLiveUnitsForTarget(target: {
+    kind: VectorDatabaseInfo["kind"]
+    workspacePath: string
+    includePaths: string[]
+    provider: EmbedderProvider
+    modelId: string
+    dimension: number
+  }): Cache[] {
     const targetDirs = new Set(
-      includePaths.length === 0
-        ? [path.resolve(workspaceDir)]
-        : includePaths.map((sub) => path.resolve(workspaceDir, sub)),
+      target.kind === "unit" || target.includePaths.length === 0
+        ? [path.resolve(target.workspacePath)]
+        : target.includePaths.map((sub) => path.resolve(target.workspacePath, sub)),
     )
     const found: Cache[] = []
     for (const item of units.values()) {
       if (item.disposed) continue
-      if (targetDirs.has(path.resolve(item.unitDir))) found.push(item)
+      if (targetDirs.has(path.resolve(item.unitDir)) && cacheMatchesProfile(item, target)) {
+        found.push(item)
+      }
     }
     return found
   }
 
-  async function retireUnitsForDirs(targetDirs: Set<string>) {
+  async function retireUnitsForDirs(
+    targetDirs: Set<string>,
+    profile?: { provider: EmbedderProvider; modelId?: string; dimension?: number },
+  ) {
     const toRetire: Array<[string, Cache]> = []
     for (const [key, item] of units.entries()) {
-      if (targetDirs.has(path.resolve(item.unitDir))) {
+      if (targetDirs.has(path.resolve(item.unitDir)) && cacheMatchesProfile(item, profile)) {
         toRetire.push([key, item])
       }
     }
@@ -2260,60 +2376,62 @@ export namespace KiloIndexing {
       workspacePath: workspaceDir,
     })
 
-    const databases: DatabaseEntry[] = discovered.map((db) => {
-      if (db.kind === "physical") {
-        const ready = Boolean(db.dbPath && existsSync(db.dbPath))
-        const status: Status = ready
+    const databases: DatabaseEntry[] = await Promise.all(
+      discovered.map(async (db) => {
+        if (db.kind === "physical") {
+          const ready = Boolean(db.dbPath && (await pathExists(db.dbPath)))
+          const status: Status = ready
+            ? {
+                state: "Complete",
+                message: `Physical snapshot (${db.chunkCount.toLocaleString()} chunks)`,
+                processedFiles: db.fileCount,
+                totalFiles: db.fileCount,
+                percent: 100,
+              }
+            : disabledIndexingStatus("Snapshot files missing.")
+          return { ...db, running: false, status }
+        }
+
+        const targetDirs = new Set(
+          db.kind === "unit"
+            ? [path.resolve(db.workspacePath)]
+            : db.includePaths.length === 0
+              ? [path.resolve(db.workspacePath)]
+              : db.includePaths.map((sub) => path.resolve(db.workspacePath, sub)),
+        )
+        const live = [...units.values()].filter((u) => {
+          if (u.disposed || !targetDirs.has(path.resolve(u.unitDir)) || !cacheMatchesProfile(u, db)) return false
+          const curState = u.entry?.current().state
+          return curState !== "Disabled"
+        })
+        if (live.length > 0) {
+          const statuses = live.map((u) => u.entry?.current() ?? pending())
+          return {
+            ...db,
+            running: true,
+            status: aggregateStatuses(statuses, targetDirs.size),
+          }
+        }
+        const status: Status = db.complete
           ? {
               state: "Complete",
-              message: `Physical snapshot (${db.chunkCount.toLocaleString()} chunks)`,
+              message: `Indexed (${db.chunkCount.toLocaleString()} chunks)`,
               processedFiles: db.fileCount,
               totalFiles: db.fileCount,
               percent: 100,
             }
-          : disabledIndexingStatus("Snapshot files missing.")
+          : db.chunkCount > 0
+            ? {
+                state: "Standby",
+                message: `Partial index (${db.chunkCount.toLocaleString()} chunks, resumable)`,
+                processedFiles: db.fileCount,
+                totalFiles: db.fileCount,
+                percent: 0,
+              }
+            : disabledIndexingStatus("Not indexed yet.")
         return { ...db, running: false, status }
-      }
-
-      const targetDirs = new Set(
-        db.kind === "unit"
-          ? [path.resolve(db.workspacePath)]
-          : db.includePaths.length === 0
-            ? [path.resolve(db.workspacePath)]
-            : db.includePaths.map((sub) => path.resolve(db.workspacePath, sub)),
-      )
-      const live = [...units.values()].filter((u) => {
-        if (u.disposed || !targetDirs.has(path.resolve(u.unitDir))) return false
-        const curState = u.entry?.current().state
-        return curState !== "Disabled"
-      })
-      if (live.length > 0) {
-        const statuses = live.map((u) => u.entry?.current() ?? pending())
-        return {
-          ...db,
-          running: true,
-          status: aggregateStatuses(statuses, targetDirs.size),
-        }
-      }
-      const status: Status = db.complete
-        ? {
-            state: "Complete",
-            message: `Indexed (${db.chunkCount.toLocaleString()} chunks)`,
-            processedFiles: db.fileCount,
-            totalFiles: db.fileCount,
-            percent: 100,
-          }
-        : db.chunkCount > 0
-          ? {
-              state: "Standby",
-              message: `Partial index (${db.chunkCount.toLocaleString()} chunks, resumable)`,
-              processedFiles: db.fileCount,
-              totalFiles: db.fileCount,
-              percent: 0,
-            }
-          : disabledIndexingStatus("Not indexed yet.")
-      return { ...db, running: false, status }
-    })
+      }),
+    )
 
     // Avoid double-counting virtual collection sizes in totalDiskBytes.
     const totalDiskBytes = databases
@@ -2456,6 +2574,9 @@ export namespace KiloIndexing {
     if (!target) {
       throw new Error(`Vector database "${input.id}" was not found.`)
     }
+    if (input.action !== "pause" && !target.inWorkspace) {
+      throw new Error(`Cannot ${input.action} vector database "${target.name}" outside the current workspace.`)
+    }
 
     const targetUnitDirs = new Set(
       target.kind === "unit"
@@ -2464,6 +2585,12 @@ export namespace KiloIndexing {
           ? [path.resolve(target.workspacePath)]
           : target.includePaths.map((sub) => path.resolve(target.workspacePath, sub)),
     )
+
+    const targetProfile = {
+      provider: target.provider,
+      modelId: target.modelId,
+      dimension: target.dimension,
+    }
 
     const matchesTargetProfile = (u: VectorDatabaseInfo) =>
       u.provider === target.provider &&
@@ -2507,7 +2634,7 @@ export namespace KiloIndexing {
         break
       }
       case "pause": {
-        const live = findLiveUnitsForTarget(workspaceDir, target.includePaths)
+        const live = findLiveUnitsForTarget(target)
         for (const item of live) {
           units.delete(item.key)
           unlinkUnit(item.workspaceDir, item.key)
@@ -2523,7 +2650,7 @@ export namespace KiloIndexing {
             (d) =>
               d.kind === "unit" && d.dbPath && targetUnitDirs.has(path.resolve(d.workspacePath)) && matchesTargetProfile(d),
           )
-          await retireUnitsForDirs(targetUnitDirs)
+          await retireUnitsForDirs(targetUnitDirs, targetProfile)
           let reclaimed = 0
           for (const u of unitDbs) {
             const res = await compactVectorDatabase(u.dbPath!)
@@ -2531,7 +2658,7 @@ export namespace KiloIndexing {
           }
           message = `Compacted "${target.name}" (${unitDbs.length} unit store${unitDbs.length === 1 ? "" : "s"}, reclaimed ${formatBytes(reclaimed)}).`
         } else if (target.dbPath) {
-          await retireUnitsForDirs(targetUnitDirs)
+          await retireUnitsForDirs(targetUnitDirs, targetProfile)
           const res = await compactVectorDatabase(target.dbPath)
           message = `Compacted "${target.name}" (${formatBytes(res.beforeBytes)} → ${formatBytes(res.afterBytes)}, reclaimed ${formatBytes(res.reclaimedBytes)}).`
         }
@@ -2551,7 +2678,7 @@ export namespace KiloIndexing {
             (d) =>
               d.kind === "unit" && d.dbPath && targetUnitDirs.has(path.resolve(d.workspacePath)) && matchesTargetProfile(d),
           )
-          await retireUnitsForDirs(targetUnitDirs)
+          await retireUnitsForDirs(targetUnitDirs, targetProfile)
           let files = 0
           let chunks = 0
           let reclaimed = 0
@@ -2569,7 +2696,7 @@ export namespace KiloIndexing {
           }
           message = `Pruned "${target.name}": removed ${files} stale/ignored files (${chunks.toLocaleString()} chunks), reclaimed ${formatBytes(reclaimed)}.`
         } else if (target.dbPath) {
-          await retireUnitsForDirs(targetUnitDirs)
+          await retireUnitsForDirs(targetUnitDirs, targetProfile)
           const ancestorRoot = path.resolve(target.workspacePath) === workspaceDir ? undefined : workspaceDir
           const res = await pruneVectorDatabase({
             dbPath: target.dbPath,
@@ -2586,13 +2713,13 @@ export namespace KiloIndexing {
           const unitDbs = discovered.filter(
             (d) => d.kind === "unit" && targetUnitDirs.has(path.resolve(d.workspacePath)) && matchesTargetProfile(d),
           )
-          await retireUnitsForDirs(targetUnitDirs)
+          await retireUnitsForDirs(targetUnitDirs, targetProfile)
           for (const u of unitDbs) {
             await deleteVectorDatabaseFiles({ dbPath: u.dbPath, cachePath: u.cachePath })
           }
           message = `Cleared on-disk vectors for "${target.name}".`
         } else {
-          await retireUnitsForDirs(targetUnitDirs)
+          await retireUnitsForDirs(targetUnitDirs, targetProfile)
           await deleteVectorDatabaseFiles({ dbPath: target.dbPath, cachePath: target.cachePath })
           message = `Cleared "${target.name}".`
         }
@@ -2607,7 +2734,7 @@ export namespace KiloIndexing {
           await removeCollection(root, target.id)
           message = `Deleted physical snapshot "${target.name}".`
         } else {
-          await retireUnitsForDirs(targetUnitDirs)
+          await retireUnitsForDirs(targetUnitDirs, targetProfile)
           await deleteVectorDatabaseFiles({ dbPath: target.dbPath, cachePath: target.cachePath })
           message = `Deleted vector database "${target.name}".`
         }
@@ -2638,6 +2765,10 @@ export namespace KiloIndexing {
       .filter((d): d is VectorDatabaseInfo => Boolean(d))
     if (selected.length < 2) {
       throw new Error("Select at least 2 existing databases to merge.")
+    }
+    const outside = selected.find((item) => !item.inWorkspace)
+    if (outside) {
+      throw new Error(`Cannot merge vector database "${outside.name}" outside the current workspace.`)
     }
 
     const sources: MergeSourceDescriptor[] = []
@@ -2693,7 +2824,7 @@ export namespace KiloIndexing {
             })
           }
         } else {
-          if (!item.dbPath || !existsSync(item.dbPath)) {
+          if (!item.dbPath || !(await pathExists(item.dbPath))) {
             throw new Error(`Database "${item.name}" has no on-disk vectors yet.`)
           }
           if (seenDbPaths.has(item.dbPath)) continue
@@ -2713,7 +2844,13 @@ export namespace KiloIndexing {
       }
       // Pause active writers on source directories briefly during snapshot read to avoid mid-write races.
       const retireDirs = new Set(sources.map((s) => path.resolve(s.workspacePath)))
-      await retireUnitsForDirs(retireDirs)
+      const firstSource = sources[0]
+      await retireUnitsForDirs(
+        retireDirs,
+        firstSource
+          ? { provider: firstSource.provider, modelId: firstSource.modelId, dimension: firstSource.dimension }
+          : undefined,
+      )
     }
 
     const result = await mergeVectorDatabases({

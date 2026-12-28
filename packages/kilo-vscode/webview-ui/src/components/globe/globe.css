@@ -86,13 +86,20 @@
 
 .globe-banner--info {
   background: color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 35%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 40%, transparent);
+  color: var(--text-base, var(--vscode-foreground));
 }
 
 .globe-banner--error {
-  background: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--vscode-errorForeground, #f48771) 40%, transparent);
-  color: var(--vscode-errorForeground, #f48771);
+  background: var(--vscode-inputValidation-errorBackground, color-mix(in srgb, var(--vscode-errorForeground, #c72e0f) 14%, transparent));
+  border: 1px solid var(--vscode-inputValidation-errorBorder, color-mix(in srgb, var(--vscode-errorForeground, #c72e0f) 45%, transparent));
+  color: var(--vscode-errorForeground, #b5200d);
+}
+
+.globe-banner--warning {
+  background: var(--vscode-inputValidation-warningBackground, color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 14%, transparent));
+  border: 1px solid var(--vscode-inputValidation-warningBorder, color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 45%, transparent));
+  color: var(--text-base, var(--vscode-foreground));
 }
 
 .globe-panel {
@@ -158,6 +165,12 @@
   border: 1px solid var(--border-weak-base, var(--vscode-panel-border));
   background: transparent;
   color: inherit;
+}
+
+.globe-folder-chip:focus-visible,
+.globe-mode-option:focus-visible {
+  outline: 2px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 1px;
 }
 
 .globe-folder-chip--selected {
@@ -264,22 +277,69 @@
 
 .globe-badge--unit {
   background: color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 18%, transparent);
-  color: var(--vscode-charts-blue, #3794ff);
+  color: var(--vscode-textLink-foreground, var(--vscode-charts-blue, #1a66cc));
+  border: 1px solid color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 35%, transparent);
 }
 
 .globe-badge--virtual {
-  background: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 20%, transparent);
-  color: var(--vscode-charts-purple, #b180d7);
+  background: color-mix(in srgb, var(--vscode-charts-purple, #8b47b5) 18%, transparent);
+  color: var(--vscode-charts-purple, #6f2da8);
+  border: 1px solid color-mix(in srgb, var(--vscode-charts-purple, #8b47b5) 35%, transparent);
 }
 
 .globe-badge--physical {
-  background: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 20%, transparent);
-  color: var(--vscode-charts-orange, #d18616);
+  background: color-mix(in srgb, var(--vscode-charts-orange, #b35c00) 18%, transparent);
+  color: var(--vscode-charts-orange, #8f4700);
+  border: 1px solid color-mix(in srgb, var(--vscode-charts-orange, #b35c00) 35%, transparent);
 }
 
 .globe-badge--active {
-  background: color-mix(in srgb, var(--vscode-charts-green, #89d185) 22%, transparent);
-  color: var(--vscode-charts-green, #89d185);
+  background: color-mix(in srgb, var(--vscode-testing-iconPassed, #2e7d32) 18%, transparent);
+  color: var(--vscode-testing-iconPassed, #206a25);
+  border: 1px solid color-mix(in srgb, var(--vscode-testing-iconPassed, #2e7d32) 38%, transparent);
+}
+
+body.vscode-light .globe-badge--unit,
+body.vscode-high-contrast-light .globe-badge--unit {
+  color: #0b4da2;
+  background: rgba(11, 77, 162, 0.1);
+}
+
+body.vscode-light .globe-badge--virtual,
+body.vscode-high-contrast-light .globe-badge--virtual {
+  color: #5b2189;
+  background: rgba(91, 33, 137, 0.1);
+}
+
+body.vscode-light .globe-badge--physical,
+body.vscode-high-contrast-light .globe-badge--physical {
+  color: #8a4500;
+  background: rgba(138, 69, 0, 0.11);
+}
+
+body.vscode-light .globe-badge--active,
+body.vscode-high-contrast-light .globe-badge--active {
+  color: #166534;
+  background: rgba(22, 101, 52, 0.11);
+}
+
+body.vscode-light .globe-banner--error,
+body.vscode-high-contrast-light .globe-banner--error {
+  color: #9b1c1c;
+}
+
+.globe-btn-danger {
+  color: var(--vscode-errorForeground, #f48771) !important;
+  border: 1px solid color-mix(in srgb, var(--vscode-errorForeground, #f48771) 55%, transparent) !important;
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 14%, transparent) !important;
+  font-weight: 600;
+}
+
+body.vscode-light .globe-btn-danger,
+body.vscode-high-contrast-light .globe-btn-danger {
+  color: #9b1c1c !important;
+  border-color: rgba(155, 28, 28, 0.5) !important;
+  background: rgba(155, 28, 28, 0.1) !important;
 }
 
 .globe-scopes {
@@ -342,4 +402,26 @@
   color: var(--text-weak-base, var(--vscode-descriptionForeground));
   border: 1px dashed var(--border-weak-base, var(--vscode-panel-border));
   border-radius: 8px;
+}
+
+.globe-empty--filter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .globe-progress-bar {
+    transition: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .globe-folder-chip,
+  .globe-mode-option,
+  .globe-card-actions button,
+  .globe-header-actions button {
+    min-height: 44px;
+  }
 }

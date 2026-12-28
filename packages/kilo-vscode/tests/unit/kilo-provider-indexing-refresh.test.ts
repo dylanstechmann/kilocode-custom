@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test"
+import { describe, expect, it, spyOn } from "bun:test"
 import type { Config } from "@kilocode/sdk/v2/client"
 import { indexingConsentStore, type IndexingProject } from "../../src/indexing-consent"
 import { fetchSnapshot } from "../../src/kilo-provider/config-snapshot"
@@ -638,65 +638,301 @@ describe("KiloProvider indexing refresh", () => {
   it("refreshes scoped session status on directory indexing.status events even without targetKey", async () => {
     const fixture = indexing()
     const refreshed: Array<string | undefined> = []
-    ;(
-      fixture.internal as unknown as {
-        currentSession: { id: string; metadata?: Record<string, unknown> }
-        fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+    const scheduled: Array<{ fn: () => void; ms: number }> = []
+    const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+      scheduled.push({ fn, ms: Number(ms ?? 0) })
+      return scheduled.length as unknown as ReturnType<typeof setTimeout>
+    }) as typeof setTimeout)
+    try {
+      ;(
+        fixture.internal as unknown as {
+          currentSession: { id: string; metadata?: Record<string, unknown> }
+          fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+        }
+      ).currentSession = {
+        id: "ses_indexing",
+        metadata: { "kilo.indexing": { includePaths: [] } },
       }
-    ).currentSession = {
-      id: "ses_indexing",
-      metadata: { "kilo.indexing": { includePaths: [] } },
-    }
-    ;(
-      fixture.internal as unknown as {
-        fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+      ;(
+        fixture.internal as unknown as {
+          fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+        }
+      ).fetchAndSendIndexingStatus = async (_dir, _projectId, sessionID) => {
+        refreshed.push(sessionID)
       }
-    ).fetchAndSendIndexingStatus = async (_dir, _projectId, sessionID) => {
-      refreshed.push(sessionID)
+
+      fixture.internal.handleEvent(
+        {
+          type: "indexing.status",
+          properties: { status: complete },
+        },
+        "/repo",
+      )
+
+      expect(scheduled).toHaveLength(1)
+      expect(scheduled[0]!.ms).toBe(1000)
+      scheduled[0]!.fn()
+      expect(refreshed).toEqual(["ses_indexing"])
+    } finally {
+      timerSpy.mockRestore()
     }
-
-    fixture.internal.handleEvent(
-      {
-        type: "indexing.status",
-        properties: { status: complete },
-      },
-      "/repo",
-    )
-
-    await new Promise((r) => setTimeout(r, 350))
-    expect(refreshed).toEqual(["ses_indexing"])
   })
 
   it("refreshes workspace-default status on targetKey events when default config scopes includePaths", async () => {
     const fixture = indexing()
     const refreshed: Array<string | undefined> = []
-    ;(
-      fixture.internal as unknown as {
-        cachedConfigMessage: unknown
-        fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+    const scheduled: Array<{ fn: () => void; ms: number }> = []
+    const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+      scheduled.push({ fn, ms: Number(ms ?? 0) })
+      return scheduled.length as unknown as ReturnType<typeof setTimeout>
+    }) as typeof setTimeout)
+    try {
+      ;(
+        fixture.internal as unknown as {
+          cachedConfigMessage: unknown
+          fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+        }
+      ).cachedConfigMessage = {
+        type: "configLoaded",
+        config: { indexing: { includePaths: ["projA", "projB"] } },
       }
-    ).cachedConfigMessage = {
-      type: "configLoaded",
-      config: { indexing: { includePaths: ["projA", "projB"] } },
+      ;(
+        fixture.internal as unknown as {
+          fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+        }
+      ).fetchAndSendIndexingStatus = async (_dir, _projectId, sessionID) => {
+        refreshed.push(sessionID)
+      }
+
+      fixture.internal.handleEvent(
+        {
+          type: "indexing.status",
+          properties: { status: complete, targetKey: "unit-projA" },
+        },
+        "/repo",
+      )
+
+      expect(scheduled).toHaveLength(1)
+      expect(scheduled[0]!.ms).toBe(1000)
+      scheduled[0]!.fn()
+      expect(refreshed).toHaveLength(1)
+      expect(refreshed[0]).toBeUndefined()
+    } finally {
+      timerSpy.mockRestore()
     }
-    ;(
-      fixture.internal as unknown as {
-        fetchAndSendIndexingStatus: (dir?: string, projectId?: string, sessionID?: string) => Promise<void>
+  })
+
+  it("schedules debounced draft indexing refresh via scheduleDraftIndexingRefresh", async () => {
+    const fixture = indexing()
+    const refreshed: Array<{ draftKey?: string; override?: unknown }> = []
+    const scheduled: Array<{ fn: () => void; ms: number }> = []
+    const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+      scheduled.push({ fn, ms: Number(ms ?? 0) })
+      return scheduled.length as unknown as ReturnType<typeof setTimeout>
+    }) as typeof setTimeout)
+    try {
+      const target = fixture.internal as unknown as {
+        activeDraftIndexing: Map<string, Record<string, unknown>>
+        scheduleDraftIndexingRefresh: () => void
+        fetchAndSendIndexingStatus: (
+          dir?: string,
+          projectId?: string,
+          sessionID?: string,
+          override?: unknown,
+          draftKey?: string,
+        ) => Promise<void>
       }
-    ).fetchAndSendIndexingStatus = async (_dir, _projectId, sessionID) => {
-      refreshed.push(sessionID)
+      target.activeDraftIndexing.set("draft:1", { enabled: true, includePaths: ["pkg-a"] })
+      target.fetchAndSendIndexingStatus = async (_dir, _projectId, _sessionID, override, draftKey) => {
+        refreshed.push({ draftKey, override })
+      }
+
+      // Repeated calls coalesce into one 1000ms timer
+      target.scheduleDraftIndexingRefresh()
+      target.scheduleDraftIndexingRefresh()
+      expect(scheduled).toHaveLength(1)
+      expect(scheduled[0]!.ms).toBe(1000)
+
+      scheduled[0]!.fn()
+      expect(refreshed).toEqual([{ draftKey: "draft:1", override: { enabled: true, includePaths: ["pkg-a"] } }])
+    } finally {
+      timerSpy.mockRestore()
+    }
+  })
+
+  describe("Globe vector database and rescan handlers", () => {
+    type GlobeInternals = {
+      handleRequestVectorDatabases: (notice?: { message?: string; error?: string }) => Promise<void>
+      handleCreateVectorDatabase: (message: {
+        name?: string
+        includePaths: string[]
+        provider?: string
+        model?: string
+        dimension?: number
+        watcherMode?: string
+        startNow?: boolean
+      }) => Promise<void>
+      handleVectorDatabaseAction: (id: string, action: string) => Promise<void>
+      handleMergeVectorDatabases: (name: string, sourceIds: string[], mode: "virtual" | "physical") => Promise<void>
+      handleRescanSessionIndexing: (
+        sessionID?: string,
+        override?: Record<string, unknown> | null,
+        draftKey?: string,
+      ) => Promise<void>
+      resolveVectorDbRoot: () => Promise<{ baseUrl: string; auth: string; root: string } | null>
     }
 
-    fixture.internal.handleEvent(
-      {
-        type: "indexing.status",
-        properties: { status: complete, targetKey: "unit-projA" },
-      },
-      "/repo",
-    )
+    it("posts vectorDatabasesLoaded with an error when disconnected across list, create, action, and merge", async () => {
+      const fixture = indexing()
+      const globe = fixture.internal as unknown as GlobeInternals
+      globe.resolveVectorDbRoot = async () => null
 
-    await new Promise((r) => setTimeout(r, 350))
-    expect(refreshed).toHaveLength(1)
-    expect(refreshed[0]).toBeUndefined()
+      await globe.handleRequestVectorDatabases()
+      await globe.handleCreateVectorDatabase({ includePaths: ["pkg-a"] })
+      await globe.handleVectorDatabaseAction("db-1", "compact")
+      await globe.handleMergeVectorDatabases("merged", ["db-1", "db-2"], "virtual")
+
+      const loaded = fixture.messages.filter((m) => m.type === "vectorDatabasesLoaded")
+      expect(loaded).toHaveLength(4)
+      for (const msg of loaded) {
+        expect(msg.error).toBe("Server is not connected yet.")
+        expect(msg.databases).toEqual([])
+      }
+    })
+
+    it("consumes returned databases from create/action/merge without redundant GET /indexing/databases rescans", async () => {
+      const fixture = indexing()
+      const globe = fixture.internal as unknown as GlobeInternals
+      const original = globalThis.fetch
+      const calls: Array<{ method: string; url: string }> = []
+      const sampleDb = { id: "db-1", kind: "unit", name: "pkg-a", diskBytes: 2048 }
+      const virtualDb = { id: "virt-1", kind: "virtual", name: "Combined", diskBytes: 2048 }
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        calls.push({ method: init?.method ?? "GET", url })
+        return Response.json({ ok: true, message: "Done", databases: [sampleDb, virtualDb] })
+      }) as typeof fetch
+
+      try {
+        await globe.handleCreateVectorDatabase({ name: "pkg-a", includePaths: ["pkg-a"], startNow: false })
+        await globe.handleVectorDatabaseAction("db-1", "compact")
+        await globe.handleMergeVectorDatabases("Combined", ["db-1", "db-2"], "virtual")
+
+        expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+          "POST /indexing/databases",
+          "POST /indexing/databases/action",
+          "POST /indexing/databases/merge",
+        ])
+        const loaded = fixture.messages.filter((m) => m.type === "vectorDatabasesLoaded")
+        expect(loaded).toHaveLength(3)
+        // Virtual DB diskBytes must not be double-counted in totalDiskBytes
+        expect(loaded[0]).toMatchObject({ totalDiskBytes: 2048, message: "Done", databases: [sampleDb, virtualDb] })
+      } finally {
+        globalThis.fetch = original
+      }
+    })
+
+    it("parses JSON HTTP error bodies instead of posting raw HTTP status codes", async () => {
+      const fixture = indexing()
+      const globe = fixture.internal as unknown as GlobeInternals
+      const original = globalThis.fetch
+      const logSpy = spyOn(console, "error").mockImplementation(() => {})
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (init?.method === "POST" && url.includes("/indexing/databases/action")) {
+          return new Response(JSON.stringify({ message: "Cannot delete database outside workspace." }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" },
+          })
+        }
+        return Response.json({ workspacePath: "/repo", lancedbDirectory: "/tmp/lance", totalDiskBytes: 0, databases: [] })
+      }) as typeof fetch
+
+      try {
+        await globe.handleVectorDatabaseAction("ext-db", "delete")
+        const loaded = fixture.messages.find((m) => m.type === "vectorDatabasesLoaded")
+        expect(loaded?.error).toBe("Cannot delete database outside workspace.")
+      } finally {
+        logSpy.mockRestore()
+        globalThis.fetch = original
+      }
+    })
+
+    it("deduplicates concurrent requestVectorDatabases polls and drops stale out-of-order responses", async () => {
+      const fixture = indexing()
+      const globe = fixture.internal as unknown as GlobeInternals
+      const original = globalThis.fetch
+      const first = Promise.withResolvers<Response>()
+      let getCount = 0
+
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if ((init?.method ?? "GET") === "GET") {
+          getCount += 1
+          if (getCount === 1) return first.promise
+          return Response.json({
+            workspacePath: "/repo",
+            lancedbDirectory: "/tmp/lance",
+            totalDiskBytes: 99,
+            databases: [{ id: "newer" }],
+          })
+        }
+        return Response.json({ ok: true, message: "Created", databases: [{ id: "from-mutation" }] })
+      }) as typeof fetch
+
+      try {
+        const p1 = globe.handleRequestVectorDatabases()
+        const p2 = globe.handleRequestVectorDatabases()
+        await new Promise((r) => setTimeout(r, 0))
+        expect(getCount).toBe(1)
+
+        // A mutation completes while the initial GET poll is still in flight
+        await globe.handleCreateVectorDatabase({ includePaths: ["pkg-a"] })
+        first.resolve(
+          Response.json({
+            workspacePath: "/repo",
+            lancedbDirectory: "/tmp/lance",
+            totalDiskBytes: 1,
+            databases: [{ id: "stale" }],
+          }),
+        )
+        await Promise.all([p1, p2])
+
+        const loaded = fixture.messages.filter((m) => m.type === "vectorDatabasesLoaded")
+        expect(loaded).toHaveLength(1)
+        expect(loaded[0]!.databases).toEqual([{ id: "from-mutation" }])
+      } finally {
+        globalThis.fetch = original
+      }
+    })
+
+    it("triggers POST /indexing/rescan for scoped drafts and posts updated status", async () => {
+      const fixture = indexing()
+      const globe = fixture.internal as unknown as GlobeInternals
+      const original = globalThis.fetch
+      const seen: Array<{ method: string; url: string }> = []
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        seen.push({ method: init?.method ?? "GET", url: String(input) })
+        return Response.json(complete)
+      }) as typeof fetch
+
+      try {
+        await globe.handleRescanSessionIndexing(undefined, { enabled: true, includePaths: ["pkg-a"] }, "draft:2")
+        expect(seen).toHaveLength(1)
+        expect(seen[0]!.method).toBe("POST")
+        expect(seen[0]!.url).toContain("/indexing/rescan")
+        expect(seen[0]!.url).toContain("override=")
+        const loaded = fixture.messages.find((m) => m.type === "indexingStatusLoaded")
+        expect(loaded).toMatchObject({
+          type: "indexingStatusLoaded",
+          status: complete,
+          sessionID: "draft:2",
+        })
+      } finally {
+        globalThis.fetch = original
+      }
+    })
   })
 })

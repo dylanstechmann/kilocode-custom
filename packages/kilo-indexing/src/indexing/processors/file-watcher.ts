@@ -1,7 +1,7 @@
 import type ParcelWatcher from "@parcel/watcher"
 // @ts-ignore - the wrapper subpath ships without type declarations
 import { createWrapper } from "@parcel/watcher/wrapper"
-import { stat, readFile } from "fs/promises"
+import { lstat, realpath, stat, readFile } from "fs/promises"
 import { createHash } from "crypto"
 import path from "path"
 import { glob } from "glob"
@@ -456,6 +456,7 @@ export class FileWatcher implements IFileWatcher {
           absolute: true,
           nodir: true,
           dot: true,
+          follow: false,
           ignore: {
             ignored: (entry) => !this.shouldIndex(entry.fullpath(), entry.isDirectory()),
             childrenIgnored: (entry) => !this.shouldIndex(entry.fullpath(), true),
@@ -745,9 +746,40 @@ export class FileWatcher implements IFileWatcher {
     const filesToUpsertDetails: Array<{ path: string; originalType: "create" | "change" }> = []
     const reverts = new Map<string, string>()
 
+    const realWorkspace = await realpath(this.workspacePath).catch(() => path.resolve(this.workspacePath))
+    const isContainedFile = async (filePath: string): Promise<{ ok: boolean; stat?: Awaited<ReturnType<typeof stat>> }> => {
+      try {
+        const lstats = await withFsRetry(() => lstat(filePath))
+        let fileStat = lstats
+        if (lstats.isSymbolicLink()) {
+          const realTarget = await withFsRetry(() => realpath(filePath))
+          const contained = path.relative(realWorkspace, realTarget)
+          if (
+            !contained ||
+            contained === ".." ||
+            contained.startsWith(`..${path.sep}`) ||
+            path.isAbsolute(contained)
+          ) {
+            return { ok: false }
+          }
+          fileStat = await withFsRetry(() => stat(realTarget))
+        }
+        return fileStat.isFile() ? { ok: true, stat: fileStat } : { ok: false }
+      } catch {
+        return { ok: false }
+      }
+    }
+
     for (const event of eventsToProcess.values()) {
       if (event.type === "delete") {
         pathsToExplicitlyDelete.push(event.path)
+        continue
+      }
+
+      const check = await isContainedFile(event.path)
+      if (!check.ok) {
+        batchResults.push({ path: event.path, status: "skipped", reason: "File is outside workspace or unreadable" })
+        processedCountInBatch++
         continue
       }
 
@@ -901,8 +933,34 @@ export class FileWatcher implements IFileWatcher {
         }
       }
 
-      // Check file size
-      const fileStat = await withFsRetry(() => stat(filePath))
+      // Reject symlinks escaping the workspace root before reading content
+      const realWorkspace = await realpath(this.workspacePath).catch(() => path.resolve(this.workspacePath))
+      const lstats = await withFsRetry(() => lstat(filePath))
+      let fileStat = lstats
+      if (lstats.isSymbolicLink()) {
+        const realTarget = await withFsRetry(() => realpath(filePath))
+        const contained = path.relative(realWorkspace, realTarget)
+        if (
+          !contained ||
+          contained === ".." ||
+          contained.startsWith(`..${path.sep}`) ||
+          path.isAbsolute(contained)
+        ) {
+          return {
+            path: filePath,
+            status: "skipped" as const,
+            reason: "Symlink resolves outside workspace",
+          }
+        }
+        fileStat = await withFsRetry(() => stat(realTarget))
+      }
+      if (!fileStat.isFile()) {
+        return {
+          path: filePath,
+          status: "skipped" as const,
+          reason: "Path is not a regular file",
+        }
+      }
       if (fileStat.size > MAX_FILE_SIZE_BYTES) {
         return {
           path: filePath,

@@ -1,4 +1,4 @@
-import { Component, For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import { Component, For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount } from "solid-js"
 import { Button } from "@kilocode/kilo-ui/button"
 import { Icon } from "@kilocode/kilo-ui/icon"
 import { IconButton } from "@kilocode/kilo-ui/icon-button"
@@ -14,6 +14,7 @@ import { formatIndexingLabel, indexingTone, useIndexing } from "../../context/in
 import { COMPOSER } from "../../context/session-model-store"
 import { compactIndexingOverride } from "../../context/tab-config-utils"
 import type { ExtensionMessage, IndexingProvider, IndexingWatcherMode, VectorDatabaseEntry } from "../../types/messages"
+import { INDEXING_PROVIDERS } from "../settings/indexing-providers"
 import {
   buildOverrideForDatabase,
   findAutoSlicePreview,
@@ -26,19 +27,6 @@ import "./globe.css"
 export interface GlobeViewProps {
   onClose?: () => void
 }
-
-const PROVIDERS: Array<{ value: IndexingProvider; label: string }> = [
-  { value: "openrouter", label: "OpenRouter" },
-  { value: "kilo", label: "Kilo" },
-  { value: "openai", label: "OpenAI" },
-  { value: "ollama", label: "Ollama (local)" },
-  { value: "openai-compatible", label: "OpenAI-Compatible" },
-  { value: "gemini", label: "Gemini" },
-  { value: "mistral", label: "Mistral" },
-  { value: "vercel-ai-gateway", label: "Vercel AI Gateway" },
-  { value: "bedrock", label: "AWS Bedrock" },
-  { value: "voyage", label: "Voyage" },
-]
 
 const WATCHER_MODES: Array<{ value: IndexingWatcherMode; label: string }> = [
   { value: "live", label: "Live (auto-watch edits)" },
@@ -63,6 +51,10 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
   const [notice, setNotice] = createSignal<{ kind: "info" | "error"; text: string } | null>(null)
   const [confirmKey, setConfirmKey] = createSignal<string | null>(null)
   const [filterText, setFilterText] = createSignal("")
+  const [pendingDrawer, setPendingDrawer] = createSignal<"create" | "merge" | null>(null)
+
+  const providerLabelId = createUniqueId()
+  const watcherLabelId = createUniqueId()
 
   // Create panel state
   const [showCreate, setShowCreate] = createSignal(false)
@@ -70,9 +62,11 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
   const [createWholeWorkspace, setCreateWholeWorkspace] = createSignal(false)
   const [createPaths, setCreatePaths] = createSignal<string[]>([])
   const [customPath, setCustomPath] = createSignal("")
+  const [customPathError, setCustomPathError] = createSignal<string | undefined>(undefined)
   const [createProvider, setCreateProvider] = createSignal<IndexingProvider>("openai-compatible")
   const [createModel, setCreateModel] = createSignal("")
   const [createDimension, setCreateDimension] = createSignal("")
+  const [createDimensionError, setCreateDimensionError] = createSignal<string | undefined>(undefined)
   const [createWatcherMode, setCreateWatcherMode] = createSignal<IndexingWatcherMode>("live")
   const [createStartNow, setCreateStartNow] = createSignal(true)
   const [createTouched, setCreateTouched] = createSignal(false)
@@ -142,10 +136,43 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
       setDatabases(msg.databases)
       setTotalDiskBytes(msg.totalDiskBytes)
       setLancedbDirectory(msg.lancedbDirectory)
+      const submitted = pendingDrawer()
+      if (submitted) {
+        setPendingDrawer(null)
+        if (!msg.error) {
+          if (submitted === "create") {
+            setCreateName("")
+            setCreatePaths([])
+            setCreateWholeWorkspace(false)
+            setCustomPath("")
+            setCustomPathError(undefined)
+            setCreateDimensionError(undefined)
+            setShowCreate(false)
+          } else if (submitted === "merge") {
+            setMergeName("")
+            setMergeSelectedIds([])
+            setShowMerge(false)
+          }
+        }
+      }
       if (msg.error) setNotice({ kind: "error", text: msg.error })
       else if (msg.message) setNotice({ kind: "info", text: msg.message })
     })
     onCleanup(unsubscribe)
+  })
+
+  // Auto-reset two-step destructive confirmation after 6s or on Escape.
+  createEffect(() => {
+    if (!confirmKey()) return
+    const timer = setTimeout(() => setConfirmKey(null), 6000)
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setConfirmKey(null)
+    }
+    window.addEventListener("keydown", onKeyDown)
+    onCleanup(() => {
+      clearTimeout(timer)
+      window.removeEventListener("keydown", onKeyDown)
+    })
   })
 
   // Auto-poll while any database is actively indexing so progress bars update live.
@@ -176,11 +203,35 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
   }
 
   const addCustomCreatePath = () => {
-    const normalized = normalizeIncludePaths([customPath()])
-    if (!normalized || normalized.length === 0) return
+    const raw = customPath().trim()
+    if (!raw) {
+      setCustomPathError(undefined)
+      return
+    }
+    const normalized = normalizeIncludePaths([raw])
+    if (!normalized || normalized.length === 0) {
+      setCustomPathError('Enter a workspace-relative folder path without ".." or leading "/".')
+      return
+    }
+    setCustomPathError(undefined)
     setCreateWholeWorkspace(false)
     setCreatePaths((prev) => Array.from(new Set([...prev, ...normalized])))
     setCustomPath("")
+  }
+
+  const validateDimensionInput = (rawValue: string): number | undefined | null => {
+    const trimmed = rawValue.trim()
+    if (!trimmed) {
+      setCreateDimensionError(undefined)
+      return undefined
+    }
+    const num = Number(trimmed)
+    if (!Number.isInteger(num) || num <= 0) {
+      setCreateDimensionError("Dimension must be a positive whole number (e.g. 1024), or leave blank for Auto.")
+      return null
+    }
+    setCreateDimensionError(undefined)
+    return num
   }
 
   const handleCreateSubmit = () => {
@@ -189,8 +240,10 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
       setNotice({ kind: "error", text: "Select at least one folder or choose Whole Workspace." })
       return
     }
-    const dimNum = Number(createDimension().trim())
+    const dim = validateDimensionInput(createDimension())
+    if (dim === null) return
     setBusyId("__create__")
+    setPendingDrawer("create")
     setNotice(null)
     vscode.postMessage({
       type: "createVectorDatabase",
@@ -198,14 +251,10 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
       includePaths: paths,
       provider: createProvider(),
       model: createModel().trim() || undefined,
-      dimension: Number.isInteger(dimNum) && dimNum > 0 ? dimNum : undefined,
+      dimension: dim,
       watcherMode: createWatcherMode(),
       startNow: createStartNow(),
     })
-    setCreateName("")
-    setCreatePaths([])
-    setCreateWholeWorkspace(false)
-    setShowCreate(false)
   }
 
   const mergeValidation = createMemo(() => validateMergeSelection(databases(), mergeSelectedIds(), mergeMode()))
@@ -226,6 +275,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
       return
     }
     setBusyId("__merge__")
+    setPendingDrawer("merge")
     setNotice(null)
     vscode.postMessage({
       type: "mergeVectorDatabases",
@@ -233,9 +283,6 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
       sourceIds: mergeSelectedIds(),
       mode: mergeMode(),
     })
-    setMergeName("")
-    setMergeSelectedIds([])
-    setShowMerge(false)
   }
 
   const runAction = (id: string, action: "start" | "pause" | "rescan" | "compact" | "prune" | "clear" | "delete") => {
@@ -260,6 +307,8 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     session.setSessionIndexing(next, id)
     if (isRemoteSessionID(id)) {
       indexing.requestStatus(id)
+    } else if (next?.enabled === true) {
+      indexing.rescan(undefined, next, id)
     } else {
       indexing.requestStatus(undefined, next, id)
     }
@@ -336,7 +385,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
       <div class="globe-body">
         <Show when={notice()}>
           {(n) => (
-            <div class={`globe-banner globe-banner--${n().kind}`} role="status">
+            <div class={`globe-banner globe-banner--${n().kind}`} role={n().kind === "error" ? "alert" : "status"}>
               <span>{n().text}</span>
               <IconButton
                 icon="close"
@@ -358,8 +407,8 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
               shared automatically across tabs and collections using the same embedding model.
             </p>
             <div class="globe-field">
-              <label class="globe-label">Database Name (optional)</label>
               <TextField
+                label="Database Name (optional)"
                 value={createName()}
                 placeholder="e.g. uniStem + Shared Libs"
                 onInput={(e: InputEvent) => setCreateName((e.currentTarget as HTMLInputElement).value)}
@@ -367,37 +416,46 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
             </div>
 
             <div class="globe-field">
-              <label class="globe-label">Folders to Include</label>
+              <span class="globe-label">Folders to Include</span>
               <div class="globe-folder-list">
                 <button
                   type="button"
+                  aria-pressed={createWholeWorkspace()}
                   class={`globe-folder-chip ${createWholeWorkspace() ? "globe-folder-chip--selected" : ""}`}
                   onClick={() => {
-                    setCreateWholeWorkspace((v) => !v)
-                    if (!createWholeWorkspace()) setCreatePaths([])
+                    const next = !createWholeWorkspace()
+                    setCreateWholeWorkspace(next)
+                    if (next) setCreatePaths([])
                   }}
                 >
                   Whole Workspace (all folders)
                 </button>
-                <For each={indexing.subfolders()}>
-                  {(folder) => {
-                    const selected = () => !createWholeWorkspace() && createPaths().includes(folder)
-                    return (
-                      <button
-                        type="button"
-                        class={`globe-folder-chip ${selected() ? "globe-folder-chip--selected" : ""}`}
-                        onClick={() => toggleCreatePath(folder)}
-                      >
-                        {selected() ? "✓ " : ""}
-                        {folder}
-                      </button>
-                    )
-                  }}
-                </For>
+                <Show
+                  when={indexing.subfoldersLoaded()}
+                  fallback={<span class="globe-label">Loading workspace subfolders…</span>}
+                >
+                  <For each={indexing.subfolders()}>
+                    {(folder) => {
+                      const selected = () => !createWholeWorkspace() && createPaths().includes(folder)
+                      return (
+                        <button
+                          type="button"
+                          aria-pressed={selected()}
+                          class={`globe-folder-chip ${selected() ? "globe-folder-chip--selected" : ""}`}
+                          onClick={() => toggleCreatePath(folder)}
+                        >
+                          {selected() ? "✓ " : ""}
+                          {folder}
+                        </button>
+                      )
+                    }}
+                  </For>
+                </Show>
                 <For each={createPaths().filter((p) => !indexing.subfolders().includes(p))}>
                   {(extra) => (
                     <button
                       type="button"
+                      aria-pressed={true}
                       class="globe-folder-chip globe-folder-chip--selected"
                       onClick={() => toggleCreatePath(extra)}
                     >
@@ -408,9 +466,16 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
               </div>
               <div class="globe-custom-row">
                 <TextField
+                  label="Add custom subfolder path"
+                  hideLabel
                   value={customPath()}
+                  error={customPathError()}
+                  validationState={customPathError() ? "invalid" : "valid"}
                   placeholder="Add custom subfolder path (e.g. apps/web)"
-                  onInput={(e: InputEvent) => setCustomPath((e.currentTarget as HTMLInputElement).value)}
+                  onInput={(e: InputEvent) => {
+                    setCustomPath((e.currentTarget as HTMLInputElement).value)
+                    setCustomPathError(undefined)
+                  }}
                   onKeyDown={(e: KeyboardEvent) => {
                     if (e.key === "Enter") {
                       e.preventDefault()
@@ -426,10 +491,12 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
 
             <div class="globe-field-grid">
               <div class="globe-field">
-                <label class="globe-label">Provider</label>
+                <span id={providerLabelId} class="globe-label">
+                  Provider
+                </span>
                 <Select
-                  options={PROVIDERS}
-                  current={PROVIDERS.find((p) => p.value === createProvider())}
+                  options={INDEXING_PROVIDERS}
+                  current={INDEXING_PROVIDERS.find((p) => p.value === createProvider())}
                   value={(item) => item.value}
                   label={(item) => item.label}
                   onSelect={(item) => {
@@ -439,13 +506,15 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                   }}
                   variant="secondary"
                   size="small"
+                  triggerProps={{ "aria-labelledby": providerLabelId }}
                 />
               </div>
               <div class="globe-field">
-                <label class="globe-label">Embedding Model</label>
                 <TextField
+                  label="Embedding Model"
                   value={createModel()}
-                  placeholder="e.g. Qwen/Qwen3-Embedding-8B"
+                  placeholder="e.g. qwen/qwen3-embedding-8b"
+                  description="Model IDs are case-sensitive in DB store hashes; match your provider or proxy ID exactly."
                   onInput={(e: InputEvent) => {
                     setCreateTouched(true)
                     setCreateModel((e.currentTarget as HTMLInputElement).value)
@@ -453,18 +522,24 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                 />
               </div>
               <div class="globe-field">
-                <label class="globe-label">Dimension (optional)</label>
                 <TextField
+                  label="Dimension (optional)"
                   value={createDimension()}
+                  error={createDimensionError()}
+                  validationState={createDimensionError() ? "invalid" : "valid"}
                   placeholder="Auto (e.g. 1024)"
                   onInput={(e: InputEvent) => {
+                    const nextVal = (e.currentTarget as HTMLInputElement).value
                     setCreateTouched(true)
-                    setCreateDimension((e.currentTarget as HTMLInputElement).value)
+                    setCreateDimension(nextVal)
+                    validateDimensionInput(nextVal)
                   }}
                 />
               </div>
               <div class="globe-field">
-                <label class="globe-label">Watcher Mode</label>
+                <span id={watcherLabelId} class="globe-label">
+                  Watcher Mode
+                </span>
                 <Select
                   options={WATCHER_MODES}
                   current={WATCHER_MODES.find((w) => w.value === createWatcherMode())}
@@ -477,6 +552,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                   }}
                   variant="secondary"
                   size="small"
+                  triggerProps={{ "aria-labelledby": watcherLabelId }}
                 />
               </div>
             </div>
@@ -512,10 +588,10 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                 <Button
                   size="small"
                   variant="primary"
-                  disabled={busyId() === "__create__"}
+                  disabled={busyId() === "__create__" || Boolean(createDimensionError())}
                   onClick={handleCreateSubmit}
                 >
-                  Create Database
+                  {busyId() === "__create__" ? "Creating…" : "Create Database"}
                 </Button>
               </div>
             </div>
@@ -531,8 +607,8 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
               database intact and usable on its own.
             </p>
             <div class="globe-field">
-              <label class="globe-label">Merged Database Name</label>
               <TextField
+                label="Merged Database Name"
                 value={mergeName()}
                 placeholder="e.g. Frontend + Backend Combined"
                 onInput={(e: InputEvent) => setMergeName((e.currentTarget as HTMLInputElement).value)}
@@ -540,10 +616,11 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
             </div>
 
             <div class="globe-field">
-              <label class="globe-label">Merge Mode</label>
+              <span class="globe-label">Merge Mode</span>
               <div class="globe-mode-grid">
                 <button
                   type="button"
+                  aria-pressed={mergeMode() === "virtual"}
                   class={`globe-mode-option ${mergeMode() === "virtual" ? "globe-mode-option--active" : ""}`}
                   onClick={() => setMergeMode("virtual")}
                 >
@@ -554,6 +631,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                 </button>
                 <button
                   type="button"
+                  aria-pressed={mergeMode() === "physical"}
                   class={`globe-mode-option ${mergeMode() === "physical" ? "globe-mode-option--active" : ""}`}
                   onClick={() => setMergeMode("physical")}
                 >
@@ -566,7 +644,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
             </div>
 
             <div class="globe-field">
-              <label class="globe-label">Select Databases to Merge ({mergeSelectedIds().length} selected)</label>
+              <span class="globe-label">Select Databases to Merge ({mergeSelectedIds().length} selected)</span>
               <div class="globe-folder-list">
                 <For each={databases()}>
                   {(db) => {
@@ -574,6 +652,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                     return (
                       <button
                         type="button"
+                        aria-pressed={checked()}
                         class={`globe-folder-chip ${checked() ? "globe-folder-chip--selected" : ""}`}
                         onClick={() => toggleMergeSource(db.id)}
                       >
@@ -587,7 +666,9 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
             </div>
 
             <Show when={!mergeValidation().ok && mergeSelectedIds().length > 0}>
-              <div class="globe-banner globe-banner--error">{mergeValidation().reason}</div>
+              <div class="globe-banner globe-banner--error" role="alert">
+                {mergeValidation().reason}
+              </div>
             </Show>
 
             <div style={{ display: "flex", "justify-content": "flex-end", gap: "6px" }}>
@@ -609,6 +690,8 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
         {/* Filter bar */}
         <Show when={databases().length > 3}>
           <TextField
+            label="Filter vector databases"
+            hideLabel
             value={filterText()}
             placeholder="Filter databases by name, folder, or model…"
             onInput={(e: InputEvent) => setFilterText((e.currentTarget as HTMLInputElement).value)}
@@ -623,10 +706,22 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
           <Show
             when={filteredDatabases().length > 0}
             fallback={
-              <div class="globe-empty">
-                No vector databases found yet. Click <strong>+ Create DB</strong> above to create a single-folder,
-                multi-folder, or whole-workspace index.
-              </div>
+              <Show
+                when={databases().length > 0 && filterText().trim().length > 0}
+                fallback={
+                  <div class="globe-empty">
+                    No vector databases found yet. Click <strong>+ Create DB</strong> above to create a single-folder,
+                    multi-folder, or whole-workspace index.
+                  </div>
+                }
+              >
+                <div class="globe-empty globe-empty--filter">
+                  <span>No vector databases match "{filterText().trim()}".</span>
+                  <Button size="small" variant="secondary" onClick={() => setFilterText("")}>
+                    Clear filter
+                  </Button>
+                </div>
+              </Show>
             }
           >
             <div class="globe-card-list">
@@ -675,7 +770,14 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                       </div>
 
                       <Show when={db.status.state === "In Progress" && db.status.totalFiles > 0}>
-                        <div class="globe-progress">
+                        <div
+                          class="globe-progress"
+                          role="progressbar"
+                          aria-label={`Indexing progress for ${db.name}`}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={Math.min(100, Math.max(0, Math.round(db.status.percent)))}
+                        >
                           <div
                             class="globe-progress-bar"
                             style={{ width: `${Math.min(100, Math.max(0, db.status.percent))}%` }}
@@ -756,16 +858,23 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                           <Button
                             size="small"
                             variant="ghost"
+                            class={clearConfirming() ? "globe-btn-danger" : undefined}
                             disabled={busy() || db.diskBytes === 0}
                             onClick={() => runAction(db.id, "clear")}
                           >
                             {clearConfirming() ? "Confirm Clear?" : "Clear"}
                           </Button>
+                          <Show when={clearConfirming()}>
+                            <Button size="small" variant="ghost" onClick={() => setConfirmKey(null)}>
+                              Cancel
+                            </Button>
+                          </Show>
                         </Show>
 
                         <Button
                           size="small"
                           variant="ghost"
+                          class={deleteConfirming() ? "globe-btn-danger" : undefined}
                           disabled={busy()}
                           onClick={() => runAction(db.id, "delete")}
                         >
@@ -775,6 +884,11 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                               : "Confirm Delete?"
                             : "Delete"}
                         </Button>
+                        <Show when={deleteConfirming()}>
+                          <Button size="small" variant="ghost" onClick={() => setConfirmKey(null)}>
+                            Cancel
+                          </Button>
+                        </Show>
                       </div>
                     </div>
                   )

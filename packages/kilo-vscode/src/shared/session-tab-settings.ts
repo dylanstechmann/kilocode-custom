@@ -1,75 +1,26 @@
 import type { KiloClient, Session } from "@kilocode/sdk/v2/client"
+import {
+  SESSION_TAB_SETTINGS_METADATA_KEY,
+  cloneSafe,
+  isPlainRecord,
+  sanitizeSessionTabConfigObject,
+} from "@opencode-ai/core/kilocode/session-tab-config"
 
-export const SESSION_TAB_SETTINGS_METADATA_KEY = "kilo.tab_settings"
+export { SESSION_TAB_SETTINGS_METADATA_KEY }
 
 export interface SessionTabSettings {
   config?: Record<string, unknown>
   settings?: Record<string, unknown>
 }
 
-const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"])
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-function cloneSafe(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(cloneSafe)
-  if (!isRecord(value)) return value
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(value)) {
-    if (FORBIDDEN_KEYS.has(k) || v === undefined) continue
-    out[k] = cloneSafe(v)
-  }
-  return out
-}
-
-function sanitizeProviderOverride(raw: unknown): Record<string, unknown> | undefined {
-  if (!isRecord(raw) || !isRecord(raw.openrouter)) return undefined
-  const opts = raw.openrouter.options
-  if (!isRecord(opts) || !("provider" in opts)) return undefined
-  const routing = opts.provider
-  if (routing !== null && !isRecord(routing)) return undefined
-  return {
-    openrouter: {
-      options: {
-        provider: routing === null ? null : cloneSafe(routing),
-      },
-    },
-  }
-}
-
-function sanitizeMcpOverride(raw: unknown): Record<string, unknown> | undefined {
-  if (!isRecord(raw)) return undefined
-  const out: Record<string, unknown> = {}
-  for (const [name, entry] of Object.entries(raw)) {
-    if (FORBIDDEN_KEYS.has(name) || !isRecord(entry)) continue
-    if (typeof entry.enabled === "boolean") {
-      out[name] = { enabled: entry.enabled }
-    }
-  }
-  return Object.keys(out).length > 0 ? out : undefined
-}
-
 export function parseSessionTabSettings(value: unknown): SessionTabSettings | null {
-  if (!isRecord(value)) return null
+  if (!isPlainRecord(value)) return null
   const result: SessionTabSettings = {}
-  if (isRecord(value.config)) {
-    const cleaned = cloneSafe(value.config) as Record<string, unknown>
-    delete cleaned.indexing
-    if ("provider" in cleaned) {
-      const sanitized = sanitizeProviderOverride(cleaned.provider)
-      if (sanitized) cleaned.provider = sanitized
-      else delete cleaned.provider
-    }
-    if ("mcp" in cleaned) {
-      const sanitized = sanitizeMcpOverride(cleaned.mcp)
-      if (sanitized) cleaned.mcp = sanitized
-      else delete cleaned.mcp
-    }
-    if (Object.keys(cleaned).length > 0) result.config = cleaned
+  if (isPlainRecord(value.config)) {
+    const sanitized = sanitizeSessionTabConfigObject(value.config)
+    if (sanitized) result.config = sanitized
   }
-  if (isRecord(value.settings)) {
+  if (isPlainRecord(value.settings)) {
     const cleaned = cloneSafe(value.settings) as Record<string, unknown>
     if (Object.keys(cleaned).length > 0) result.settings = cleaned
   }

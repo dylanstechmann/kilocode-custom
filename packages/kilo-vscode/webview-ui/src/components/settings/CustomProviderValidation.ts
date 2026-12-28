@@ -41,6 +41,8 @@ type ValidateArgs = {
   existingProviderIDs: Set<string>
   /** Preserved env vars from the existing provider config (edit mode only) */
   existingEnv?: string[]
+  /** True once the user explicitly modified the API key / env field */
+  apiTouched?: boolean
 }
 
 type ValidateResult = {
@@ -197,8 +199,8 @@ export function validateCustomProvider(input: ValidateArgs): ValidateResult {
   const apiKey = input.form.apiKey.trim()
 
   const rawEnv = apiKey.match(/^\{env:([^}]+)\}$/)?.[1]?.trim()
-  // When editing and apiKey is empty, preserve existing env from the original config
-  const savedEnv = input.editing && !apiKey ? input.existingEnv : undefined
+  // When editing and the user has NOT touched the API key field, preserve existing env from the original config
+  const savedEnv = input.editing && !apiKey && !input.apiTouched ? input.existingEnv : undefined
   const key = apiKey && !rawEnv ? apiKey : undefined
 
   const { idErr, existsErr } = checkProviderID(

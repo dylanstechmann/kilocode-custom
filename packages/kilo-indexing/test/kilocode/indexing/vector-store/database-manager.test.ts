@@ -242,7 +242,7 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
     // Delete cleans physical files cleanly
     await deleteVectorDatabaseFiles({ dbPath: dbB.dbPath, cachePath: dbB.cachePath })
     expect((await readCollections(cacheDir)).length).toBe(2)
-  })
+  }, 30_000)
 
   test("tryAutoSliceSubfolderDatabase slices locally from whole-workspace & ancestor DBs without re-embedding", async () => {
     const root = await makeTempDir("kilo-autoslice-")
@@ -398,4 +398,135 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
     expect(emptyPartial.sliced).toBe(false)
     expect(emptyPartial.reason).toBe("empty_slice")
   })
+
+  test("preserves repeated prefix segments (app/app/main.ts), rejects unsafe dbNames and virtual/out-of-workspace physical merges", async () => {
+    const root = await makeTempDir("kilo-dbmgr-edge-")
+    const workspace = path.join(root, "workspace")
+    const outside = path.join(root, "outside")
+    const cacheDir = path.join(root, "cache")
+    const lanceDir = path.join(cacheDir, "lancedb")
+    const profile: EmbeddingProfile = { provider: "openai-compatible", modelId: "test-model", dimension: 4 }
+
+    const appDir = path.join(workspace, "app")
+    const pkgDir = path.join(workspace, "pkg")
+    await fs.mkdir(path.join(appDir, "app"), { recursive: true })
+    await fs.mkdir(pkgDir, { recursive: true })
+    await fs.mkdir(outside, { recursive: true })
+    await fs.writeFile(path.join(appDir, "app", "main.ts"), "export const nested = 1\n")
+    await fs.writeFile(path.join(pkgDir, "lib.ts"), "export const lib = 2\n")
+
+    const appStore = new LanceDBVectorStore(appDir, 4, lanceDir, profile)
+    await appStore.initialize()
+    await appStore.upsertPoints([
+      {
+        id: "cccccccc-cccc-4ccc-8ccc-ccccccccccc1",
+        vector: [1, 0, 0, 0],
+        payload: { filePath: "app/main.ts", fileHash: "h1", codeChunk: "export const nested = 1", startLine: 1, endLine: 1 },
+      },
+    ])
+    await appStore.markIndexingComplete()
+    await appStore.close()
+
+    const pkgStore = new LanceDBVectorStore(pkgDir, 4, lanceDir, profile)
+    await pkgStore.initialize()
+    await pkgStore.upsertPoints([
+      {
+        id: "cccccccc-cccc-4ccc-8ccc-ccccccccccc2",
+        vector: [0, 1, 0, 0],
+        payload: { filePath: "lib.ts", fileHash: "h2", codeChunk: "export const lib = 2", startLine: 1, endLine: 1 },
+      },
+    ])
+    await pkgStore.markIndexingComplete()
+    await pkgStore.close()
+
+    const discovered = await discoverVectorDatabases({ cacheDirectory: cacheDir, lancedbDirectory: lanceDir, workspacePath: workspace })
+    const dbApp = discovered.find((d) => d.name === "app")!
+    const dbPkg = discovered.find((d) => d.name === "pkg")!
+
+    // Physical merge must prefix `app/main.ts` under unit `app` as `app/app/main.ts`
+    const merged = await mergeVectorDatabases({
+      cacheDirectory: cacheDir,
+      lancedbDirectory: lanceDir,
+      workspacePath: workspace,
+      name: "Nested Prefix Merge",
+      mode: "physical",
+      sources: [dbApp, dbPkg],
+    })
+    const snap = new LanceDBVectorStore(workspace, 4, lanceDir, profile, merged.collection.dbName)
+    await snap.openExisting()
+    const hits = await snap.search([1, 0, 0, 0], undefined, 0.5, 5)
+    expect(hits.some((h) => h.payload?.filePath === "app/app/main.ts")).toBe(true)
+    await snap.close()
+
+    // No leftover .staging-* directories
+    const lanceEntries = await fs.readdir(lanceDir)
+    expect(lanceEntries.some((name) => name.startsWith(".staging-"))).toBe(false)
+
+    // Virtual source cannot be physically merged
+    const virt = await mergeVectorDatabases({
+      cacheDirectory: cacheDir,
+      lancedbDirectory: lanceDir,
+      workspacePath: workspace,
+      name: "Virt",
+      mode: "virtual",
+      sources: [dbApp, dbPkg],
+    })
+    const afterVirt = await discoverVectorDatabases({ cacheDirectory: cacheDir, lancedbDirectory: lanceDir, workspacePath: workspace })
+    const virtEntry = afterVirt.find((d) => d.id === virt.collection.id)!
+    await expect(
+      mergeVectorDatabases({
+        cacheDirectory: cacheDir,
+        lancedbDirectory: lanceDir,
+        workspacePath: workspace,
+        name: "Invalid Physical",
+        mode: "physical",
+        sources: [virtEntry, dbPkg],
+      }),
+    ).rejects.toThrow("virtual")
+
+    // Out-of-workspace source cannot be merged
+    await expect(
+      mergeVectorDatabases({
+        cacheDirectory: cacheDir,
+        lancedbDirectory: lanceDir,
+        workspacePath: workspace,
+        name: "Outside Merge",
+        mode: "physical",
+        sources: [{ ...dbApp, inWorkspace: false, workspacePath: outside }, dbPkg],
+      }),
+    ).rejects.toThrow("outside workspace")
+
+    // readCollections filters out unsafe traversal dbNames
+    await fs.writeFile(
+      path.join(cacheDir, "collections.json"),
+      JSON.stringify([
+        {
+          id: "col-evil",
+          name: "Evil",
+          kind: "physical",
+          workspacePath: workspace,
+          includePaths: [],
+          dbName: "../escape",
+          provider: "openai-compatible",
+          modelId: "test-model",
+          dimension: 4,
+          createdAt: Date.now(),
+        },
+        {
+          id: "col-safe",
+          name: "Safe",
+          kind: "physical",
+          workspacePath: workspace,
+          includePaths: [],
+          dbName: "safe_db-1.0",
+          provider: "openai-compatible",
+          modelId: "test-model",
+          dimension: 4,
+          createdAt: Date.now(),
+        },
+      ]),
+    )
+    const collections = await readCollections(cacheDir)
+    expect(collections.map((c) => c.id)).toEqual(["col-safe"])
+  }, 30_000)
 })

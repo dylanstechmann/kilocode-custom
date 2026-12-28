@@ -9,7 +9,7 @@ type MarkedInstance = {
   ctx: InstanceContext
   store: InstanceStore.Interface
   bridge: EffectBridge.Shape
-  reason?: DisposeReason
+  reason?: DisposeReason // kilocode_change
 }
 
 // Disposal is requested by an endpoint handler, but must run from the outer
@@ -17,6 +17,7 @@ type MarkedInstance = {
 // object is the stable handoff key between those two phases.
 const disposeAfterResponse = new WeakMap<object, MarkedInstance>()
 
+// kilocode_change start
 const mark = (ctx: InstanceContext, reason?: DisposeReason) =>
   Effect.gen(function* () {
     return { ctx, store: yield* InstanceStore.Service, bridge: yield* EffectBridge.make(), reason }
@@ -25,6 +26,7 @@ const mark = (ctx: InstanceContext, reason?: DisposeReason) =>
 export const markInstanceForDisposal = (ctx: InstanceContext, reason?: DisposeReason) =>
   Effect.gen(function* () {
     const marked = yield* mark(ctx, reason)
+    // kilocode_change end
     return yield* HttpEffect.appendPreResponseHandler((request, response) =>
       Effect.sync(() => {
         // The response is sent before disposeMiddleware performs the teardown.
@@ -49,7 +51,7 @@ export const disposeMiddleware: HttpMiddleware.HttpMiddleware = (effect) =>
     const marked = disposeAfterResponse.get(request.source)
     if (!marked) return response
     disposeAfterResponse.delete(request.source)
-    yield* Effect.uninterruptible(marked.bridge.run(marked.store.dispose(marked.ctx, marked.reason))).pipe(
+    yield* Effect.uninterruptible(marked.bridge.run(marked.store.dispose(marked.ctx, marked.reason))).pipe( // kilocode_change
       Effect.catchCause((cause) => Effect.logWarning("instance disposal failed", { cause })),
     )
     return response

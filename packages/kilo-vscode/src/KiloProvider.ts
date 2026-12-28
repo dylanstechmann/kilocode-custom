@@ -94,6 +94,7 @@ import { sessionIndexing, updateSessionIndexing, type SessionIndexingOverride } 
 import { listWorkspaceSubfolders } from "./kilo-provider/workspace-subfolders"
 import { updateSubagentModel, type SubagentModelSelection } from "./shared/subagent-model"
 import { updateSessionTabSettings, type SessionTabSettings } from "./shared/session-tab-settings"
+import { inspectGlobalSetting } from "./shared/machine-setting"
 import { handleFileSearch, type SearchRoot } from "./kilo-provider/file-search"
 import { handleSessionSearch } from "./kilo-provider/session-search"
 import { handleFilePicker } from "./kilo-provider/file-picker"
@@ -713,6 +714,12 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
   private scopedIndexingRefreshTimer?: ReturnType<typeof setTimeout>
   private scopedIndexingRefreshSessionID?: string
   private activeDraftIndexing = new Map<string, SessionIndexingOverride>()
+  private vectorDbRequestSeq = 0
+  private vectorDbPollInFlight: Promise<void> | null = null
+  private lastVectorDbMeta: { workspacePath: string; lancedbDirectory: string } = {
+    workspacePath: "",
+    lancedbDirectory: "",
+  }
   private draftIndexingRefreshTimer?: ReturnType<typeof setTimeout>
   private defaultIndexingRefreshTimer?: ReturnType<typeof setTimeout>
   private slimEditMetadata = true
@@ -3270,6 +3277,26 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     this.postMessage({ type: "workspaceSubfoldersLoaded", folders, root })
   }
 
+  private async parseIndexingHttpError(res: Response, fallback: string): Promise<string> {
+    try {
+      const text = (await res.text()).trim()
+      if (!text) return `${fallback} (HTTP ${res.status})`
+      try {
+        const parsed = JSON.parse(text) as { message?: unknown; error?: unknown; data?: { message?: unknown } }
+        const msg =
+          (typeof parsed?.message === "string" && parsed.message.trim()) ||
+          (typeof parsed?.error === "string" && parsed.error.trim()) ||
+          (typeof parsed?.data?.message === "string" && parsed.data.message.trim())
+        if (msg) return msg
+      } catch {
+        // non-JSON response body
+      }
+      return text.slice(0, 300)
+    } catch {
+      return `${fallback} (HTTP ${res.status})`
+    }
+  }
+
   private async handleRescanSessionIndexing(
     sessionID?: string,
     indexingOverride?: SessionIndexingOverride | null,
@@ -3293,8 +3320,9 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           Authorization: `Basic ${auth}`,
           "x-kilo-directory": encodeURIComponent(root),
         },
+        signal: AbortSignal.timeout(30_000),
       })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (!res.ok) throw new Error(await this.parseIndexingHttpError(res, "Failed to rescan index"))
       const status = (await res.json()) as IndexingStatus
       const targetKey = draftKey ?? sid
       const message = { type: "indexingStatusLoaded", status, ...(targetKey ? { sessionID: targetKey } : {}) }
@@ -3312,6 +3340,14 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         await this.handleListWorkspaceSubfolders(message.sessionID as string | null | undefined)
         return true
       case "rescanSessionIndexing":
+        if (message.draftKey) {
+          const override = message.indexingOverride as SessionIndexingOverride | null | undefined
+          if (override?.enabled === true) {
+            this.activeDraftIndexing.set(String(message.draftKey), override)
+          } else {
+            this.activeDraftIndexing.delete(String(message.draftKey))
+          }
+        }
         await this.handleRescanSessionIndexing(
           message.sessionID as string | undefined,
           message.indexingOverride as SessionIndexingOverride | null | undefined,
@@ -3362,55 +3398,102 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     return { baseUrl: config.baseUrl, auth, root }
   }
 
+  private postVectorDatabaseMutationResult(
+    root: string,
+    result: { ok: boolean; message: string; databases?: unknown[] },
+  ): boolean {
+    if (!Array.isArray(result.databases)) return false
+    const totalDiskBytes = result.databases.reduce<number>((sum, item) => {
+      const rec = item as { kind?: unknown; diskBytes?: unknown }
+      if (rec?.kind === "virtual") return sum
+      return sum + (typeof rec?.diskBytes === "number" && Number.isFinite(rec.diskBytes) ? rec.diskBytes : 0)
+    }, 0)
+    this.vectorDbRequestSeq += 1
+    this.postMessage({
+      type: "vectorDatabasesLoaded",
+      workspacePath: this.lastVectorDbMeta.workspacePath || root,
+      lancedbDirectory: this.lastVectorDbMeta.lancedbDirectory,
+      totalDiskBytes,
+      databases: result.databases,
+      ...(result.ok ? { message: result.message } : { error: result.message }),
+    })
+    return true
+  }
+
+  private postVectorDatabaseNotConnected(error: string): void {
+    this.postMessage({
+      type: "vectorDatabasesLoaded",
+      workspacePath: this.lastVectorDbMeta.workspacePath,
+      lancedbDirectory: this.lastVectorDbMeta.lancedbDirectory,
+      totalDiskBytes: 0,
+      databases: [],
+      error,
+    })
+  }
+
   private async handleRequestVectorDatabases(notice?: { message?: string; error?: string }): Promise<void> {
-    const target = await this.resolveVectorDbRoot()
-    if (!target) {
-      this.postMessage({
-        type: "vectorDatabasesLoaded",
-        workspacePath: "",
-        lancedbDirectory: "",
-        totalDiskBytes: 0,
-        databases: [],
-        error: notice?.error ?? "Server is not connected yet.",
-      })
-      return
+    if (!notice && this.vectorDbPollInFlight) {
+      return this.vectorDbPollInFlight
     }
-    try {
-      const res = await fetch(`${target.baseUrl}/indexing/databases`, {
-        method: "GET",
-        headers: {
-          Authorization: `Basic ${target.auth}`,
-          "x-kilo-directory": encodeURIComponent(target.root),
-        },
-      })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = (await res.json()) as {
-        workspacePath: string
-        lancedbDirectory: string
-        totalDiskBytes: number
-        databases: unknown[]
+    const run = (async () => {
+      const target = await this.resolveVectorDbRoot()
+      if (!target) {
+        this.postVectorDatabaseNotConnected(notice?.error ?? "Server is not connected yet.")
+        return
       }
-      this.postMessage({
-        type: "vectorDatabasesLoaded",
-        workspacePath: data.workspacePath,
-        lancedbDirectory: data.lancedbDirectory,
-        totalDiskBytes: data.totalDiskBytes,
-        databases: data.databases,
-        ...(notice?.message ? { message: notice.message } : {}),
-        ...(notice?.error ? { error: notice.error } : {}),
+      const seq = ++this.vectorDbRequestSeq
+      try {
+        const res = await fetch(`${target.baseUrl}/indexing/databases`, {
+          method: "GET",
+          headers: {
+            Authorization: `Basic ${target.auth}`,
+            "x-kilo-directory": encodeURIComponent(target.root),
+          },
+          signal: AbortSignal.timeout(15_000),
+        })
+        if (!res.ok) throw new Error(await this.parseIndexingHttpError(res, "Failed to load vector databases"))
+        const data = (await res.json()) as {
+          workspacePath: string
+          lancedbDirectory: string
+          totalDiskBytes: number
+          databases: unknown[]
+        }
+        if (seq !== this.vectorDbRequestSeq) return
+        this.lastVectorDbMeta = {
+          workspacePath: data.workspacePath || target.root,
+          lancedbDirectory: data.lancedbDirectory || "",
+        }
+        this.postMessage({
+          type: "vectorDatabasesLoaded",
+          workspacePath: data.workspacePath,
+          lancedbDirectory: data.lancedbDirectory,
+          totalDiskBytes: data.totalDiskBytes,
+          databases: data.databases,
+          ...(notice?.message ? { message: notice.message } : {}),
+          ...(notice?.error ? { error: notice.error } : {}),
+        })
+      } catch (error) {
+        if (seq !== this.vectorDbRequestSeq) return
+        const msg = getErrorMessage(error) || "Failed to load vector databases"
+        console.error("[Kilo New] KiloProvider: Failed to load vector databases:", error)
+        this.postMessage({
+          type: "vectorDatabasesLoaded",
+          workspacePath: target.root,
+          lancedbDirectory: this.lastVectorDbMeta.lancedbDirectory,
+          totalDiskBytes: 0,
+          databases: [],
+          error: notice?.error ?? msg,
+        })
+      }
+    })()
+
+    if (!notice) {
+      this.vectorDbPollInFlight = run.finally(() => {
+        if (this.vectorDbPollInFlight === run) this.vectorDbPollInFlight = null
       })
-    } catch (error) {
-      const msg = getErrorMessage(error) || "Failed to load vector databases"
-      console.error("[Kilo New] KiloProvider: Failed to load vector databases:", error)
-      this.postMessage({
-        type: "vectorDatabasesLoaded",
-        workspacePath: target.root,
-        lancedbDirectory: "",
-        totalDiskBytes: 0,
-        databases: [],
-        error: msg,
-      })
+      return this.vectorDbPollInFlight
     }
+    return run
   }
 
   private async handleCreateVectorDatabase(message: {
@@ -3423,7 +3506,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     startNow?: boolean
   }): Promise<void> {
     const target = await this.resolveVectorDbRoot()
-    if (!target) return
+    if (!target) {
+      this.postVectorDatabaseNotConnected("Server is not connected yet.")
+      return
+    }
     try {
       const res = await fetch(`${target.baseUrl}/indexing/databases`, {
         method: "POST",
@@ -3441,10 +3527,13 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           ...(message.watcherMode ? { watcherMode: message.watcherMode } : {}),
           ...(message.startNow !== undefined ? { startNow: message.startNow } : {}),
         }),
+        signal: AbortSignal.timeout(60_000),
       })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const result = (await res.json()) as { ok: boolean; message: string }
-      await this.handleRequestVectorDatabases(result.ok ? { message: result.message } : { error: result.message })
+      if (!res.ok) throw new Error(await this.parseIndexingHttpError(res, "Failed to create vector database"))
+      const result = (await res.json()) as { ok: boolean; message: string; databases?: unknown[] }
+      if (!this.postVectorDatabaseMutationResult(target.root, result)) {
+        await this.handleRequestVectorDatabases(result.ok ? { message: result.message } : { error: result.message })
+      }
     } catch (error) {
       await this.handleRequestVectorDatabases({ error: getErrorMessage(error) || "Failed to create vector database" })
     }
@@ -3452,7 +3541,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
 
   private async handleVectorDatabaseAction(id: string, action: string): Promise<void> {
     const target = await this.resolveVectorDbRoot()
-    if (!target) return
+    if (!target) {
+      this.postVectorDatabaseNotConnected("Server is not connected yet.")
+      return
+    }
     try {
       const res = await fetch(`${target.baseUrl}/indexing/databases/action`, {
         method: "POST",
@@ -3462,10 +3554,13 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ id, action }),
+        signal: AbortSignal.timeout(60_000),
       })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const result = (await res.json()) as { ok: boolean; message: string }
-      await this.handleRequestVectorDatabases(result.ok ? { message: result.message } : { error: result.message })
+      if (!res.ok) throw new Error(await this.parseIndexingHttpError(res, `Failed to ${action} database`))
+      const result = (await res.json()) as { ok: boolean; message: string; databases?: unknown[] }
+      if (!this.postVectorDatabaseMutationResult(target.root, result)) {
+        await this.handleRequestVectorDatabases(result.ok ? { message: result.message } : { error: result.message })
+      }
     } catch (error) {
       await this.handleRequestVectorDatabases({ error: getErrorMessage(error) || `Failed to ${action} database` })
     }
@@ -3477,7 +3572,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     mode: "virtual" | "physical",
   ): Promise<void> {
     const target = await this.resolveVectorDbRoot()
-    if (!target) return
+    if (!target) {
+      this.postVectorDatabaseNotConnected("Server is not connected yet.")
+      return
+    }
     try {
       const res = await fetch(`${target.baseUrl}/indexing/databases/merge`, {
         method: "POST",
@@ -3487,10 +3585,13 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ name, sourceIds, mode }),
+        signal: AbortSignal.timeout(120_000),
       })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const result = (await res.json()) as { ok: boolean; message: string }
-      await this.handleRequestVectorDatabases(result.ok ? { message: result.message } : { error: result.message })
+      if (!res.ok) throw new Error(await this.parseIndexingHttpError(res, "Failed to merge vector databases"))
+      const result = (await res.json()) as { ok: boolean; message: string; databases?: unknown[] }
+      if (!this.postVectorDatabaseMutationResult(target.root, result)) {
+        await this.handleRequestVectorDatabases(result.ok ? { message: result.message } : { error: result.message })
+      }
     } catch (error) {
       await this.handleRequestVectorDatabases({ error: getErrorMessage(error) || "Failed to merge vector databases" })
     }
@@ -5331,7 +5432,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
   }
 
   private claudeMigrationSetting(): boolean {
-    return vscode.workspace.getConfiguration("kilo-code.new.experimental").get<boolean>("claudeMigration", false)
+    return inspectGlobalSetting<boolean>("kilo-code.new.experimental", "claudeMigration", false) === true
   }
   private conversationPromptHistorySetting(): boolean {
     return vscode.workspace
@@ -5664,6 +5765,25 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     this.costs.removeMessageCost(id)
   }
 
+  private async applySessionDispatchOverrides(input: {
+    sid: string
+    dir: string
+    draftID?: string
+    tabSettings?: SessionTabSettings | null
+    subagentModel?: SubagentModelSelection | null
+    indexingOverride?: SessionIndexingOverride | null
+  }): Promise<void> {
+    if (input.draftID) this.activeDraftIndexing.delete(input.draftID)
+    if (input.tabSettings !== undefined) await this.applySessionTabSettings(input.sid, input.dir, input.tabSettings)
+    if (input.subagentModel !== undefined) await this.applySubagentModel(input.sid, input.dir, input.subagentModel)
+    if (input.indexingOverride !== undefined) {
+      await this.applySessionIndexing(input.sid, input.dir, input.indexingOverride)
+      if (input.indexingOverride?.enabled === true) {
+        void this.fetchAndSendIndexingStatus(undefined, undefined, input.sid)
+      }
+    }
+  }
+
   private async handleSendMessage(
     text: string,
     messageID?: string,
@@ -5708,15 +5828,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       if (sandbox) await sandbox
       const sid = resolved.sid
       const dir = resolved.dir
-      if (draftID) this.activeDraftIndexing.delete(draftID)
-      if (tabSettings !== undefined) await this.applySessionTabSettings(sid, dir, tabSettings)
-      if (subagentModel !== undefined) await this.applySubagentModel(sid, dir, subagentModel)
-      if (indexingOverride !== undefined) {
-        await this.applySessionIndexing(sid, dir, indexingOverride)
-        if (indexingOverride?.enabled === true) {
-          void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
-        }
-      }
+      await this.applySessionDispatchOverrides({ sid, dir, draftID, tabSettings, subagentModel, indexingOverride })
 
       const parts: Array<TextPartInput | FilePartInput> = []
       if (files) {
@@ -5821,15 +5933,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       if (sandbox && !stopping) await sandbox
       const sid = resolved.sid
       const dir = resolved.dir
-      if (draftID) this.activeDraftIndexing.delete(draftID)
-      if (tabSettings !== undefined) await this.applySessionTabSettings(sid, dir, tabSettings)
-      if (subagentModel !== undefined) await this.applySubagentModel(sid, dir, subagentModel)
-      if (indexingOverride !== undefined) {
-        await this.applySessionIndexing(sid, dir, indexingOverride)
-        if (indexingOverride?.enabled === true) {
-          void this.fetchAndSendIndexingStatus(undefined, undefined, sid)
-        }
-      }
+      await this.applySessionDispatchOverrides({ sid, dir, draftID, tabSettings, subagentModel, indexingOverride })
 
       if (messageID) {
         this.connectionService.recordMessageSessionId(messageID, sid)
@@ -6783,13 +6887,12 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
    * Read the current browser automation settings and push them to the webview.
    */
   private sendBrowserSettings(): void {
-    const config = vscode.workspace.getConfiguration("kilo-code.new.browserAutomation")
     this.postMessage({
       type: "browserSettingsLoaded",
       settings: {
-        enabled: config.get<boolean>("enabled", false),
-        useSystemChrome: config.get<boolean>("useSystemChrome", true),
-        headless: config.get<boolean>("headless", false),
+        enabled: inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "enabled", false) === true,
+        useSystemChrome: inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "useSystemChrome", true) === true,
+        headless: inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "headless", false) === true,
       },
     })
   }
@@ -6798,10 +6901,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
    * Read the current Claude Code compatibility setting and push it to the webview.
    */
   private sendClaudeCompatSetting(): void {
-    const enabled = vscode.workspace.getConfiguration("kilo-code.new").get<boolean>("claudeCodeCompat", false)
+    const enabled = inspectGlobalSetting<boolean>("kilo-code.new", "claudeCodeCompat", false) === true
     this.postMessage({
       type: "claudeCompatSettingLoaded",
-      enabled: enabled ?? false,
+      enabled,
     })
   }
 

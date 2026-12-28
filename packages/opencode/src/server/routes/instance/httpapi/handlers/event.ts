@@ -2,9 +2,10 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { GlobalBus, type GlobalEvent } from "@/bus/global"
 import { EventV2 } from "@opencode-ai/core/event"
+import { disconnect } from "@/kilocode/server/sse" // kilocode_change
 import { Effect, Queue } from "effect"
 import * as Stream from "effect/Stream"
-import { HttpServerResponse } from "effect/unstable/http"
+import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http" // kilocode_change - raw request needed for SSE disconnect interruption
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import * as Sse from "effect/unstable/encoding/Sse"
 import { EventApi } from "../groups/event"
@@ -22,7 +23,7 @@ function eventID() {
   return EventV2.ID.create()
 }
 
-function eventResponse(events: EventV2.Interface) {
+function eventResponse(events: EventV2.Interface, request: HttpServerRequest.HttpServerRequest) { // kilocode_change
   void events
   return Effect.gen(function* () {
     const instance = yield* InstanceState.context
@@ -55,6 +56,9 @@ function eventResponse(events: EventV2.Interface) {
         Stream.map(eventData),
         Stream.pipeThroughChannel(Sse.encode()),
         Stream.encodeText,
+        // kilocode_change start - interrupt stream on client disconnect to unregister GlobalBus listener
+        Stream.interruptWhen(disconnect(request)),
+        // kilocode_change end
         Stream.ensuring(Effect.logInfo("event disconnected")),
       ),
       {
@@ -75,7 +79,8 @@ export const eventHandlers = HttpApiBuilder.group(EventApi, "event", (handlers) 
     return handlers.handleRaw(
       "subscribe",
       Effect.fn("EventHttpApi.subscribe")(function* () {
-        return yield* eventResponse(events)
+        const request = yield* HttpServerRequest.HttpServerRequest // kilocode_change
+        return yield* eventResponse(events, request) // kilocode_change
       }),
     )
   }),

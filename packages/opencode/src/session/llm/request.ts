@@ -100,7 +100,7 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
       ? input.model.variants[input.user.model.variant]
       : {}
   const base = input.small
-    ? ProviderTransform.smallOptions(input.model, input.provider.options)
+    ? ProviderTransform.smallOptions(input.model, input.provider.options) // kilocode_change
     : ProviderTransform.options({
         model: input.model,
         sessionID: input.sessionID,

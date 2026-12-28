@@ -8,7 +8,6 @@ import {
   normalizeIncludePaths,
   parseFileExtensions,
 } from "@kilocode/kilo-indexing/config"
-import { formatKiloEmbeddingModelLabel, getKiloEmbeddingModel } from "@kilocode/kilo-indexing/embedding-models"
 import { Select } from "@kilocode/kilo-ui/select"
 import { Switch } from "@kilocode/kilo-ui/switch"
 import { TextField } from "@kilocode/kilo-ui/text-field"
@@ -36,7 +35,15 @@ import type {
   SessionIndexingOverride,
 } from "../../types/messages"
 import { KILO_PROVIDER_ID } from "../../../../src/shared/provider-model"
+import {
+  INDEXING_PROVIDERS,
+  defaultKiloEmbeddingModel,
+  kiloEmbeddingModelOptions,
+  resolveKnownKiloEmbeddingModel,
+} from "./indexing-providers"
 import SettingsRow from "./SettingsRow"
+
+const REDACTED_SECRET = "••••••••"
 
 type Option = { value: string; label: string }
 type TuningKey =
@@ -55,19 +62,6 @@ const DISABLED_STATUS: IndexingStatus = {
   percent: 0,
 }
 
-const allProviders: { value: ProviderId; label: string }[] = [
-  { value: "kilo", label: "Kilo" },
-  { value: "openai", label: "OpenAI" },
-  { value: "ollama", label: "Ollama (local)" },
-  { value: "openai-compatible", label: "OpenAI-Compatible" },
-  { value: "gemini", label: "Gemini" },
-  { value: "mistral", label: "Mistral" },
-  { value: "vercel-ai-gateway", label: "Vercel AI Gateway" },
-  { value: "bedrock", label: "AWS Bedrock" },
-  { value: "openrouter", label: "OpenRouter" },
-  { value: "voyage", label: "Voyage" },
-]
-
 const stores: Option[] = [
   { value: "lancedb", label: "LanceDB (default)" },
   { value: "qdrant", label: "Qdrant" },
@@ -78,13 +72,59 @@ const watcherModes: Array<{ value: IndexingWatcherMode; label: string }> = [
   { value: "manual", label: "Manual (re-scan on demand)" },
 ]
 
-const tuning: Array<{ key: TuningKey; label: string; placeholder: string; min?: number; max?: number }> = [
-  { key: "searchMinScore", label: "Search Min Score", placeholder: "0.35", min: 0, max: 1 },
-  { key: "searchMaxResults", label: "Search Max Results", placeholder: "30", min: 1 },
-  { key: "embeddingBatchSize", label: "Embedding Batch Size", placeholder: "150", min: 1 },
-  { key: "scannerBatchConcurrency", label: "Scanner Batch Concurrency", placeholder: "20", min: 1, max: 32 },
-  { key: "scannerMaxBatchRetries", label: "Scanner Max Batch Retries", placeholder: "5", min: 0 },
-  { key: "watcherDebounceMs", label: "Watcher Debounce (ms)", placeholder: "5000", min: 250, max: 60000 },
+const tuning: Array<{
+  key: TuningKey
+  titleKey: string
+  descriptionKey: string
+  placeholder: string
+  min?: number
+  max?: number
+}> = [
+  {
+    key: "searchMinScore",
+    titleKey: "settings.indexing.searchMinScore.title",
+    descriptionKey: "settings.indexing.searchMinScore.description",
+    placeholder: "0.35",
+    min: 0,
+    max: 1,
+  },
+  {
+    key: "searchMaxResults",
+    titleKey: "settings.indexing.searchMaxResults.title",
+    descriptionKey: "settings.indexing.searchMaxResults.description",
+    placeholder: "30",
+    min: 1,
+  },
+  {
+    key: "embeddingBatchSize",
+    titleKey: "settings.indexing.embeddingBatchSize.title",
+    descriptionKey: "settings.indexing.embeddingBatchSize.description",
+    placeholder: "150",
+    min: 1,
+  },
+  {
+    key: "scannerBatchConcurrency",
+    titleKey: "settings.indexing.scannerBatchConcurrency.title",
+    descriptionKey: "settings.indexing.scannerBatchConcurrency.description",
+    placeholder: "20",
+    min: 1,
+    max: 32,
+  },
+  {
+    key: "scannerMaxBatchRetries",
+    titleKey: "settings.indexing.scannerMaxBatchRetries.title",
+    descriptionKey: "settings.indexing.scannerMaxBatchRetries.description",
+    placeholder: "5",
+    min: 0,
+  },
+  {
+    key: "watcherDebounceMs",
+    titleKey: "settings.indexing.watcherDebounceMs.title",
+    descriptionKey: "settings.indexing.watcherDebounceMs.description",
+    placeholder: "5000",
+    min: 250,
+    max: 60000,
+  },
 ]
 
 function isRemoteSessionID(id: string | undefined): id is string {
@@ -96,12 +136,9 @@ function sharedCredentialFields(
 ): Array<{ key: string; label: string; placeholder: string }> {
   if (provider === "kilo") return []
   if (provider === "openai") return [{ key: "apiKey", label: "API Key", placeholder: "sk-..." }]
-  if (provider === "ollama") return [{ key: "baseUrl", label: "Base URL", placeholder: "http://localhost:11434" }]
+  if (provider === "ollama") return []
   if (provider === "openai-compatible") {
-    return [
-      { key: "baseUrl", label: "Base URL", placeholder: "https://api.example.com/v1" },
-      { key: "apiKey", label: "API Key (optional)", placeholder: "sk-..." },
-    ]
+    return [{ key: "apiKey", label: "API Key (optional)", placeholder: "sk-..." }]
   }
   if (provider === "gemini") return [{ key: "apiKey", label: "API Key", placeholder: "AI..." }]
   if (provider === "mistral") return [{ key: "apiKey", label: "API Key", placeholder: "..." }]
@@ -119,6 +156,35 @@ function sharedCredentialFields(
   return []
 }
 
+function formatNumberRangeError(
+  trimmed: string,
+  options?: { integer?: boolean; min?: number; max?: number },
+): { num?: number; error?: string } {
+  const num = Number(trimmed)
+  const rangeHint =
+    options?.min !== undefined && options?.max !== undefined
+      ? `between ${options.min} and ${options.max}`
+      : options?.min !== undefined
+        ? `>= ${options.min}`
+        : "valid"
+  if (!Number.isFinite(num)) return { error: `Enter a valid number (${rangeHint}).` }
+  if (options?.integer && !Number.isInteger(num)) return { error: `Enter a whole number (${rangeHint}).` }
+  if ((options?.min !== undefined && num < options.min) || (options?.max !== undefined && num > options.max)) {
+    return { error: `Value must be ${rangeHint}.` }
+  }
+  return { num }
+}
+
+function resolveDimensionDisplay(
+  draft: string | undefined,
+  staleKilo: boolean,
+  effective: number | undefined,
+): string {
+  if (draft !== undefined) return draft
+  if (staleKilo || effective === undefined) return ""
+  return String(effective)
+}
+
 const IndexingTab: Component = () => {
   const { settings, updateSetting } = useConfig()
   const tabConfig = useTabConfig()
@@ -131,13 +197,16 @@ const IndexingTab: Component = () => {
   const vscode = useVSCode()
 
   const [customPath, setCustomPath] = createSignal("")
+  const [customPathError, setCustomPathError] = createSignal<string | undefined>(undefined)
   const [scopeGuardError, setScopeGuardError] = createSignal<string | undefined>(undefined)
   const [modelDraft, setModelDraft] = createSignal<string | undefined>(undefined)
   const [dimensionDraft, setDimensionDraft] = createSignal<string | undefined>(undefined)
+  const [dimensionError, setDimensionError] = createSignal<string | undefined>(undefined)
   const [openrouterProviderDraft, setOpenrouterProviderDraft] = createSignal<string | undefined>(undefined)
   const [storeDrafts, setStoreDrafts] = createSignal<Record<string, string>>({})
   const [credentialDrafts, setCredentialDrafts] = createSignal<Record<string, string>>({})
   const [tuningDrafts, setTuningDrafts] = createSignal<Record<string, string>>({})
+  const [tuningErrors, setTuningErrors] = createSignal<Record<string, string>>({})
   const [extensionDraft, setExtensionDraft] = createSignal<string | undefined>(undefined)
   const [extensionError, setExtensionError] = createSignal<string | undefined>(undefined)
 
@@ -211,7 +280,7 @@ const IndexingTab: Component = () => {
     session.setSessionIndexing(next, id)
     if (!isRemoteSessionID(id)) {
       if (next?.enabled === true) {
-        indexing.requestStatus(undefined, next, id)
+        indexing.rescan(undefined, next, id)
       } else {
         indexing.requestStatus(undefined, null, id)
       }
@@ -280,9 +349,16 @@ const IndexingTab: Component = () => {
 
   const addCustomPath = () => {
     const trimmed = customPath().trim()
-    if (!trimmed) return
+    if (!trimmed) {
+      setCustomPathError(undefined)
+      return
+    }
     const normalized = normalizeIncludePaths([trimmed])
-    if (!normalized || normalized.length === 0) return
+    if (!normalized || normalized.length === 0) {
+      setCustomPathError('Enter a workspace-relative folder path without ".." or leading "/".')
+      return
+    }
+    setCustomPathError(undefined)
     updateSelectedPaths([...selectedPaths(), ...normalized])
     setCustomPath("")
   }
@@ -299,16 +375,9 @@ const IndexingTab: Component = () => {
   }
 
   // Effective per-tab values (tab override layered on top of imported global defaults)
-  const kiloDefault = () =>
-    getKiloEmbeddingModel(embeds.catalog().defaultModel, embeds.catalog())?.id ?? embeds.catalog().defaultModel
-  const kiloModels = createMemo(() =>
-    embeds.catalog().models.map((model) => ({
-      value: model.id,
-      label: formatKiloEmbeddingModelLabel(model),
-    })),
-  )
-  const knownKiloModel = (model: string | null | undefined) =>
-    getKiloEmbeddingModel(model ?? undefined, embeds.catalog())?.id
+  const kiloDefault = () => defaultKiloEmbeddingModel(embeds.catalog())
+  const kiloModels = createMemo(() => kiloEmbeddingModelOptions(embeds.catalog()))
+  const knownKiloModel = (model: string | null | undefined) => resolveKnownKiloEmbeddingModel(embeds.catalog(), model)
   const kiloAvailable = () => !!server.profileData() || provider.authStates()[KILO_PROVIDER_ID] !== undefined
 
   const selectedProvider = createMemo<ProviderId | undefined>(
@@ -327,7 +396,7 @@ const IndexingTab: Component = () => {
   const kiloValue = () => knownKiloModel(effectiveModel()) ?? kiloDefault()
   const staleKiloModel = () => selectedProvider() === "kilo" && !!effectiveModel() && !knownKiloModel(effectiveModel())
   const providers = createMemo(() =>
-    allProviders.filter((item) => item.value !== "kilo" || kiloAvailable() || selectedProvider() === "kilo"),
+    INDEXING_PROVIDERS.filter((item) => item.value !== "kilo" || kiloAvailable() || selectedProvider() === "kilo"),
   )
   const vectorStore = createMemo(() => {
     const o = override()
@@ -344,20 +413,28 @@ const IndexingTab: Component = () => {
     if (o && "openrouterSpecificProvider" in o) return o.openrouterSpecificProvider ?? ""
     return baseIndexing().openrouter?.specificProvider ?? ""
   })
-  const effectiveLanceDbDir = createMemo(() => {
-    const o = override()
-    if (o && "lancedbDirectory" in o) return o.lancedbDirectory ?? ""
-    return baseIndexing().lancedb?.directory ?? ""
-  })
-  const effectiveQdrantUrl = createMemo(() => {
-    const o = override()
-    if (o && "qdrantUrl" in o) return o.qdrantUrl ?? ""
-    return baseIndexing().qdrant?.url ?? ""
-  })
+  const effectiveLanceDbDir = createMemo(() => baseIndexing().lancedb?.directory ?? "")
+  const effectiveQdrantUrl = createMemo(() => baseIndexing().qdrant?.url ?? "")
+
+  const saveSharedStoreSetting = (group: "lancedb" | "qdrant", key: "directory" | "url", value: string) => {
+    const draftKey = `${group}.${key}`
+    if (!(draftKey in storeDrafts())) return
+    const current = (baseIndexing()[group] as Record<string, string | undefined> | undefined) ?? {}
+    const trimmed = value.trim()
+    const previous = (current[key] ?? "").trim()
+    setStoreDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => k !== draftKey)))
+    if (trimmed === previous) return
+    tabConfig?.saveSharedGlobalConfig({
+      indexing: {
+        [group]: { ...current, [key]: trimmed ? trimmed : null },
+      },
+    } as Partial<import("../../types/messages").Config>)
+  }
 
   const saveProvider = (next: ProviderId | undefined) => {
     setModelDraft(undefined)
     setDimensionDraft(undefined)
+    setDimensionError(undefined)
     if (next === "kilo") {
       const model = knownKiloModel(effectiveModel()) ?? (kiloDefault() || null)
       commitOverride({ provider: next, model, dimension: null })
@@ -377,6 +454,16 @@ const IndexingTab: Component = () => {
     commitOverride({ model: trimmed || null })
   }
 
+  const clearNumberError = (key: TuningKey | "dimension") => {
+    if (key === "dimension") setDimensionError(undefined)
+    else setTuningErrors((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== key)))
+  }
+
+  const setNumberError = (key: TuningKey | "dimension", message: string) => {
+    if (key === "dimension") setDimensionError(message)
+    else setTuningErrors((prev) => ({ ...prev, [key]: message }))
+  }
+
   const saveNumber = (
     key: TuningKey | "dimension",
     value: string,
@@ -384,17 +471,19 @@ const IndexingTab: Component = () => {
   ) => {
     const trimmed = value.trim()
     if (!trimmed) {
+      clearNumberError(key)
       commitOverride({ [key]: null })
       if (key === "dimension") setDimensionDraft(undefined)
       else setTuningDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== key)))
       return
     }
-    const num = Number(trimmed)
-    if (Number.isNaN(num)) return
-    if (options?.integer && !Number.isInteger(num)) return
-    if (options?.min !== undefined && num < options.min) return
-    if (options?.max !== undefined && num > options.max) return
-    commitOverride({ [key]: num })
+    const parsed = formatNumberRangeError(trimmed, options)
+    if (parsed.error) {
+      setNumberError(key, parsed.error)
+      return
+    }
+    clearNumberError(key)
+    commitOverride({ [key]: parsed.num! })
     if (key === "dimension") setDimensionDraft(undefined)
     else setTuningDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== key)))
   }
@@ -432,6 +521,13 @@ const IndexingTab: Component = () => {
 
   const credFields = createMemo(() => sharedCredentialFields(selectedProvider()))
 
+  const hasSavedSecret = (group: string, key: string) => {
+    const value = (baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined)?.[
+      key
+    ]
+    return Boolean(value && value.trim().length > 0)
+  }
+
   const sharedCredentialValue = (group: string, key: string) => {
     const draftKey = `${group}.${key}`
     const draft = credentialDrafts()[draftKey]
@@ -439,6 +535,7 @@ const IndexingTab: Component = () => {
     const value = (baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined)?.[
       key
     ]
+    if (key === "apiKey" && value === REDACTED_SECRET) return ""
     return value ?? ""
   }
 
@@ -450,10 +547,24 @@ const IndexingTab: Component = () => {
     const trimmed = value.trim()
     const previous = (current[key] ?? "").trim()
     setCredentialDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== draftKey)))
+    if (key === "apiKey" && trimmed === REDACTED_SECRET) return
+    if (key === "apiKey" && !trimmed && previous.length > 0) return
     if (trimmed === previous) return
     tabConfig?.saveSharedGlobalConfig({
       indexing: {
         [group]: { ...current, [key]: trimmed ? trimmed : null },
+      },
+    } as Partial<import("../../types/messages").Config>)
+  }
+
+  const clearSharedCredential = (group: ProviderId | "qdrant", key: string) => {
+    const draftKey = `${group}.${key}`
+    setCredentialDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([entry]) => entry !== draftKey)))
+    const current =
+      (baseIndexing()[group as keyof IndexingConfig] as Record<string, string | undefined> | undefined) ?? {}
+    tabConfig?.saveSharedGlobalConfig({
+      indexing: {
+        [group]: { ...current, [key]: null },
       },
     } as Partial<import("../../types/messages").Config>)
   }
@@ -506,14 +617,7 @@ const IndexingTab: Component = () => {
         </SettingsRow>
         <Show when={scopeGuardError()}>
           {(err) => (
-            <div
-              style={{
-                padding: "8px 12px",
-                color: "var(--vscode-editorWarning-foreground, #cca700)",
-                "font-size": "var(--kilo-font-size-12)",
-                "border-bottom": "1px solid var(--border-weak-base)",
-              }}
-            >
+            <div class="settings-warning-banner" role="alert">
               {err()}
             </div>
           )}
@@ -557,7 +661,10 @@ const IndexingTab: Component = () => {
 
       {/* Project / Subfolder Scope Card */}
       <Card>
-        <div style={{ padding: "12px 0", display: "flex", "flex-direction": "column", gap: "10px" }}>
+        <div
+          data-search-label={language.t("settings.indexing.subfolders.title")}
+          style={{ padding: "12px 0", display: "flex", "flex-direction": "column", gap: "10px" }}
+        >
           <div
             style={{
               display: "flex",
@@ -569,7 +676,7 @@ const IndexingTab: Component = () => {
           >
             <div style={{ display: "flex", "flex-direction": "column", gap: "2px", flex: "1 1 180px", "min-width": 0 }}>
               <span style={{ "font-size": "var(--kilo-font-size-13)", "font-weight": "500" }}>
-                Indexed Project Subfolders (this tab)
+                {language.t("settings.indexing.subfolders.title")}
               </span>
               <span
                 style={{
@@ -577,7 +684,7 @@ const IndexingTab: Component = () => {
                   color: "var(--text-weak-base, var(--vscode-descriptionForeground))",
                 }}
               >
-                Pick only the subfolder(s) you want indexed in this tab instead of crawling the entire workspace.
+                {language.t("settings.indexing.subfolders.description")}
               </span>
             </div>
             <div style={{ display: "flex", "flex-wrap": "wrap", gap: "6px", "align-items": "center" }}>
@@ -587,6 +694,7 @@ const IndexingTab: Component = () => {
               <Button
                 size="small"
                 variant={explicitWholeWorkspace() ? "primary" : "secondary"}
+                aria-pressed={explicitWholeWorkspace()}
                 onClick={selectWholeWorkspace}
               >
                 Whole Workspace
@@ -595,7 +703,7 @@ const IndexingTab: Component = () => {
           </div>
 
           <Show
-            when={indexing.subfolders().length > 0}
+            when={indexing.subfoldersLoaded()}
             fallback={
               <div
                 style={{
@@ -603,45 +711,59 @@ const IndexingTab: Component = () => {
                   color: "var(--text-weak-base, var(--vscode-descriptionForeground))",
                 }}
               >
-                No top-level subfolders found in this workspace.
+                Loading workspace subfolders…
               </div>
             }
           >
-            <div
-              style={{
-                display: "grid",
-                "grid-template-columns": "repeat(auto-fill, minmax(min(200px, 100%), 1fr))",
-                gap: "6px",
-                "max-height": "220px",
-                "overflow-y": "auto",
-                padding: "8px",
-                border: "1px solid var(--border-weak-base)",
-                "border-radius": "6px",
-              }}
+            <Show
+              when={indexing.subfolders().length > 0}
+              fallback={
+                <div
+                  style={{
+                    "font-size": "var(--kilo-font-size-12)",
+                    color: "var(--text-weak-base, var(--vscode-descriptionForeground))",
+                  }}
+                >
+                  No top-level subfolders found in this workspace.
+                </div>
+              }
             >
-              <For each={indexing.subfolders()}>
-                {(folder) => {
-                  const checked = () => selectedPaths().includes(folder)
-                  return (
-                    <label
-                      style={{
-                        display: "flex",
-                        "align-items": "center",
-                        gap: "8px",
-                        cursor: "pointer",
-                        "font-size": "var(--kilo-font-size-12)",
-                        padding: "2px 4px",
-                      }}
-                    >
-                      <input type="checkbox" checked={checked()} onChange={() => toggleSubfolder(folder)} />
-                      <span style={{ overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
-                        {folder}
-                      </span>
-                    </label>
-                  )
+              <div
+                style={{
+                  display: "grid",
+                  "grid-template-columns": "repeat(auto-fill, minmax(min(200px, 100%), 1fr))",
+                  gap: "6px",
+                  "max-height": "220px",
+                  "overflow-y": "auto",
+                  padding: "8px",
+                  border: "1px solid var(--border-weak-base)",
+                  "border-radius": "6px",
                 }}
-              </For>
-            </div>
+              >
+                <For each={indexing.subfolders()}>
+                  {(folder) => {
+                    const checked = () => selectedPaths().includes(folder)
+                    return (
+                      <label
+                        style={{
+                          display: "flex",
+                          "align-items": "center",
+                          gap: "8px",
+                          cursor: "pointer",
+                          "font-size": "var(--kilo-font-size-12)",
+                          padding: "2px 4px",
+                        }}
+                      >
+                        <input type="checkbox" checked={checked()} onChange={() => toggleSubfolder(folder)} />
+                        <span style={{ overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
+                          {folder}
+                        </span>
+                      </label>
+                    )
+                  }}
+                </For>
+              </div>
+            </Show>
           </Show>
 
           <Show when={extraPaths().length > 0}>
@@ -652,22 +774,30 @@ const IndexingTab: Component = () => {
                     type="button"
                     class="indexing-popover-chip"
                     title="Remove path"
+                    aria-label={`Remove subfolder ${pathItem}`}
                     onClick={() => updateSelectedPaths(selectedPaths().filter((item) => item !== pathItem))}
                   >
                     <span>{pathItem}</span>
-                    <span>×</span>
+                    <span aria-hidden="true">×</span>
                   </button>
                 )}
               </For>
             </div>
           </Show>
 
-          <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px", "align-items": "center" }}>
+          <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px", "align-items": "flex-start" }}>
             <div style={{ flex: "1 1 160px", "min-width": 0 }}>
               <TextField
+                label="Add nested subfolder path"
+                hideLabel
                 value={customPath()}
+                error={customPathError()}
+                validationState={customPathError() ? "invalid" : "valid"}
                 placeholder="Add nested subfolder (e.g. uniStemCourseSimulators/app)"
-                onChange={setCustomPath}
+                onChange={(val) => {
+                  setCustomPath(val)
+                  setCustomPathError(undefined)
+                }}
                 onKeyDown={(e: KeyboardEvent) => {
                   if (e.key === "Enter") {
                     e.preventDefault()
@@ -721,18 +851,60 @@ const IndexingTab: Component = () => {
             </SettingsRow>
           </Show>
         </Show>
+        <Show when={selectedProvider() === "openai-compatible" || selectedProvider() === "ollama"}>
+          {(() => {
+            const group = () => selectedProvider() as "openai-compatible" | "ollama"
+            const placeholder = () =>
+              group() === "ollama" ? "http://localhost:11434" : "http://127.0.0.1:8311/v1"
+            return (
+              <SettingsRow
+                title={group() === "ollama" ? "Ollama Base URL" : "OpenAI-Compatible Base URL"}
+                description="Endpoint base URL stored globally across all tabs (e.g. local embedding proxy)."
+              >
+                <TextField
+                  label={group() === "ollama" ? "Ollama Base URL" : "OpenAI-Compatible Base URL"}
+                  hideLabel
+                  value={sharedCredentialValue(group(), "baseUrl")}
+                  placeholder={placeholder()}
+                  onInput={(e: InputEvent) => {
+                    const target = e.currentTarget as HTMLInputElement
+                    setCredentialDrafts((prev) => ({ ...prev, [`${group()}.baseUrl`]: target.value }))
+                  }}
+                  onBlur={(e: FocusEvent) => {
+                    const target = e.currentTarget as HTMLInputElement
+                    saveSharedCredential(group(), "baseUrl", target.value)
+                  }}
+                  onKeyDown={(e: KeyboardEvent) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault()
+                      saveSharedCredential(group(), "baseUrl", (e.currentTarget as HTMLInputElement).value)
+                    }
+                  }}
+                />
+              </SettingsRow>
+            )
+          })()}
+        </Show>
         <Show when={selectedProvider() !== "kilo"}>
           <SettingsRow
             title={language.t("settings.indexing.model.title")}
             description={language.t("settings.indexing.model.description")}
           >
             <TextField
+              label={language.t("settings.indexing.model.title")}
+              hideLabel
               value={modelDraft() ?? effectiveModel()}
-              placeholder="Enter model ID"
+              placeholder="e.g. qwen/qwen3-embedding-8b"
               onInput={(e: InputEvent) => setModelDraft((e.currentTarget as HTMLInputElement).value)}
               onBlur={(e: FocusEvent) => {
                 if (modelDraft() === undefined) return
                 saveModel((e.currentTarget as HTMLInputElement).value)
+              }}
+              onKeyDown={(e: KeyboardEvent) => {
+                if (e.key === "Enter") {
+                  e.preventDefault()
+                  saveModel((e.currentTarget as HTMLInputElement).value)
+                }
               }}
               onChange={(val) => {
                 setModelDraft(val)
@@ -746,28 +918,40 @@ const IndexingTab: Component = () => {
           last={selectedProvider() !== "openrouter" && !(selectedProvider() === "kilo" && !kiloAvailable())}
         >
           <TextField
-            value={
-              dimensionDraft() ??
-              (staleKiloModel() || effectiveDimension() === undefined ? "" : String(effectiveDimension()))
-            }
+            label={language.t("settings.indexing.dimension.title")}
+            hideLabel
+            value={resolveDimensionDisplay(dimensionDraft(), staleKiloModel(), effectiveDimension())}
+            error={dimensionError()}
+            validationState={dimensionError() ? "invalid" : "valid"}
             placeholder={
               selectedProvider() === "kilo" ? "Provided by Kilo" : language.t("settings.indexing.dimension.placeholder")
             }
             disabled={selectedProvider() === "kilo"}
-            onInput={(e: InputEvent) => setDimensionDraft((e.currentTarget as HTMLInputElement).value)}
+            onInput={(e: InputEvent) => {
+              setDimensionDraft((e.currentTarget as HTMLInputElement).value)
+              setDimensionError(undefined)
+            }}
             onBlur={(e: FocusEvent) => {
               if (dimensionDraft() === undefined) return
               saveNumber("dimension", (e.currentTarget as HTMLInputElement).value, { integer: true, min: 1 })
+            }}
+            onKeyDown={(e: KeyboardEvent) => {
+              if (e.key === "Enter") {
+                e.preventDefault()
+                saveNumber("dimension", (e.currentTarget as HTMLInputElement).value, { integer: true, min: 1 })
+              }
             }}
           />
         </SettingsRow>
         <Show when={selectedProvider() === "openrouter"}>
           <SettingsRow
-            title="OpenRouter Specific Provider"
-            description="Optional provider slug override for OpenRouter embeddings on this tab. Leave blank to inherit this tab's OpenRouter provider sorting."
+            title={language.t("settings.indexing.openrouterSpecificProvider.title")}
+            description={language.t("settings.indexing.openrouterSpecificProvider.description")}
             last
           >
             <TextField
+              label={language.t("settings.indexing.openrouterSpecificProvider.title")}
+              hideLabel
               value={openrouterProviderDraft() ?? effectiveOpenRouterSpecificProvider()}
               placeholder="optional"
               onInput={(e: InputEvent) => setOpenrouterProviderDraft((e.currentTarget as HTMLInputElement).value)}
@@ -776,6 +960,14 @@ const IndexingTab: Component = () => {
                 const value = (e.currentTarget as HTMLInputElement).value.trim()
                 setOpenrouterProviderDraft(undefined)
                 commitOverride({ openrouterSpecificProvider: value || null })
+              }}
+              onKeyDown={(e: KeyboardEvent) => {
+                if (e.key === "Enter") {
+                  e.preventDefault()
+                  const value = (e.currentTarget as HTMLInputElement).value.trim()
+                  setOpenrouterProviderDraft(undefined)
+                  commitOverride({ openrouterSpecificProvider: value || null })
+                }
               }}
             />
           </SettingsRow>
@@ -813,9 +1005,11 @@ const IndexingTab: Component = () => {
           fallback={
             <SettingsRow
               title={language.t("settings.indexing.lancedbDirectory.title")}
-              description={language.t("settings.indexing.lancedbDirectory.description")}
+              description={`${language.t("settings.indexing.lancedbDirectory.description")} Stored globally across all tabs.`}
             >
               <TextField
+                label={language.t("settings.indexing.lancedbDirectory.title")}
+                hideLabel
                 value={storeDrafts()["lancedb.directory"] ?? effectiveLanceDbDir()}
                 placeholder={language.t("settings.indexing.lancedbDirectory.placeholder")}
                 onInput={(e: InputEvent) =>
@@ -824,13 +1018,14 @@ const IndexingTab: Component = () => {
                     "lancedb.directory": (e.currentTarget as HTMLInputElement).value,
                   }))
                 }
-                onBlur={(e: FocusEvent) => {
-                  if (!("lancedb.directory" in storeDrafts())) return
-                  const val = (e.currentTarget as HTMLInputElement).value.trim()
-                  setStoreDrafts((prev) =>
-                    Object.fromEntries(Object.entries(prev).filter(([k]) => k !== "lancedb.directory")),
-                  )
-                  commitOverride({ lancedbDirectory: val || null })
+                onBlur={(e: FocusEvent) =>
+                  saveSharedStoreSetting("lancedb", "directory", (e.currentTarget as HTMLInputElement).value)
+                }
+                onKeyDown={(e: KeyboardEvent) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault()
+                    saveSharedStoreSetting("lancedb", "directory", (e.currentTarget as HTMLInputElement).value)
+                  }
                 }}
               />
             </SettingsRow>
@@ -838,9 +1033,11 @@ const IndexingTab: Component = () => {
         >
           <SettingsRow
             title={language.t("settings.indexing.qdrantUrl.title")}
-            description={language.t("settings.indexing.qdrantUrl.description")}
+            description={`${language.t("settings.indexing.qdrantUrl.description")} Stored globally across all tabs.`}
           >
             <TextField
+              label={language.t("settings.indexing.qdrantUrl.title")}
+              hideLabel
               value={storeDrafts()["qdrant.url"] ?? effectiveQdrantUrl()}
               placeholder="http://localhost:6333"
               onInput={(e: InputEvent) =>
@@ -849,18 +1046,21 @@ const IndexingTab: Component = () => {
                   "qdrant.url": (e.currentTarget as HTMLInputElement).value,
                 }))
               }
-              onBlur={(e: FocusEvent) => {
-                if (!("qdrant.url" in storeDrafts())) return
-                const val = (e.currentTarget as HTMLInputElement).value.trim()
-                setStoreDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => k !== "qdrant.url")))
-                commitOverride({ qdrantUrl: val || null })
+              onBlur={(e: FocusEvent) =>
+                saveSharedStoreSetting("qdrant", "url", (e.currentTarget as HTMLInputElement).value)
+              }
+              onKeyDown={(e: KeyboardEvent) => {
+                if (e.key === "Enter") {
+                  e.preventDefault()
+                  saveSharedStoreSetting("qdrant", "url", (e.currentTarget as HTMLInputElement).value)
+                }
               }}
             />
           </SettingsRow>
         </Show>
         <SettingsRow
-          title="Watcher Mode"
-          description="Live watches file edits automatically with debounce; Manual pauses live re-embedding during heavy multi-agent edits until you click Re-scan."
+          title={language.t("settings.indexing.watcherMode.title")}
+          description={language.t("settings.indexing.watcherMode.description")}
         >
           <Select
             options={watcherModes}
@@ -878,30 +1078,46 @@ const IndexingTab: Component = () => {
           description={language.t("settings.indexing.fileExtensions.description")}
         >
           <TextField
+            label={language.t("settings.indexing.fileExtensions.title")}
+            hideLabel
             value={extensionValue()}
             error={extensionError()}
             validationState={extensionError() ? "invalid" : "valid"}
             placeholder=".php, .js, .css"
-            onInput={(e: InputEvent) => setExtensionDraft((e.currentTarget as HTMLInputElement).value)}
+            onInput={(e: InputEvent) => {
+              setExtensionDraft((e.currentTarget as HTMLInputElement).value)
+              setExtensionError(undefined)
+            }}
             onBlur={(e: FocusEvent) => {
               if (extensionDraft() === undefined) return
               saveExtensions((e.currentTarget as HTMLInputElement).value)
+            }}
+            onKeyDown={(e: KeyboardEvent) => {
+              if (e.key === "Enter") {
+                e.preventDefault()
+                saveExtensions((e.currentTarget as HTMLInputElement).value)
+              }
             }}
           />
         </SettingsRow>
         <For each={tuning}>
           {(item, index) => (
             <SettingsRow
-              title={item.label}
-              description={language.t("settings.indexing.tuning.description")}
+              title={language.t(item.titleKey)}
+              description={language.t(item.descriptionKey) || language.t("settings.indexing.tuning.description")}
               last={index() === tuning.length - 1}
             >
               <TextField
+                label={language.t(item.titleKey)}
+                hideLabel
                 value={tuningValue(item.key)}
+                error={tuningErrors()[item.key]}
+                validationState={tuningErrors()[item.key] ? "invalid" : "valid"}
                 placeholder={item.placeholder}
-                onInput={(e: InputEvent) =>
+                onInput={(e: InputEvent) => {
                   setTuningDrafts((prev) => ({ ...prev, [item.key]: (e.currentTarget as HTMLInputElement).value }))
-                }
+                  clearNumberError(item.key)
+                }}
                 onBlur={(e: FocusEvent) => {
                   if (!(item.key in tuningDrafts())) return
                   const integer = item.key !== "searchMinScore"
@@ -910,6 +1126,17 @@ const IndexingTab: Component = () => {
                     min: item.min ?? 0,
                     max: item.max,
                   })
+                }}
+                onKeyDown={(e: KeyboardEvent) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault()
+                    const integer = item.key !== "searchMinScore"
+                    saveNumber(item.key, (e.currentTarget as HTMLInputElement).value, {
+                      integer,
+                      min: item.min ?? 0,
+                      max: item.max,
+                    })
+                  }
                 }}
               />
             </SettingsRow>
@@ -939,51 +1166,105 @@ const IndexingTab: Component = () => {
                 <For each={credFields()}>
                   {(field, index) => {
                     const group = selectedProvider()!
-                    const name = allProviders.find((item) => item.value === group)?.label ?? group
+                    const name = INDEXING_PROVIDERS.find((item) => item.value === group)?.label ?? group
+                    const savedSecret = () => field.key === "apiKey" && hasSavedSecret(group, field.key)
                     return (
                       <SettingsRow
                         title={`${name} ${field.label}`}
-                        description="Stored globally so you don't need to re-enter it for each tab."
+                        description={
+                          savedSecret()
+                            ? "Saved globally. Enter a new key to replace it, or click Clear to remove."
+                            : "Stored globally so you don't need to re-enter it for each tab."
+                        }
                         last={index() === credFields().length - 1 && vectorStore() !== "qdrant"}
                       >
-                        <TextField
-                          type={field.key === "apiKey" ? "password" : undefined}
-                          value={sharedCredentialValue(group, field.key)}
-                          placeholder={field.placeholder}
-                          onInput={(e: InputEvent) => {
-                            const target = e.currentTarget as HTMLInputElement
-                            setCredentialDrafts((prev) => ({ ...prev, [`${group}.${field.key}`]: target.value }))
-                          }}
-                          onBlur={(e: FocusEvent) => {
-                            const target = e.currentTarget as HTMLInputElement
-                            saveSharedCredential(group, field.key, target.value)
-                          }}
-                        />
+                        <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                          <TextField
+                            label={`${name} ${field.label}`}
+                            hideLabel
+                            type={field.key === "apiKey" ? "password" : undefined}
+                            value={sharedCredentialValue(group, field.key)}
+                            placeholder={savedSecret() ? "•••••••• (saved)" : field.placeholder}
+                            onInput={(e: InputEvent) => {
+                              const target = e.currentTarget as HTMLInputElement
+                              setCredentialDrafts((prev) => ({ ...prev, [`${group}.${field.key}`]: target.value }))
+                            }}
+                            onBlur={(e: FocusEvent) => {
+                              const target = e.currentTarget as HTMLInputElement
+                              saveSharedCredential(group, field.key, target.value)
+                            }}
+                            onKeyDown={(e: KeyboardEvent) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault()
+                                saveSharedCredential(group, field.key, (e.currentTarget as HTMLInputElement).value)
+                              }
+                            }}
+                          />
+                          <Show when={savedSecret()}>
+                            <Button
+                              size="small"
+                              variant="ghost"
+                              onClick={() => clearSharedCredential(group, field.key)}
+                            >
+                              Clear
+                            </Button>
+                          </Show>
+                        </div>
                       </SettingsRow>
                     )
                   }}
                 </For>
               </Show>
               <Show when={vectorStore() === "qdrant"}>
-                <SettingsRow
-                  title={language.t("settings.indexing.qdrantApiKey.title")}
-                  description="Stored globally for Qdrant authentication across all tabs."
-                  last
-                >
-                  <TextField
-                    type="password"
-                    value={sharedCredentialValue("qdrant", "apiKey")}
-                    placeholder={language.t("settings.indexing.qdrantApiKey.placeholder")}
-                    onInput={(e: InputEvent) => {
-                      const target = e.currentTarget as HTMLInputElement
-                      setCredentialDrafts((prev) => ({ ...prev, "qdrant.apiKey": target.value }))
-                    }}
-                    onBlur={(e: FocusEvent) => {
-                      const target = e.currentTarget as HTMLInputElement
-                      saveSharedCredential("qdrant", "apiKey", target.value)
-                    }}
-                  />
-                </SettingsRow>
+                {(() => {
+                  const savedQdrantKey = () => hasSavedSecret("qdrant", "apiKey")
+                  return (
+                    <SettingsRow
+                      title={language.t("settings.indexing.qdrantApiKey.title")}
+                      description={
+                        savedQdrantKey()
+                          ? "Saved globally for Qdrant. Enter a new key to replace it, or click Clear to remove."
+                          : "Stored globally for Qdrant authentication across all tabs."
+                      }
+                      last
+                    >
+                      <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                        <TextField
+                          label={language.t("settings.indexing.qdrantApiKey.title")}
+                          hideLabel
+                          type="password"
+                          value={sharedCredentialValue("qdrant", "apiKey")}
+                          placeholder={
+                            savedQdrantKey() ? "•••••••• (saved)" : language.t("settings.indexing.qdrantApiKey.placeholder")
+                          }
+                          onInput={(e: InputEvent) => {
+                            const target = e.currentTarget as HTMLInputElement
+                            setCredentialDrafts((prev) => ({ ...prev, "qdrant.apiKey": target.value }))
+                          }}
+                          onBlur={(e: FocusEvent) => {
+                            const target = e.currentTarget as HTMLInputElement
+                            saveSharedCredential("qdrant", "apiKey", target.value)
+                          }}
+                          onKeyDown={(e: KeyboardEvent) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault()
+                              saveSharedCredential("qdrant", "apiKey", (e.currentTarget as HTMLInputElement).value)
+                            }
+                          }}
+                        />
+                        <Show when={savedQdrantKey()}>
+                          <Button
+                            size="small"
+                            variant="ghost"
+                            onClick={() => clearSharedCredential("qdrant", "apiKey")}
+                          >
+                            Clear
+                          </Button>
+                        </Show>
+                      </div>
+                    </SettingsRow>
+                  )
+                })()}
               </Show>
             </Card>
           </Collapsible.Content>

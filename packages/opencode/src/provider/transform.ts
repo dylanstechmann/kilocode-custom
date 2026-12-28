@@ -1153,13 +1153,13 @@ export function variants(model: Provider.Model): Record<string, Record<string, a
         high: {
           thinking: {
             type: "enabled",
-            budgetTokens: Math.min(16_000, Math.floor(model.limit.output / 2 - 1)),
+            budgetTokens: anthropicBudgetTokens(model.limit.output, 16_000, 2), // kilocode_change
           },
         },
         max: {
           thinking: {
             type: "enabled",
-            budgetTokens: Math.min(31_999, model.limit.output - 1),
+            budgetTokens: anthropicBudgetTokens(model.limit.output, 31_999, 1), // kilocode_change
           },
         },
       }
@@ -1379,7 +1379,7 @@ function reasoningEffort(model: Provider.Model, effort: string) {
         return {
           reasoningConfig: {
             type: "enabled",
-            budgetTokens: Math.min(16_000, Math.floor(model.limit.output / 2 - 1)),
+            budgetTokens: anthropicBudgetTokens(model.limit.output, 16_000, 2), // kilocode_change
             maxReasoningEffort: effort,
           },
         }
@@ -1447,11 +1447,18 @@ function anthropicEffort(model: Provider.Model, effort: string) {
   }
 }
 
+// kilocode_change start - guard non-positive model output limits against negative Anthropic thinking budgets
+function anthropicBudgetTokens(outputLimit: number, cap: number, divisor = 1): number {
+  if (!Number.isFinite(outputLimit) || outputLimit <= 0) return cap
+  return Math.max(1, Math.min(cap, Math.floor(outputLimit / divisor - 1)))
+}
+// kilocode_change end
+
 function anthropicOpus45Effort(model: Provider.Model, effort: string) {
   return {
     thinking: {
       type: "enabled",
-      budgetTokens: Math.min(16_000, Math.floor(model.limit.output / 2 - 1)),
+      budgetTokens: anthropicBudgetTokens(model.limit.output, 16_000, 2), // kilocode_change
     },
     effort,
   }

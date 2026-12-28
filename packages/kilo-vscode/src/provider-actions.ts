@@ -87,12 +87,12 @@ export async function fetchProviderData(client: KiloClient, dir: string) {
       if (baseURL) storedKeys[raw.id] = { key: raw.key, baseURL }
     } else if (
       typeof raw.id === "string" &&
-      baseURL &&
       options &&
       typeof options.apiKey === "string" &&
       options.apiKey.trim()
     ) {
-      storedKeys[raw.id] = { key: options.apiKey.trim(), baseURL }
+      authStates[raw.id] = "api"
+      if (baseURL) storedKeys[raw.id] = { key: options.apiKey.trim(), baseURL }
     }
     const hasKey = "key" in raw
     const hasOptionApiKey = options !== undefined && "apiKey" in options
@@ -511,7 +511,9 @@ export async function saveCustomProvider(
     const disabled = globalConfig.disabled_providers ?? []
     const nextDisabled = disabled.filter((item: string) => item !== id)
     const existing = (globalConfig.provider as Record<string, unknown> | undefined)?.[id]
-    const patch = withCustomProviderDeletions(existing, sanitized.value)
+    const auth = resolveCustomProviderAuth(apiKey, apiKeyChanged)
+    const clearApiKey = auth.mode === "set" || auth.mode === "clear" || Boolean(sanitized.value.env?.length)
+    const patch = withCustomProviderDeletions(existing, sanitized.value, { clearApiKey })
     const { data: updated } = await ctx.client.global.config.update(
       {
         config: {
@@ -528,8 +530,6 @@ export async function saveCustomProvider(
     const msg = { type: "configLoaded", config, globalConfig: updated, features }
     setCachedConfig(msg)
     ctx.postMessage({ type: "configUpdated", config, globalConfig: updated, features })
-
-    const auth = resolveCustomProviderAuth(apiKey, apiKeyChanged)
 
     try {
       if (auth.mode === "set") {

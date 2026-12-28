@@ -20,8 +20,12 @@ export const indexingHandlers = HttpApiBuilder.group(InstanceHttpApi, "indexing"
     const status = Effect.fn("IndexingHttpApi.status")(function* (ctx: {
       query: { sessionID?: string; override?: string }
     }) {
+      const override = decodeOverride(ctx.query.override)
+      // HTTP GET with an override query parameter must be strictly read-only so GET requests
+      // cannot bypass workspace consent or spawn indexing workers.
+      const readOnly = ctx.query.override !== undefined
       return yield* EffectBridge.fromPromise(() =>
-        mod.KiloIndexing.current(ctx.query.sessionID, decodeOverride(ctx.query.override)),
+        mod.KiloIndexing.current(ctx.query.sessionID, override, readOnly ? { readOnly: true } : undefined),
       )
     })
     const consent = Effect.fn("IndexingHttpApi.consent")(function* (ctx: { payload: { enabled: boolean } }) {
@@ -36,7 +40,7 @@ export const indexingHandlers = HttpApiBuilder.group(InstanceHttpApi, "indexing"
       query: { sessionID?: string; override?: string }
     }) {
       return yield* EffectBridge.fromPromise(() =>
-        mod.KiloIndexing.warnings(ctx.query.sessionID, decodeOverride(ctx.query.override)),
+        mod.KiloIndexing.warnings(ctx.query.sessionID, decodeOverride(ctx.query.override), { readOnly: true }),
       )
     })
     const rescan = Effect.fn("IndexingHttpApi.rescan")(function* (ctx: {

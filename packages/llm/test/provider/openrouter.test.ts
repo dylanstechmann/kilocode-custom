@@ -54,6 +54,7 @@ describe("OpenRouter", () => {
     }),
   )
 
+  // kilocode_change start
   it.effect("forwards OpenRouter provider routing preferences into the request body", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare(
@@ -105,4 +106,5 @@ describe("OpenRouter", () => {
       expect((prepared.body as Record<string, unknown>).provider).toBeUndefined()
     }),
   )
+  // kilocode_change end
 })

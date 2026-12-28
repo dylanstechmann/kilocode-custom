@@ -428,6 +428,12 @@ export const dict = {
   "settings.providers.action.signInChatGPT": "Sign in with ChatGPT",
   "settings.providers.action.changeApiKey": "Change API key",
   "settings.providers.custom.description": "Add a custom provider by base URL.",
+  "settings.providers.openrouterSorting.title": "OpenRouter Provider Sorting",
+  "settings.providers.openrouterSorting.description":
+    "Sort OpenRouter providers by price, throughput, or latency. Also inherited by OpenRouter embeddings when Specific Provider is unset.",
+  "settings.providers.openrouterRouting.title": "OpenRouter Advanced Routing",
+  "settings.providers.openrouterRouting.description":
+    "Configure quantization, Zero Data Retention (ZDR), data collection, fallbacks, min throughput (tok/s), max latency (seconds), and provider order/only/ignore lists.",
 
   "provider.custom.title": "Custom provider",
   "provider.custom.description.prefix": "Configure a custom provider. See the ",
@@ -722,6 +728,33 @@ export const dict = {
     "Comma-separated allowlist. Leave empty to use the built-in defaults.",
   "settings.indexing.fileExtensions.invalid": "Invalid extension: {{extension}}",
   "settings.indexing.tuning.description": "Advanced search and batching parameter.",
+  "settings.indexing.subfolders.title": "Indexed Project Subfolders (this tab)",
+  "settings.indexing.subfolders.description":
+    "Pick only the subfolder(s) you want indexed in this tab instead of crawling the entire workspace.",
+  "settings.indexing.watcherMode.title": "Watcher Mode",
+  "settings.indexing.watcherMode.description":
+    "Live watches file edits automatically with debounce; Manual pauses live re-embedding during heavy multi-agent edits until you click Re-scan.",
+  "settings.indexing.openrouterSpecificProvider.title": "OpenRouter Specific Provider",
+  "settings.indexing.openrouterSpecificProvider.description":
+    "Optional provider slug override for OpenRouter embeddings on this tab. Leave blank to inherit this tab's OpenRouter provider sorting.",
+  "settings.indexing.searchMinScore.title": "Search Min Score",
+  "settings.indexing.searchMinScore.description":
+    "Minimum similarity score threshold for semantic search results (0 to 1, default 0.35).",
+  "settings.indexing.searchMaxResults.title": "Search Max Results",
+  "settings.indexing.searchMaxResults.description":
+    "Maximum semantic search results returned per query (whole number >= 1, default 30).",
+  "settings.indexing.embeddingBatchSize.title": "Embedding Batch Size",
+  "settings.indexing.embeddingBatchSize.description":
+    "Code chunks sent per embedding request (whole number >= 1, default 150).",
+  "settings.indexing.scannerBatchConcurrency.title": "Scanner Batch Concurrency",
+  "settings.indexing.scannerBatchConcurrency.description":
+    "Parallel embedding batches during workspace scans (whole number 1 to 32, default 20).",
+  "settings.indexing.scannerMaxBatchRetries.title": "Scanner Max Batch Retries",
+  "settings.indexing.scannerMaxBatchRetries.description":
+    "Maximum retry attempts for failed embedding batches (whole number >= 0, default 5).",
+  "settings.indexing.watcherDebounceMs.title": "Watcher Debounce (ms)",
+  "settings.indexing.watcherDebounceMs.description":
+    "Delay in milliseconds before re-indexing edited files (250 to 60000 ms, default 5000).",
   "settings.experimental.title": "Experimental",
   "settings.language.title": "Language",
   "settings.aboutKiloCode.title": "About Kilo Code",
@@ -1228,7 +1261,10 @@ export const dict = {
   "settings.context.compactionModel.hint": "To choose which model is used for compaction, see the Models settings.",
   "settings.context.compactionLimit.title": "Auto Compaction Limit",
   "settings.context.compactionLimit.description":
-    "Compact when context reaches this percentage of the model window. Leave blank to use the safety buffer only.",
+    "Compact when context reaches this percentage of the model window (1 to 100%). Leave blank to use the safety buffer only.",
+  "settings.context.contextWindow.title": "Context Window (tokens)",
+  "settings.context.contextWindow.description":
+    "Optional context window size in tokens for this tab (integer >= 1024). Required for percentage auto-compaction on custom models that do not report a context limit.",
   "settings.context.prune.title": "Prune Old Outputs",
   "settings.context.prune.description": "Remove old tool outputs during compaction",
   "settings.context.watcherPatterns": "File Watcher Ignore Patterns",

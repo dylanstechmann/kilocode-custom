@@ -41,24 +41,36 @@ async function readSysctl(filePath: string, probe?: BrowserRuntimeProbe): Promis
   }
 }
 
+function canUseSandboxCache(probe?: BrowserRuntimeProbe): boolean {
+  if (!probe) return true
+  return (
+    probe.platform === undefined &&
+    probe.userNamespaceSandbox === undefined &&
+    probe.readFileSync === undefined &&
+    probe.existsSync === undefined &&
+    probe.env === undefined
+  )
+}
+
 export function hasUserNamespaceSandbox(probe?: BrowserRuntimeProbe): boolean {
   const platform = probe?.platform ?? process.platform
   if (platform !== "linux") return true
   if (probe?.userNamespaceSandbox !== undefined) return probe.userNamespaceSandbox
 
-  if (!probe && cachedUserNamespaceSandbox !== undefined) {
+  const cacheable = canUseSandboxCache(probe)
+  if (cacheable && cachedUserNamespaceSandbox !== undefined) {
     return cachedUserNamespaceSandbox
   }
 
   const readFile = probe?.readFileSync ?? fs.readFileSync
   const unprivClone = safeReadText("/proc/sys/kernel/unprivileged_userns_clone", readFile)?.trim()
   if (unprivClone === "0") {
-    if (!probe) cachedUserNamespaceSandbox = false
+    if (cacheable) cachedUserNamespaceSandbox = false
     return false
   }
   const maxUserNs = safeReadText("/proc/sys/user/max_user_namespaces", readFile)?.trim()
   if (maxUserNs === "0") {
-    if (!probe) cachedUserNamespaceSandbox = false
+    if (cacheable) cachedUserNamespaceSandbox = false
     return false
   }
 
@@ -223,6 +235,38 @@ export function findPlaywrightChromium(
   return findLinuxCachedChromium(runtimeEnv, probe, exists)
 }
 
+function sanitizeBrowserEnv(runtimeEnv: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(runtimeEnv).filter(
+      (entry): entry is [string, string] =>
+        typeof entry[1] === "string" &&
+        !/proxy/i.test(entry[0]) &&
+        !/(TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)(_|$)/i.test(entry[0]),
+    ),
+  )
+}
+
+function resolveLaunchTarget(
+  system: boolean,
+  platform: NodeJS.Platform,
+  runtimeEnv: Record<string, string | undefined>,
+  effectiveProbe: BrowserRuntimeProbe | undefined,
+  exists: (candidate: string) => boolean,
+): Pick<LaunchOptions, "channel" | "executablePath"> {
+  if (system) {
+    const trimmed = platform === "linux" ? runtimeEnv.CHROME_PATH?.trim() : undefined
+    return trimmed && exists(trimmed) ? { executablePath: trimmed } : { channel: "chrome" }
+  }
+  const resolved = findPlaywrightChromium(runtimeEnv, effectiveProbe)
+  if (!resolved) return {}
+  if (effectiveProbe?.playwrightExecutablePath !== undefined) return { executablePath: resolved.executablePath }
+  try {
+    return resolved.executablePath !== chromium.executablePath() ? { executablePath: resolved.executablePath } : {}
+  } catch {
+    return { executablePath: resolved.executablePath }
+  }
+}
+
 export function options(
   system: boolean,
   port?: number,
@@ -230,37 +274,20 @@ export function options(
   probe?: BrowserRuntimeProbe,
 ): LaunchOptions {
   const runtimeEnv = effectiveEnv(env, probe)
-  const effectiveProbe = probe ? { ...probe, env: runtimeEnv } : { env: runtimeEnv }
-  const noSandbox =
-    (effectiveProbe.platform ?? process.platform) === "linux" && !hasUserNamespaceSandbox(effectiveProbe)
-  const resolved = !system ? findPlaywrightChromium(runtimeEnv, effectiveProbe) : undefined
-  const shouldSetExecutable =
-    resolved !== undefined &&
-    (probe?.playwrightExecutablePath !== undefined ||
-      (() => {
-        try {
-          return resolved.executablePath !== chromium.executablePath()
-        } catch {
-          return true
-        }
-      })())
+  const platform = probe?.platform ?? process.platform
+  const exists = probe?.existsSync ?? fs.existsSync
+  const effectiveProbe = probe ? { ...probe, env: runtimeEnv } : env === process.env ? undefined : { env: runtimeEnv }
+  const noSandbox = platform === "linux" && !hasUserNamespaceSandbox(effectiveProbe)
 
   return {
     chromiumSandbox: !noSandbox,
     headless: true,
-    env: Object.fromEntries(
-      Object.entries(runtimeEnv).filter(
-        ([key, value]) =>
-          typeof value === "string" &&
-          !/proxy/i.test(key) &&
-          !/(TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)(_|$)/i.test(key),
-      ),
-    ),
+    env: sanitizeBrowserEnv(runtimeEnv),
     args: [
       "--no-proxy-server",
       ...(noSandbox ? ["--no-sandbox"] : []),
       ...(port ? ["--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`] : []),
     ],
-    ...(system ? { channel: "chrome" } : shouldSetExecutable ? { executablePath: resolved.executablePath } : {}),
+    ...resolveLaunchTarget(system, platform, runtimeEnv, effectiveProbe, exists),
   }
 }

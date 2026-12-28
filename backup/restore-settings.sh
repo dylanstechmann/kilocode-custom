@@ -2,10 +2,59 @@
 set -euo pipefail
 umask 077
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-workspace="${KILO_WORKSPACE:-/workspace}"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+raw_workspace="${KILO_WORKSPACE:-/workspace}"
+
+resolve_abs_path() {
+  local target="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m -- "$target"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target"
+  else
+    printf '%s\n' "$target"
+  fi
+}
+
+home_dir="$(resolve_abs_path "$HOME")"
+workspace="$(resolve_abs_path "$raw_workspace")"
+
+if [[ -z "$home_dir" || "$home_dir" == "/" || "$home_dir" != /* ]]; then
+  printf 'Refusing to restore: invalid HOME path (%s)\n' "$HOME" >&2
+  exit 1
+fi
+if [[ -z "$workspace" || "$workspace" == "/" || "$workspace" != /* ]]; then
+  printf 'Refusing to restore: invalid KILO_WORKSPACE path (%s)\n' "$raw_workspace" >&2
+  exit 1
+fi
+if [[ -L "$raw_workspace" ]]; then
+  printf 'Refusing to restore: KILO_WORKSPACE (%s) is a symlink.\n' "$raw_workspace" >&2
+  exit 1
+fi
+
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-archive="${HOME}/.local/share/kilocode-custom-settings-restore/${stamp}"
+archive="${home_dir}/.local/share/kilocode-custom-settings-restore/${stamp}"
+
+assert_not_symlink_chain() {
+  local dest="$1"
+  local base="$2"
+  local rel="${dest#"$base"/}"
+  if [[ "$rel" == "$dest" ]]; then
+    printf 'Refusing to write outside %s: %s\n' "$base" "$dest" >&2
+    exit 1
+  fi
+  local cur="$base"
+  local part
+  IFS='/' read -r -a parts <<< "$rel"
+  for part in "${parts[@]}"; do
+    [[ -z "$part" ]] && continue
+    cur="${cur}/${part}"
+    if [[ -L "$cur" ]]; then
+      printf 'Refusing to overwrite symlink path: %s\n' "$cur" >&2
+      exit 1
+    fi
+  done
+}
 
 save() {
   local dest="$1"
@@ -20,26 +69,34 @@ save() {
 put() {
   local src="$1"
   local dest="$2"
+  local base="$3"
+  assert_not_symlink_chain "$dest" "$base"
   save "$dest"
   mkdir -p "$(dirname "$dest")"
   install -m 600 "$src" "$dest"
 }
 
-put "$root/settings/kilo/kilo.jsonc" "$HOME/.config/kilo/kilo.jsonc"
-put "$root/settings/kilo/opencode.json" "$HOME/.config/kilo/opencode.json"
-put "$root/settings/kilo/tui.json" "$HOME/.config/kilo/tui.json"
-put "$root/settings/kilo/colab-mcp.md" "$HOME/.config/kilo/colab-mcp.md"
-put "$root/settings/vscode/settings.json" "$workspace/.vscode/settings.json"
-put "$root/settings/vscode/mcp.json" "$workspace/.vscode/mcp.json"
-put "$root/workspace/kilo.jsonc" "$workspace/.kilo/kilo.jsonc"
+put "$root/settings/kilo/kilo.jsonc" "$home_dir/.config/kilo/kilo.jsonc" "$home_dir"
+put "$root/settings/kilo/opencode.json" "$home_dir/.config/kilo/opencode.json" "$home_dir"
+put "$root/settings/kilo/tui.json" "$home_dir/.config/kilo/tui.json" "$home_dir"
+put "$root/settings/kilo/colab-mcp.md" "$home_dir/.config/kilo/colab-mcp.md" "$home_dir"
+put "$root/settings/vscode/settings.json" "$workspace/.vscode/settings.json" "$workspace"
+put "$root/settings/vscode/mcp.json" "$workspace/.vscode/mcp.json" "$workspace"
+put "$root/workspace/kilo.jsonc" "$workspace/.kilo/kilo.jsonc" "$workspace"
 
 for skill in "$root"/settings/skills/*; do
+  [[ -e "$skill" ]] || continue
   name="$(basename "$skill")"
-  save "$HOME/.kilo/skills/$name"
-  mkdir -p "$HOME/.kilo/skills"
-  rm -rf "$HOME/.kilo/skills/$name"
-  cp -a "$skill" "$HOME/.kilo/skills/$name"
+  if [[ "$name" == "." || "$name" == ".." || "$name" == */* ]]; then
+    continue
+  fi
+  target_skill="$home_dir/.kilo/skills/$name"
+  assert_not_symlink_chain "$target_skill" "$home_dir"
+  save "$target_skill"
+  mkdir -p "$home_dir/.kilo/skills"
+  rm -rf -- "$target_skill"
+  cp -a "$skill" "$target_skill"
 done
 
 printf 'Previous files, if any, were saved under:\n%s\n' "$archive"
-printf 'Settings restored. Fill REPLACE_WITH_... placeholders ONLY in %s/.config/kilo/kilo.jsonc (never in backup/), review local paths, and restart Kilo/VS Code.\n' "$HOME"
+printf 'Settings restored. Fill REPLACE_WITH_... placeholders ONLY in %s/.config/kilo/kilo.jsonc (never in backup/), review local paths and permissions, and restart Kilo/VS Code.\n' "$home_dir"

@@ -7,6 +7,7 @@ import { ConfigParse } from "@/config/parse"
 import { ConfigV2Compat } from "@/config/v2-compat"
 import { Filesystem } from "@/util/filesystem"
 import { isRecord } from "@/util/record"
+import { stripRedactedSecrets } from "@/kilocode/account/public-config"
 import { KilocodeConfigOverlay } from "./overlay"
 import { Excess } from "./excess"
 
@@ -54,14 +55,15 @@ export namespace KilocodeConfigWriter {
       }
     }
 
-    const keys = Excess.keys(Config.Info, input.set)
+    const cleanSet = input.set ? stripRedactedSecrets(input.set) : undefined
+    const keys = Excess.keys(Config.Info, cleanSet)
     if (keys.length) {
       throw new ConfigErrorV1.InvalidError({
         path: target.path,
         issues: [{ message: Excess.issue(keys), path: [] }],
       })
     }
-    const patch = KilocodeConfigOverlay.patch({ scope: input.scope, set: input.set, unset: input.unset })
+    const patch = KilocodeConfigOverlay.patch({ scope: input.scope, set: cleanSet, unset: input.unset })
     if (Object.keys(patch).length === 0) return { ok: true, target, changed: false, sandboxChanged: false }
     await mkdir(path.dirname(target.path), { recursive: true })
     await input.beforeWrite?.()

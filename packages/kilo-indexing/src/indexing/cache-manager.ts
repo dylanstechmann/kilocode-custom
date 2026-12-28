@@ -1,4 +1,4 @@
-import { createHash } from "crypto"
+import { createHash, randomUUID } from "crypto"
 import fs from "fs/promises"
 import path from "path"
 import type { ICacheManager } from "./interfaces/cache"
@@ -51,9 +51,14 @@ export class CacheManager implements ICacheManager {
 
   private async performSave(): Promise<void> {
     await fs.mkdir(path.dirname(this.cachePath), { recursive: true })
-    const tmp = `${this.cachePath}.tmp`
-    await fs.writeFile(tmp, JSON.stringify(this.fileHashes), "utf-8")
-    await fs.rename(tmp, this.cachePath)
+    const tmp = `${this.cachePath}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await fs.writeFile(tmp, JSON.stringify(this.fileHashes), "utf-8")
+      await fs.rename(tmp, this.cachePath)
+    } catch (err) {
+      await fs.rm(tmp, { force: true }).catch(() => undefined)
+      throw err
+    }
   }
 
   async flush(): Promise<void> {

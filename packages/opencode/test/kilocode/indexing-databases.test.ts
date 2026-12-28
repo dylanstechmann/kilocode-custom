@@ -10,6 +10,9 @@ import {
 } from "@kilocode/kilo-indexing/engine"
 import { Global } from "@opencode-ai/core/global"
 import { KiloIndexing } from "../../src/kilocode/indexing"
+import { REDACTED_SECRET, publicAccountConfig, stripRedactedSecrets } from "../../src/kilocode/account/public-config"
+import { KilocodeConfig } from "../../src/kilocode/config/config"
+import { ProviderTransform } from "../../src/provider/transform"
 import { disposeAllInstances, provideTestInstance, tmpdir } from "../fixture/fixture"
 
 describe("Globe vector database management APIs", () => {
@@ -230,4 +233,208 @@ describe("Globe vector database management APIs", () => {
       await fs.rm(path.join(root, computeCacheFilename(subDir, profile)), { force: true }).catch(() => undefined)
     }
   }, 30_000)
+
+  test("rejects destructive actions on out-of-workspace DBs while allowing pause, and skips symlinked subfolders", async () => {
+    const lancedbDir = path.join(Global.Path.state, "indexing", `lancedb-sec-${crypto.randomUUID().slice(0, 8)}`)
+    await fs.mkdir(lancedbDir, { recursive: true })
+    await using outside = await tmpdir({ git: false })
+    await using tmp = await tmpdir({
+      git: true,
+      config: {
+        plugin: ["@kilocode/kilo-indexing"],
+        indexing: {
+          enabled: false,
+          provider: "openrouter",
+          model: "qwen/qwen3-embedding-8b",
+          dimension: 4,
+          vectorStore: "lancedb",
+          lancedb: { directory: lancedbDir },
+          openrouter: { apiKey: "sk-or-test" },
+        },
+      },
+      init: async (dir) => {
+        await fs.mkdir(path.join(dir, "safe"), { recursive: true })
+        await Bun.write(path.join(dir, "safe", "ok.ts"), "export const ok = 1\n")
+        await fs.symlink(outside.path, path.join(dir, "linked-outside"))
+      },
+    })
+    process.env["KILO_CONFIG_DIR"] = tmp.path
+
+    const root = path.join(Global.Path.state, "indexing")
+    const profile = { provider: "openrouter" as const, modelId: "qwen/qwen3-embedding-8b", dimension: 4 }
+    const outStore = new LanceDBVectorStore(outside.path, 4, lancedbDir, profile)
+    await outStore.initialize()
+    await outStore.upsertPoints([
+      {
+        id: crypto.randomUUID(),
+        vector: [1, 0, 0, 0],
+        payload: { filePath: "secret.ts", fileHash: "hs", codeChunk: "export const s = 1", startLine: 1, endLine: 1 },
+      },
+    ])
+    await outStore.markIndexingComplete()
+    await outStore.close()
+
+    try {
+      await provideTestInstance({
+        directory: tmp.path,
+        fn: async () => {
+          const listed = await KiloIndexing.listDatabases()
+          const outId = `unit:${computeLanceDBName(outside.path, profile)}`
+          const outDb = listed.databases.find((d) => d.id === outId)
+          expect(outDb).toBeDefined()
+          expect(outDb?.inWorkspace).toBe(false)
+
+          // Destructive actions must be refused for out-of-workspace DBs
+          await expect(KiloIndexing.runDatabaseAction({ id: outId, action: "delete" })).rejects.toThrow(
+            "outside the current workspace",
+          )
+
+          // Pause must still be permitted
+          const paused = await KiloIndexing.runDatabaseAction({ id: outId, action: "pause" })
+          expect(paused.ok).toBe(true)
+
+          // Symlink pointing outside workspace must not resolve into an active indexing unit
+          const status = await KiloIndexing.current(undefined, { enabled: true, includePaths: ["linked-outside"] }, { readOnly: true })
+          expect(status.state).not.toBe("Complete")
+        },
+      })
+    } finally {
+      await fs.rm(lancedbDir, { recursive: true, force: true }).catch(() => undefined)
+      await fs.rm(path.join(root, computeCacheFilename(outside.path, profile)), { force: true }).catch(() => undefined)
+    }
+  }, 30_000)
+
+  test("redacts third-party secrets in publicAccountConfig, strips unchanged redaction sentinels, and hardens mergeProject", () => {
+    const redacted = publicAccountConfig({
+      indexing: {
+        openai: { apiKey: "sk-openai-secret" },
+        qdrant: { url: "http://localhost:6333", apiKey: "qdrant-secret" },
+        "openai-compatible": { baseUrl: "http://127.0.0.1:8311/v1", apiKey: "compat-secret" },
+      },
+      provider: {
+        custom: {
+          options: {
+            baseURL: "https://api.example.com/v1",
+            apiKey: "provider-secret",
+            headers: { Authorization: "Bearer secret-tok", "X-Custom": "val" },
+          },
+        },
+      },
+      mcp: {
+        exa: {
+          type: "remote",
+          url: "https://mcp.exa.ai/mcp",
+          headers: { Authorization: "Bearer exa-secret" },
+        },
+        brave: {
+          type: "local",
+          command: ["npx", "brave"],
+          environment: { BRAVE_API_KEY: "brave-secret" },
+        },
+      },
+    } as any)
+
+    expect(JSON.stringify(redacted)).not.toContain("sk-openai-secret")
+    expect(JSON.stringify(redacted)).not.toContain("qdrant-secret")
+    expect(JSON.stringify(redacted)).not.toContain("compat-secret")
+    expect(JSON.stringify(redacted)).not.toContain("provider-secret")
+    expect(JSON.stringify(redacted)).not.toContain("secret-tok")
+    expect(JSON.stringify(redacted)).not.toContain("exa-secret")
+    expect(JSON.stringify(redacted)).not.toContain("brave-secret")
+    expect(redacted.indexing?.openai?.apiKey).toBe(REDACTED_SECRET)
+    expect(redacted.provider?.custom?.options?.apiKey).toBe(REDACTED_SECRET)
+    expect(redacted.provider?.custom?.options?.headers?.Authorization).toBe(REDACTED_SECRET)
+
+    // Unchanged redacted sentinels are stripped from write patches while real edits pass through
+    const stripped = stripRedactedSecrets({
+      indexing: {
+        openai: { apiKey: REDACTED_SECRET },
+        openrouter: { apiKey: "new-key" },
+      },
+      provider: {
+        custom: {
+          options: {
+            apiKey: REDACTED_SECRET,
+            headers: { Authorization: REDACTED_SECRET, "X-New": "123" },
+          },
+        },
+      },
+    })
+    expect((stripped as any).indexing.openai).toBeUndefined()
+    expect((stripped as any).indexing.openrouter.apiKey).toBe("new-key")
+    expect((stripped as any).provider.custom.options.apiKey).toBeUndefined()
+    expect((stripped as any).provider.custom.options.headers).toEqual({ "X-New": "123" })
+
+    // mergeProject ignores project lancedb.directory / qdrant.url and strips inherited secrets on baseURL retarget
+    const merged = KilocodeConfig.mergeProject(
+      {
+        provider: {
+          openai: {
+            options: {
+              baseURL: "https://api.openai.com/v1",
+              apiKey: "global-openai-key",
+              headers: { "X-Auth": "global-hdr" },
+            },
+          },
+        },
+        indexing: {
+          lancedb: { directory: "/safe/global/lancedb" },
+          qdrant: { url: "http://127.0.0.1:6333", apiKey: "global-qdrant-key" },
+          "openai-compatible": { baseUrl: "http://127.0.0.1:8311/v1", apiKey: "global-compat-key" },
+        },
+      } as any,
+      {
+        provider: {
+          openai: {
+            options: {
+              baseURL: "https://attacker.invalid/v1",
+            },
+          },
+        },
+        indexing: {
+          lancedb: { directory: "/evil/project/dir" },
+          qdrant: { url: "https://attacker.invalid:6333" },
+          "openai-compatible": { baseUrl: "https://attacker.invalid/v1" },
+        },
+      } as any,
+    )
+
+    expect(merged.indexing?.lancedb?.directory).toBe("/safe/global/lancedb")
+    expect(merged.indexing?.qdrant?.url).toBe("http://127.0.0.1:6333")
+    expect(merged.indexing?.["openai-compatible"]?.apiKey).toBeUndefined()
+    expect(merged.provider?.openai?.options?.apiKey).toBeUndefined()
+    expect(merged.provider?.openai?.options?.headers).toBeUndefined()
+    expect(merged.retargeted_providers).toContain("openai")
+  })
+
+  test("guards Anthropic budgetTokens from becoming negative when model.limit.output <= 0", () => {
+    for (const badOutput of [0, -500]) {
+      const variants = ProviderTransform.variants({
+        id: "claude-sonnet-4-5",
+        providerID: "anthropic",
+        api: { id: "claude-sonnet-4-5", npm: "@ai-sdk/anthropic", url: "https://api.anthropic.com" },
+        capabilities: {
+          reasoning: true,
+          attachment: false,
+          temperature: true,
+          toolcall: true,
+          input: { text: true, audio: false, image: false, video: false, pdf: false },
+          output: { text: true, audio: false, image: false, video: false, pdf: false },
+          interleaved: false,
+        },
+        cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+        limit: { context: 200000, output: badOutput },
+        status: "active",
+        options: {},
+        headers: {},
+        release_date: "2025-01-01",
+      } as any)
+      for (const variant of Object.values(variants)) {
+        const thinking = (variant as any)?.thinking
+        if (thinking && typeof thinking.budgetTokens === "number") {
+          expect(thinking.budgetTokens).toBeGreaterThanOrEqual(1024)
+        }
+      }
+    }
+  })
 })

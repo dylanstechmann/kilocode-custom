@@ -96,6 +96,8 @@ const GROUP_TABS: Record<string, string> = {
 /** Rows whose group tab differs from the tab that actually renders them. */
 const KEY_TAB_OVERRIDES: Record<string, string> = {
   "settings.context.compactionModel.title": "models",
+  "settings.providers.openrouterSorting.title": "providers",
+  "settings.providers.openrouterRouting.title": "providers",
 }
 
 /** i18n `*.title` keys under a mapped group that are not rendered rows. */

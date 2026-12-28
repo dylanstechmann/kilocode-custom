@@ -108,8 +108,6 @@ export interface SessionIndexingOverride {
   model?: string | null
   dimension?: number | null
   vectorStore?: "lancedb" | "qdrant" | null
-  lancedbDirectory?: string | null
-  qdrantUrl?: string | null
   openrouterSpecificProvider?: string | null
   includePaths?: string[] | null
   fileExtensions?: string[] | null

@@ -237,6 +237,7 @@ const layer = Layer.effect(
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service // kilocode_change
 
+    // kilocode_change start
     const sessionConfig = (sessionID?: SessionID) =>
       Effect.gen(function* () {
         const base = yield* config.get()
@@ -244,14 +245,15 @@ const layer = Layer.effect(
         const tab = yield* resolveSessionTabConfig(sessionID).pipe(Effect.provideService(Session.Service, session))
         return mergeSessionTabConfig(base, tab)
       })
+    // kilocode_change end
 
     const isOverflow = Effect.fn("SessionCompaction.isOverflow")(function* (input: {
       tokens: SessionV1.Assistant["tokens"]
       model: Provider.Model
-      sessionID?: SessionID
+      sessionID?: SessionID // kilocode_change
     }) {
       return overflow({
-        cfg: yield* sessionConfig(input.sessionID),
+        cfg: yield* sessionConfig(input.sessionID), // kilocode_change
         tokens: input.tokens,
         model: input.model,
         outputTokenMax: flags.outputTokenMax,
@@ -445,6 +447,7 @@ const layer = Layer.effect(
       }
       // kilocode_change end
 
+      // kilocode_change start
       const cfg = yield* sessionConfig(input.sessionID)
       const agent = yield* agents.get("compaction")
       const tabCompactionModel = cfg.agent?.compaction?.model ? Provider.parseModel(cfg.agent.compaction.model) : undefined
@@ -452,6 +455,7 @@ const layer = Layer.effect(
       const model = compactionModelRef
         ? yield* provider.getModel(compactionModelRef.providerID, compactionModelRef.modelID).pipe(Effect.orDie)
         : yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
+      // kilocode_change end
       const history = compactionPart && messages.at(-1)?.info.id === input.parentID ? messages.slice(0, -1) : messages
       const prior = completedCompactions(history)
       const hidden = new Set(prior.flatMap((item) => [item.userIndex, item.assistantIndex]))

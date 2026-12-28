@@ -1746,7 +1746,7 @@ export const layer = Layer.effect(
         if (
           lastFinished &&
           lastFinished.summary !== true &&
-          (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model, sessionID }))
+          (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model, sessionID })) // kilocode_change
         ) {
           // kilocode_change start
           const guard = KiloSessionPrompt.guardCompactionAttempt({
@@ -1841,15 +1841,17 @@ export const layer = Layer.effect(
               )
             : undefined
           // kilocode_change end
+          // kilocode_change start
           const currentSession = yield* sessions
             .get(sessionID)
             .pipe(Effect.catchCause(() => Effect.succeed(session)))
           const tabConfig = yield* resolveSessionTabConfig(sessionID).pipe(
             Effect.provideService(Session.Service, sessions),
           )
+          // kilocode_change end
           const tools = yield* SessionTools.resolve({
             agent,
-            session: currentSession,
+            session: currentSession, // kilocode_change
             model,
             processor: handle,
             namedAgentTypes, // kilocode_change
@@ -1943,7 +1945,7 @@ export const layer = Layer.effect(
             }),
             // kilocode_change end
             sessionID,
-            parentSessionID: currentSession.parentID,
+            parentSessionID: currentSession.parentID, // kilocode_change
             system,
             messages: [
               ...modelMsgs,

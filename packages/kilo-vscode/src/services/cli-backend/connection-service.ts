@@ -68,6 +68,7 @@ function sameSet(a: Set<string>, b: Set<string>): boolean {
 // Poll /global/health every 10 seconds.
 // This provides a second detection channel for server death independent of the SSE heartbeat.
 const HEALTH_POLL_INTERVAL_MS = 10_000
+const SSE_CONNECT_TIMEOUT_MS = 30_000
 const PERMISSION_RESPONSE_TTL_MS = 60_000
 const PERMISSION_RESPONSE_LIMIT = 256
 
@@ -96,6 +97,7 @@ export class KiloConnectionService {
   private state: ConnectionState = "disconnected"
   private error: Error | null = null
   private connectPromise: Promise<void> | null = null
+  private abortPendingConnect: ((error: Error) => void) | null = null
   private healthPollTimer: ReturnType<typeof setInterval> | null = null
 
   private readonly eventListeners: Set<SSEEventListener> = new Set()
@@ -844,6 +846,9 @@ export class KiloConnectionService {
    */
   dispose(): void {
     this.stopHealthPoll()
+    const cancel = this.abortPendingConnect
+    this.abortPendingConnect = null
+    cancel?.(new Error("Connection service disposed while connecting"))
     this.sseClient?.dispose()
     this.serverManager.dispose()
     this.eventListeners.clear()
@@ -892,6 +897,17 @@ export class KiloConnectionService {
     this.info = null
     this.state = "disconnected"
     this.error = null
+  }
+
+  async disposeAsync(timeoutMs = 2000): Promise<void> {
+    this.stopHealthPoll()
+    const cancel = this.abortPendingConnect
+    this.abortPendingConnect = null
+    cancel?.(new Error("Connection service disposed while connecting"))
+    this.sseClient?.dispose()
+    const serverShutdown = this.serverManager.disposeAsync(timeoutMs)
+    this.dispose()
+    await serverShutdown
   }
 
   private setState(state: ConnectionState, error?: Error): void {
@@ -1001,13 +1017,42 @@ export class KiloConnectionService {
     this.sseClient = sse
 
     // Wait until SSE yields its first server event before resolving connect().
-    // Initial stream failures are handled by the adapter reconnect loop.
+    // Bound the wait so a stalled SSE stream or dispose() never hangs connect() indefinitely.
     let resolveConnected: (() => void) | null = null
     let rejectConnected: ((error: Error) => void) | null = null
+    let connectTimer: ReturnType<typeof setTimeout> | null = null
+    const settleSuccess = () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer)
+        connectTimer = null
+      }
+      if (this.abortPendingConnect === settleFailure) this.abortPendingConnect = null
+      const res = resolveConnected
+      resolveConnected = null
+      rejectConnected = null
+      res?.()
+    }
+    const settleFailure = (err: Error) => {
+      if (connectTimer) {
+        clearTimeout(connectTimer)
+        connectTimer = null
+      }
+      if (this.abortPendingConnect === settleFailure) this.abortPendingConnect = null
+      const rej = rejectConnected
+      resolveConnected = null
+      rejectConnected = null
+      rej?.(err)
+    }
     const connectedPromise = new Promise<void>((resolve, reject) => {
       resolveConnected = resolve
       rejectConnected = reject
     })
+    this.abortPendingConnect = settleFailure
+    connectTimer = setTimeout(() => {
+      sse.disconnect()
+      settleFailure(new Error(`SSE connection timed out after ${SSE_CONNECT_TIMEOUT_MS}ms`))
+    }, SSE_CONNECT_TIMEOUT_MS)
+    connectTimer.unref?.()
 
     let didConnect = false
 
@@ -1028,9 +1073,7 @@ export class KiloConnectionService {
     sse.onStateChange((sseState) => {
       if (this.sseClient !== sse) {
         if (!didConnect && sseState === "disconnected") {
-          rejectConnected?.(new Error(`SSE connection ended in state: ${sseState}`))
-          resolveConnected = null
-          rejectConnected = null
+          settleFailure(new Error(`SSE connection ended in state: ${sseState}`))
         }
         return
       }
@@ -1039,17 +1082,13 @@ export class KiloConnectionService {
 
       if (sseState === "connected") {
         didConnect = true
-        resolveConnected?.()
-        resolveConnected = null
-        rejectConnected = null
+        settleSuccess()
         this.flushViewed()
         return
       }
 
       if (!didConnect && sseState === "disconnected") {
-        rejectConnected?.(new Error(`SSE connection ended in state: ${sseState}`))
-        resolveConnected = null
-        rejectConnected = null
+        settleFailure(new Error(`SSE connection ended in state: ${sseState}`))
       }
     })
 
