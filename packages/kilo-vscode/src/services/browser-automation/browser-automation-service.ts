@@ -60,7 +60,7 @@ export class BrowserAutomationService implements vscode.Disposable {
    * Re-register the MCP server after the CLI backend reconnects.
    */
   reregisterIfEnabled(): Promise<void> {
-    return this.enqueue(() => this.apply())
+    return this.enqueue(() => this.apply(false, true))
   }
 
   ready(directory: string): Promise<void> {
@@ -73,7 +73,7 @@ export class BrowserAutomationService implements vscode.Disposable {
       // A prompt can arrive before the disposal event or before MCP startup finishes.
       const { data: status } = await client.mcp.status({ directory: dir }, { throwOnError: true })
       const server = status[BrowserAutomationService.MCP_SERVER_NAME]
-      if (server?.status === "connected") return
+      if (server?.status === "connected" || BrowserAutomationService.hasOtherPlaywright(status)) return
       // A failed server stays failed until settings change, reconnect, or
       // disposal. Do not spawn another npx attempt on every prompt.
       if (server?.status === "failed") throw BrowserAutomationService.failure((server as { error?: string }).error)
@@ -130,7 +130,7 @@ export class BrowserAutomationService implements vscode.Disposable {
     return next
   }
 
-  private async apply(reconcile = false): Promise<void> {
+  private async apply(reconcile = false, reuseConnected = false): Promise<void> {
     if (this.disposed) return
     if (!this.enabled()) {
       await this.unregister()
@@ -143,7 +143,7 @@ export class BrowserAutomationService implements vscode.Disposable {
     const dirs = this.directories()
     const removed = [...this.registered].filter((dir) => !dirs.includes(dir))
     if (removed.length) await this.unregister(removed)
-    await this.register(reconcile ? dirs.filter((dir) => !this.registered.has(dir)) : dirs)
+    await this.register(reconcile ? dirs.filter((dir) => !this.registered.has(dir)) : dirs, reuseConnected)
   }
 
   private enabled(): boolean {
@@ -153,7 +153,8 @@ export class BrowserAutomationService implements vscode.Disposable {
   private command(): string[] {
     return playwrightCommand({
       headless: inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "headless", false) === true,
-      useSystemChrome: inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "useSystemChrome", true) === true,
+      useSystemChrome:
+        inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "useSystemChrome", true) === true,
     })
   }
 
@@ -163,13 +164,34 @@ export class BrowserAutomationService implements vscode.Disposable {
     return [...new Set(dirs)]
   }
 
-  private async register(dirs: string[]): Promise<void> {
+  private static hasOtherPlaywright(status: Record<string, { status?: string }> | undefined): boolean {
+    if (!status) return false
+    for (const [name, entry] of Object.entries(status)) {
+      if (name === BrowserAutomationService.MCP_SERVER_NAME) continue
+      if (entry?.status === "connected" && /(?:^|[-_])playwright(?:$|[-_])/i.test(name)) return true
+    }
+    return false
+  }
+
+  private async register(dirs: string[], reuseConnected = false): Promise<void> {
     const client = this.getClient()
     if (!client) return
     const command = this.command()
     let failure: unknown
     for (const directory of dirs) {
       try {
+        if (typeof client.mcp.status === "function") {
+          const existing = await client.mcp.status({ directory }, { throwOnError: true }).catch(() => undefined)
+          const map = existing?.data
+          if (reuseConnected && map?.[BrowserAutomationService.MCP_SERVER_NAME]?.status === "connected") {
+            this.registered.add(directory)
+            continue
+          }
+          if (BrowserAutomationService.hasOtherPlaywright(map)) {
+            this.registered.delete(directory)
+            continue
+          }
+        }
         const { data: status } = await client.mcp.add(
           {
             name: BrowserAutomationService.MCP_SERVER_NAME,

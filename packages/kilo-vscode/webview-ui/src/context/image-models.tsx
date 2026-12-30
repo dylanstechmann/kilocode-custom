@@ -20,17 +20,18 @@ export const ImageModelsProvider: ParentComponent = (props) => {
 
   const request = () => vscode.postMessage({ type: "requestImageModels" })
 
+  // Retry once after a delay in case the backend wasn't ready for the initial request.
+  const retry = setTimeout(request, 3000)
+
   const unsubscribe = vscode.onMessage((message: ExtensionMessage) => {
     if (message.type !== "imageModelsLoaded") return
+    clearTimeout(retry)
     setModels(message.models)
   })
 
   request()
 
-  // Retry once after a delay in case the backend wasn't ready for the initial request.
-  const retry = setTimeout(request, 3000)
   onCleanup(() => clearTimeout(retry))
-
   onCleanup(unsubscribe)
 
   return <ImageModelsContext.Provider value={{ models }}>{props.children}</ImageModelsContext.Provider>

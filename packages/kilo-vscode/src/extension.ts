@@ -108,9 +108,9 @@ export async function activate(context: vscode.ExtensionContext) {
   mcpAuth(connectionService, { onUrl: showAuthUrl })
 
   // Manages the built-in Playwright MCP server for ordinary sessions. This is
-  // independent from the Agent Manager browser broker above.
+  // independent from the Agent Manager browser broker above. Registration runs
+  // once the CLI backend transitions to "connected" (see onStateChange below).
   const browserAutomationService = new BrowserAutomationService(connectionService)
-  void browserAutomationService.syncWithSettings()
   const notebookBridge = createNotebookBridge(connectionService)
   let restore = context.workspaceState.get<RestoreState>(RESTORE_KEY) ?? {}
   const remember = (patch: RestoreState) => {

@@ -657,6 +657,26 @@ export const ShellTool = Tool.define(
           const handle = yield* spawner.spawn(process.platform === "win32" ? child : SpawnExit.attach(child))
           // kilocode_change end
 
+          // kilocode_change start - throttle streaming tool progress metadata writes to avoid O(N^2) SQLite/event amplification
+          const METADATA_INTERVAL_MS = 75
+          let lastMetadataAt = 0
+          let dirty = false
+          const emitMetadata = (force = false) => {
+            const now = Date.now()
+            if (!force && lastMetadataAt > 0 && now - lastMetadataAt < METADATA_INTERVAL_MS) {
+              dirty = true
+              return Effect.void
+            }
+            lastMetadataAt = now
+            dirty = false
+            return ctx.metadata({
+              metadata: {
+                output: last,
+              },
+            })
+          }
+          // kilocode_change end
+
           const reader = yield* Effect.forkScoped(
             // kilocode_change - keep the fiber so trailing output can be drained
             Stream.runForEach(Stream.decodeText(handle.all), (chunk) => {
@@ -686,22 +706,12 @@ export const ShellTool = Tool.define(
                         full = ""
                       }),
                     ),
-                    Effect.andThen(
-                      ctx.metadata({
-                        metadata: {
-                          output: last,
-                        },
-                      }),
-                    ),
+                    Effect.andThen(emitMetadata()), // kilocode_change
                   )
                 }
               }
 
-              return ctx.metadata({
-                metadata: {
-                  output: last,
-                },
-              })
+              return emitMetadata() // kilocode_change
             }),
           )
 
@@ -732,6 +742,7 @@ export const ShellTool = Tool.define(
           // kilocode_change start - drain buffered output after foreground exit, but do not
           // keep waiting if a descendant still holds a pipe open.
           yield* Fiber.await(reader).pipe(Effect.timeout("3 seconds"), Effect.ignore)
+          if (dirty) yield* emitMetadata(true)
           // kilocode_change end
 
           return exit.kind === "exit" ? exit.code : null

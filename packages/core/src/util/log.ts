@@ -84,10 +84,13 @@ export async function init(options: Options) {
     Global.Path.log,
     options.dev ? "dev.log" : new Date().toISOString().split(".")[0].replace(/:/g, "") + ".log",
   )
+  // Avoid cross-process fs.truncate on shared dev.log (concurrent writers produce sparse NUL bytes);
+  // rotating-file-stream already caps dev.log size. Still mark the run env var for compatibility.
   const run = process.env[KILO_RUN_ID]
-  if (!options.dev || !run || process.env[initializedRunID] !== run) {
+  if (!options.dev) {
     await fs.truncate(logpath).catch(() => {})
-    if (options.dev && run) process.env[initializedRunID] = run
+  } else if (run && process.env[initializedRunID] !== run) {
+    process.env[initializedRunID] = run
   }
   const dir = path.dirname(logpath)
   const active = createStream(path.basename(logpath), {

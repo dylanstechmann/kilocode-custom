@@ -44,10 +44,28 @@ export const markInstanceForReload = (ctx: InstanceContext, next: InstanceStore.
     )
   })
 
+// kilocode_change start - lightweight slow HTTP route telemetry (excludes SSE streams)
+const SLOW_ROUTE_MS = 500
+// kilocode_change end
+
 export const disposeMiddleware: HttpMiddleware.HttpMiddleware = (effect) =>
   Effect.gen(function* () {
+    const started = Date.now() // kilocode_change
     const response = yield* effect
     const request = yield* HttpServerRequest.HttpServerRequest
+    // kilocode_change start - warn on slow non-streaming HTTP routes
+    const durationMs = Date.now() - started
+    const contentType = response.headers["content-type"] ?? ""
+    if (durationMs >= SLOW_ROUTE_MS && !contentType.includes("text/event-stream")) {
+      const pathname = request.url.split("?", 1)[0]
+      yield* Effect.logWarning("slow http route", {
+        method: request.method,
+        pathname,
+        status: response.status,
+        durationMs,
+      })
+    }
+    // kilocode_change end
     const marked = disposeAfterResponse.get(request.source)
     if (!marked) return response
     disposeAfterResponse.delete(request.source)

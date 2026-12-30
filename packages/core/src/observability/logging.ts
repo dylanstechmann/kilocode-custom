@@ -1,7 +1,24 @@
-import { Formatter, Logger, type LogLevel } from "effect"
+import { Effect, Formatter, Logger, type LogLevel } from "effect" // kilocode_change - Effect for rotating file logger
+import fs from "fs/promises" // kilocode_change
 import path from "path"
 import { Global } from "../global"
 import { runID } from "./shared"
+
+// kilocode_change start - size-bounded rotation for opencode.log
+const DEFAULT_MAX_BYTES = 10 * 1024 * 1024
+const DEFAULT_MAX_FILES = 3
+const ROTATE_CHECK_BYTES = 256 * 1024
+
+async function rotate(file: string, maxBytes: number, maxFiles: number) {
+  const stat = await fs.stat(file).catch(() => undefined)
+  if (!stat || stat.size < maxBytes) return
+  for (let i = maxFiles - 1; i >= 1; i--) {
+    const src = i === 1 ? file : `${file}.${i - 1}`
+    const dst = `${file}.${i}`
+    await fs.rename(src, dst).catch(() => {})
+  }
+}
+// kilocode_change end
 
 function formatter(id: string = runID) {
   return Logger.map(Logger.formatStructured, (output) => {
@@ -46,10 +63,94 @@ function format(input: unknown) {
   return /^[^\s="\\]+$/.test(value) ? value : JSON.stringify(value)
 }
 
-export function fileLogger(file = path.join(Global.Path.log, "opencode.log"), id: string = runID) {
-  // Do not set batchWindow to 0; it causes high idle CPU usage.
-  return Logger.toFile(formatter(id), file, { flag: "a" })
+// kilocode_change start - size-bounded rotating file logger (prevents unbounded opencode.log growth)
+export function fileLogger(
+  file = path.join(Global.Path.log, "opencode.log"),
+  id: string = runID,
+  opts?: { maxBytes?: number; maxFiles?: number },
+) {
+  const maxBytes = opts?.maxBytes ?? DEFAULT_MAX_BYTES
+  const maxFiles = opts?.maxFiles ?? DEFAULT_MAX_FILES
+  const checkAt = Math.min(ROTATE_CHECK_BYTES, maxBytes)
+  const fmt = formatter(id)
+
+  return Effect.acquireRelease(
+    Effect.promise(async () => {
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      await rotate(file, maxBytes, maxFiles)
+      let handle: fs.FileHandle | undefined = await fs.open(file, "a")
+      let pending: string[] = []
+      let pendingBytes = 0
+      let sinceCheck = 0
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let chain = Promise.resolve()
+      let closed = false
+
+      const flush = () => {
+        if (timer) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        if (pending.length === 0) return chain
+        const chunk = pending.join("")
+        const bytes = pendingBytes
+        pending = []
+        pendingBytes = 0
+        chain = chain
+          .then(async () => {
+            if (!handle) {
+              if (closed) return
+              handle = await fs.open(file, "a")
+            }
+            await handle.write(chunk)
+            sinceCheck += bytes
+            if (!closed && sinceCheck >= checkAt) {
+              sinceCheck = 0
+              const stat = await handle.stat().catch(() => undefined)
+              if (stat && stat.size >= maxBytes) {
+                await handle.close().catch(() => {})
+                handle = undefined
+                await rotate(file, maxBytes, maxFiles)
+                handle = await fs.open(file, "a")
+              }
+            }
+          })
+          .catch(() => {})
+        return chain
+      }
+
+      const logger = Logger.make((options) => {
+        if (closed) return
+        const line = fmt.log(options) + "\n"
+        pending.push(line)
+        pendingBytes += Buffer.byteLength(line)
+        if (pendingBytes >= 64 * 1024) {
+          void flush()
+          return
+        }
+        if (!timer) {
+          timer = setTimeout(() => void flush(), 50)
+          timer.unref?.()
+        }
+      })
+
+      return {
+        logger,
+        close: async () => {
+          closed = true
+          await flush()
+          await chain
+          if (handle) {
+            await handle.close().catch(() => {})
+            handle = undefined
+          }
+        },
+      }
+    }),
+    (state) => Effect.promise(() => state.close()).pipe(Effect.ignore),
+  ).pipe(Effect.map((state) => state.logger))
 }
+// kilocode_change end
 
 const stderrLogger = Logger.make((options) => process.stderr.write(formatter().log(options) + "\n"))
 

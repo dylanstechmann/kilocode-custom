@@ -772,11 +772,7 @@ export namespace KiloIndexing {
     const explicitTabDisable = sessionOverride?.enabled === false
     // Read-only HTTP GET requests must never bypass VS Code project consent.
     const consented =
-      platform === "vscode"
-        ? !readOnly && explicitTabEnable
-          ? true
-          : consent.get(project) === true
-        : true
+      platform === "vscode" ? (!readOnly && explicitTabEnable ? true : consent.get(project) === true) : true
     const hasPlugin = hasIndexingPlugin(startup.cfg.plugin)
     const auth = kiloAuth()
     const global = startup.globalConfig.indexing
@@ -789,10 +785,7 @@ export namespace KiloIndexing {
         : platform === "vscode"
           ? merged.enabled !== false
           : merged.enabled
-    const indexingConfig = input(
-      { ...merged, enabled: effectiveEnabled },
-      global,
-    )
+    const indexingConfig = input({ ...merged, enabled: effectiveEnabled }, global)
     const inheritedSort =
       indexingConfig.embedderProvider === "openrouter" && !indexingConfig.openRouterSpecificProvider
         ? (openRouterSortOverride ?? extractOpenRouterProviderSort(startup.cfg, startup.globalConfig) ?? "throughput")
@@ -895,10 +888,16 @@ export namespace KiloIndexing {
     return { units: resolvedUnits, missing: missingPaths }
   }
 
-  function mapPrefixToUnit(directoryPrefix: string | undefined, unitRelPath: string): { match: boolean; prefix?: string } {
+  function mapPrefixToUnit(
+    directoryPrefix: string | undefined,
+    unitRelPath: string,
+  ): { match: boolean; prefix?: string } {
     if (!unitRelPath) return { match: true, prefix: directoryPrefix }
     if (!directoryPrefix) return { match: true, prefix: undefined }
-    const norm = directoryPrefix.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "")
+    const norm = directoryPrefix
+      .replaceAll("\\", "/")
+      .replace(/^(?:\.\/)+/, "")
+      .replace(/\/+$/, "")
     if (!norm || norm === ".") return { match: true, prefix: undefined }
     if (norm === unitRelPath) return { match: true, prefix: undefined }
     if (norm.startsWith(`${unitRelPath}/`)) return { match: true, prefix: norm.slice(unitRelPath.length + 1) }
@@ -1591,6 +1590,24 @@ export namespace KiloIndexing {
     managed.timer.unref()
   }
 
+  // Bound concurrent unit boots so opening a workspace with many subfolder units never
+  // stampedes the main Bun event loop with 10+ simultaneous git/LanceDB initializations.
+  const BOOT_CONCURRENCY = 2
+  let activeBoots = 0
+  const bootWaiters: Array<() => void> = []
+  async function withBootPermit<T>(fn: () => Promise<T>): Promise<T> {
+    if (activeBoots >= BOOT_CONCURRENCY) {
+      await new Promise<void>((resolve) => bootWaiters.push(resolve))
+    }
+    activeBoots++
+    try {
+      return await fn()
+    } finally {
+      activeBoots--
+      bootWaiters.shift()?.()
+    }
+  }
+
   function startUnit(spec: UnitSpec, instance: InstanceContext, attempt = 0, retiring?: Promise<void>): Cache {
     const gate = Promise.withResolvers<Entry>()
     void gate.promise.catch(() => {})
@@ -1615,7 +1632,7 @@ export namespace KiloIndexing {
       reject: gate.reject,
       controller: new AbortController(),
       promise: Promise.resolve(retiring)
-        .then(Instance.bind(() => boot(next, attempt, spec.baseline)))
+        .then(Instance.bind(() => withBootPermit(() => boot(next, attempt, spec.baseline))))
         .then(
           Instance.bind(async (entry) => {
             if (next.disposed) await entry.dispose()
@@ -1968,8 +1985,7 @@ export namespace KiloIndexing {
         const defaultScopeChanged =
           existing.isDefaultConfig &&
           nextDefaultRelPaths !== undefined &&
-          (!nextDefaultRelPaths.has(existing.relPath) ||
-            (existing.isDefault && nextDefaultUnitCount !== 1))
+          (!nextDefaultRelPaths.has(existing.relPath) || (existing.isDefault && nextDefaultUnitCount !== 1))
         if (!defaultScopeChanged && next.fingerprint === existing.fingerprint) {
           log.info("preserving running indexing worker after non-indexing config change", {
             workspacePath: existing.unitDir,
@@ -2014,7 +2030,9 @@ export namespace KiloIndexing {
     const project = (await AppRuntime.runPromise(primaryWorktree(dir))) ?? dir
     if (consent.get(project) === enabled) return
     consent.set(project, enabled)
-    const dirs = [...workspaceUnits.keys()].filter((workspaceDir) => (projects.get(workspaceDir) ?? workspaceDir) === project)
+    const dirs = [...workspaceUnits.keys()].filter(
+      (workspaceDir) => (projects.get(workspaceDir) ?? workspaceDir) === project,
+    )
     for (const workspaceDir of dirs) {
       const keys = [...(workspaceUnits.get(workspaceDir) ?? [])]
       for (const key of keys) {
@@ -2111,10 +2129,7 @@ export namespace KiloIndexing {
     )
   }
 
-  export async function rescan(
-    sessionID?: string,
-    inlineOverride?: SessionIndexingOverride | null,
-  ): Promise<Status> {
+  export async function rescan(sessionID?: string, inlineOverride?: SessionIndexingOverride | null): Promise<Status> {
     const instance = Instance.current
     const physical = await resolvePhysicalCollectionOverride(instance, sessionID, inlineOverride)
     if (physical) {
@@ -2182,7 +2197,14 @@ export namespace KiloIndexing {
     const physical = await resolvePhysicalCollectionOverride(instance, sessionID)
     if (physical) {
       const root = path.join(Global.Path.state, "indexing")
-      const effective = await resolveEffectiveConfig(instance, physical.override, instance.directory, undefined, "", sessionID)
+      const effective = await resolveEffectiveConfig(
+        instance,
+        physical.override,
+        instance.directory,
+        undefined,
+        "",
+        sessionID,
+      )
       const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
       return pathExists(path.join(lancedbDir, physical.collection.dbName!))
     }
@@ -2442,9 +2464,7 @@ export namespace KiloIndexing {
     )
 
     // Avoid double-counting virtual collection sizes in totalDiskBytes.
-    const totalDiskBytes = databases
-      .filter((d) => d.kind !== "virtual")
-      .reduce((sum, d) => sum + d.diskBytes, 0)
+    const totalDiskBytes = databases.filter((d) => d.kind !== "virtual").reduce((sum, d) => sum + d.diskBytes, 0)
 
     return {
       workspacePath: workspaceDir,
@@ -2485,10 +2505,18 @@ export namespace KiloIndexing {
         ? `Whole Workspace (${path.basename(workspaceDir)})`
         : normalizedPaths.length === 1
           ? normalizedPaths[0]!
-          : normalizedPaths.slice(0, 2).join(" + ") + (normalizedPaths.length > 2 ? ` (+${normalizedPaths.length - 2})` : "")
+          : normalizedPaths.slice(0, 2).join(" + ") +
+            (normalizedPaths.length > 2 ? ` (+${normalizedPaths.length - 2})` : "")
     const name = input.name?.trim() || defaultName
     const now = Date.now()
-    const idSeed = JSON.stringify([workspaceDir, normalizedPaths, profile.provider, profile.modelId, profile.dimension, now])
+    const idSeed = JSON.stringify([
+      workspaceDir,
+      normalizedPaths,
+      profile.provider,
+      profile.modelId,
+      profile.dimension,
+      now,
+    ])
     const id = `col-${createHash("sha256").update(idSeed).digest("hex").slice(0, 12)}`
     const collection: VectorDatabaseCollection = {
       id,
@@ -2638,7 +2666,9 @@ export namespace KiloIndexing {
         } else {
           for (const item of caches) {
             if (item.entry && !item.entry.engine && (item.entry.current().state === "Error" || item.retryTimer)) {
-              void rebootUnit(item, 0).catch((err) => log.error("failed to restart database indexing", { err, id: target.id }))
+              void rebootUnit(item, 0).catch((err) =>
+                log.error("failed to restart database indexing", { err, id: target.id }),
+              )
               continue
             }
             void item.promise.catch((err) => log.error("failed to start database indexing", { err, id: target.id }))
@@ -2662,7 +2692,10 @@ export namespace KiloIndexing {
         if (target.kind === "virtual") {
           const unitDbs = discovered.filter(
             (d) =>
-              d.kind === "unit" && d.dbPath && targetUnitDirs.has(path.resolve(d.workspacePath)) && matchesTargetProfile(d),
+              d.kind === "unit" &&
+              d.dbPath &&
+              targetUnitDirs.has(path.resolve(d.workspacePath)) &&
+              matchesTargetProfile(d),
           )
           await retireUnitsForDirs(targetUnitDirs, targetProfile)
           let reclaimed = 0
@@ -2690,7 +2723,10 @@ export namespace KiloIndexing {
         } else if (target.kind === "virtual") {
           const unitDbs = discovered.filter(
             (d) =>
-              d.kind === "unit" && d.dbPath && targetUnitDirs.has(path.resolve(d.workspacePath)) && matchesTargetProfile(d),
+              d.kind === "unit" &&
+              d.dbPath &&
+              targetUnitDirs.has(path.resolve(d.workspacePath)) &&
+              matchesTargetProfile(d),
           )
           await retireUnitsForDirs(targetUnitDirs, targetProfile)
           let files = 0

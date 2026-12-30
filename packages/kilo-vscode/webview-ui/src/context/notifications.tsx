@@ -23,9 +23,11 @@ export const NotificationsProvider: ParentComponent = (props) => {
   const vscode = useVSCode()
   const [notifications, setNotifications] = createSignal<KilocodeNotification[]>([])
   const [dismissedIds, setDismissedIds] = createSignal<string[]>([])
+  let loaded = false
 
   const unsubscribe = vscode.onMessage((message: ExtensionMessage) => {
     if (message.type === "notificationsLoaded") {
+      loaded = true
       setNotifications(message.notifications)
       setDismissedIds(message.dismissedIds)
     }
@@ -38,7 +40,7 @@ export const NotificationsProvider: ParentComponent = (props) => {
     }
     request()
     const interval = setInterval(() => {
-      if (notifications().length > 0 || retries >= 5) {
+      if (loaded || retries >= 5) {
         clearInterval(interval)
         return
       }

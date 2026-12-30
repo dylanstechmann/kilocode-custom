@@ -260,7 +260,8 @@ export const MessageList: Component<MessageListProps> = (props) => {
   // cap (or a lazy/incremental search strategy) in a follow-up if this
   // proves too slow/expensive in practice on very long sessions.
   createEffect(() => {
-    const searching = search.active() && !!search.query() && session.hasOlderMessages()
+    const failed = session.olderMessagesError()
+    const searching = search.active() && !!search.query() && session.hasOlderMessages() && !failed
     search.setSearchingHistory(searching)
     if (!searching || session.loadingOlderMessages()) return
     session.loadOlderMessages()

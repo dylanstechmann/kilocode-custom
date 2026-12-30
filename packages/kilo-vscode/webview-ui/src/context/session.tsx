@@ -67,6 +67,7 @@ import {
   inUse,
   dropSet,
   emptyPageState,
+  errorPagePatch,
   messageParts,
   optimistic,
   reconcileSessionToolParts,
@@ -821,7 +822,7 @@ export const SessionProvider: ParentComponent = (props) => {
 
   function handleError(message: Extract<ExtensionMessage, { type: "error" }>) {
     if (!message.sessionID || message.sessionID === currentSessionID()) setLoading(false)
-    if (message.sessionID) patchPage(message.sessionID, { loadingInitial: false, loadingOlder: false })
+    if (message.sessionID) patchPage(message.sessionID, errorPagePatch(pages[message.sessionID]))
     if (message.code !== REVERT_ERROR_CODE || nested) return
     showToast({
       variant: "error",
@@ -1389,6 +1390,7 @@ export const SessionProvider: ParentComponent = (props) => {
         setPages(sessionID, {
           loadingInitial: false,
           loadingOlder: false,
+          olderError: false,
           before: input.cursor,
           hasMore: input.hasMore ?? Boolean(input.cursor),
           lastMutation: mode,
@@ -2611,7 +2613,7 @@ export const SessionProvider: ParentComponent = (props) => {
     if (!id || !server.isConnected()) return false
     const page = pages[id] ?? emptyPageState
     if (!page.hasMore || page.loadingOlder || page.loadingInitial || !page.before) return false
-    patchPage(id, { loadingOlder: true })
+    patchPage(id, { loadingOlder: true, olderError: false })
     vscode.postMessage({
       type: "loadMessages",
       sessionID: id,
@@ -2972,6 +2974,7 @@ export const SessionProvider: ParentComponent = (props) => {
     loading,
     loadingOlderMessages,
     hasOlderMessages,
+    olderMessagesError: () => pageState().olderError === true,
     messageMutation,
     messages,
     visibleMessages,

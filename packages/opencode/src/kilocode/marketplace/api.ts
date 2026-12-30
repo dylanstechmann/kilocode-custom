@@ -29,6 +29,7 @@ export type FetchOptions = {
 }
 
 const cache = new Map<string, CacheEntry>()
+const inFlight = new Map<string, Promise<unknown>>()
 
 // Read the base URL per call (not at module load) so a test/enterprise override via
 // KILO_MARKETPLACE_BASE_URL is honored regardless of import order.
@@ -113,14 +114,27 @@ async function fetchKind<T>(kind: string, path: string, map: (item: Record<strin
     return hit as T[]
   }
 
-  const url = `${root}/${path}`
-  const text = await fetchText(url, kind, opts.fetch ?? fetch)
-  const parsed = parseResponse(text) as { items?: unknown[] }
-  const items = (parsed.items ?? []) as Array<Record<string, unknown>>
-  const result = items.map(map)
-  store(key, result)
-  log.info("catalog fetched", { kind, count: result.length, cacheHit: false })
-  return result
+  const pending = !opts.fetch ? inFlight.get(key) : undefined
+  if (pending) return (await pending) as T[]
+
+  const run = (async () => {
+    const url = `${root}/${path}`
+    const text = await fetchText(url, kind, opts.fetch ?? fetch)
+    const parsed = parseResponse(text) as { items?: unknown[] }
+    const items = (parsed.items ?? []) as Array<Record<string, unknown>>
+    const result = items.map(map)
+    store(key, result)
+    log.info("catalog fetched", { kind, count: result.length, cacheHit: false })
+    return result
+  })()
+
+  if (!opts.fetch) {
+    inFlight.set(key, run)
+    run.finally(() => {
+      if (inFlight.get(key) === run) inFlight.delete(key)
+    })
+  }
+  return run
 }
 
 export async function fetchAgents(opts: FetchOptions = {}): Promise<AgentMarketplaceItem[]> {
@@ -165,4 +179,5 @@ export async function fetchAll(opts: FetchOptions = {}): Promise<{ items: Market
 
 export function clearCache() {
   cache.clear()
+  inFlight.clear()
 }

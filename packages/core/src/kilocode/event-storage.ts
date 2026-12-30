@@ -13,6 +13,110 @@ const encodeContent = Schema.encodeUnknownSync(Schema.Array(StoredToolContent))
 
 /** Durable event types carrying tool `content`. Unversioned, matching `Definition["type"]`. */
 const CONTENT_TYPES = new Set(["session.next.tool.progress", "session.next.tool.success"])
+/** Cap persisted patch size in event rows, matching Snapshot.MAX_DIFF_SIZE (256 KiB). */
+const MAX_EVENT_PATCH_BYTES = 256 * 1024
+
+function keepPatch(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value) return undefined
+  if (Buffer.byteLength(value) > MAX_EVENT_PATCH_BYTES) return undefined
+  return value
+}
+
+/**
+ * Strip heavy ephemeral tool metadata (full file before/after snapshots and raw diff text) from
+ * a tool part object while preserving bounded patches and all read-model fields.
+ */
+export function slimToolPart(item: Record<string, unknown>): {
+  changed: boolean
+  value: Record<string, unknown>
+} {
+  if (item.type !== "tool") return { changed: false, value: item }
+  const state = item.state
+  if (typeof state !== "object" || state === null) return { changed: false, value: item }
+  const st = state as Record<string, unknown>
+  if (st.status !== "completed" && st.status !== "running") return { changed: false, value: item }
+  const meta = st.metadata
+  if (typeof meta !== "object" || meta === null) return { changed: false, value: item }
+  const m = meta as Record<string, unknown>
+
+  let changed = false
+  let next: Record<string, unknown> = m
+
+  if (m.diff !== undefined) {
+    const { diff: _diff, ...rest } = next
+    next = rest
+    changed = true
+  }
+
+  if (typeof m.filediff === "object" && m.filediff !== null) {
+    const fd = m.filediff as Record<string, unknown>
+    if (
+      "before" in fd ||
+      "after" in fd ||
+      (typeof fd.patch === "string" && Buffer.byteLength(fd.patch) > MAX_EVENT_PATCH_BYTES)
+    ) {
+      const { before: _b, after: _a, patch, ...rest } = fd
+      const kept = keepPatch(patch)
+      next = { ...next, filediff: { ...rest, ...(kept ? { patch: kept } : {}) } }
+      changed = true
+    }
+  }
+
+  if (Array.isArray(m.files) && m.files.length > 0) {
+    const needs = m.files.some(
+      (f) => typeof f === "object" && f !== null && ("before" in f || "after" in f || "diff" in f),
+    )
+    if (needs) {
+      next = {
+        ...next,
+        files: m.files.map((f) => {
+          if (typeof f !== "object" || f === null) return f
+          const { before: _b, after: _a, patch, diff, ...rest } = f as Record<string, unknown>
+          const kept = keepPatch(patch) ?? keepPatch(diff)
+          return { ...rest, ...(kept ? { patch: kept } : {}) }
+        }),
+      }
+      changed = true
+    }
+  }
+
+  if (Array.isArray(m.results) && m.results.length > 0) {
+    const needs = m.results.some((r) => {
+      if (typeof r !== "object" || r === null) return false
+      const row = r as Record<string, unknown>
+      if ("diff" in row) return true
+      const fd = row.filediff
+      return typeof fd === "object" && fd !== null && ("before" in fd || "after" in fd)
+    })
+    if (needs) {
+      next = {
+        ...next,
+        results: m.results.map((r) => {
+          if (typeof r !== "object" || r === null) return r
+          const { diff: _d, ...rest } = r as Record<string, unknown>
+          if (typeof rest.filediff !== "object" || rest.filediff === null) return rest
+          const { before: _b, after: _a, patch, ...file } = rest.filediff as Record<string, unknown>
+          const kept = keepPatch(patch)
+          return { ...rest, filediff: { ...file, ...(kept ? { patch: kept } : {}) } }
+        }),
+      }
+      changed = true
+    }
+  }
+
+  if (!changed) return { changed: false, value: item }
+  return { changed: true, value: { ...item, state: { ...st, metadata: next } } }
+}
+
+function slimPartEvent(data: unknown): unknown {
+  if (typeof data !== "object" || data === null) return data
+  const record = data as Record<string, unknown>
+  const part = record.part
+  if (typeof part !== "object" || part === null) return data
+  const slim = slimToolPart(part as Record<string, unknown>)
+  if (!slim.changed) return data
+  return { ...record, part: slim.value }
+}
 
 const mapContent = (type: string, data: unknown, convert: (content: readonly unknown[]) => unknown) => {
   if (!CONTENT_TYPES.has(type)) return data
@@ -26,5 +130,8 @@ const mapContent = (type: string, data: unknown, convert: (content: readonly unk
 export const decode = (type: string, data: unknown) => mapContent(type, data, (content) => decodeContent(content))
 
 /** Encoded `definition.data` -> the persisted shape released readers still parse. */
-export const encode = (type: string, data: unknown) => mapContent(type, data, (content) => encodeContent(content))
+export const encode = (type: string, data: unknown) => {
+  const base = type === "message.part.updated" ? slimPartEvent(data) : data
+  return mapContent(type, base, (content) => encodeContent(content))
+}
 // kilocode_change end

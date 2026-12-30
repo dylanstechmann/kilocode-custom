@@ -70,13 +70,18 @@ export function splitRoots(
   return { primary, secondary: roots.filter((root) => root.path && !same(root.path, dir)) }
 }
 
-async function fetchBackend(client: KiloClient, dir: string, query: string): Promise<[string[], string[]]> {
-  if (!client?.find?.files) return [[], []]
+async function fetchBackend(
+  client: KiloClient,
+  dir: string,
+  query: string,
+): Promise<{ files: string[]; folders: string[]; failed: boolean }> {
+  if (!client?.find?.files) return { files: [], folders: [], failed: true }
   const [fileRes, folderRes] = await Promise.allSettled([
     client.find.files({ query, directory: dir, type: "file", limit: 50 }, { throwOnError: true }),
     client.find.files({ query, directory: dir, type: "directory", limit: 50 }, { throwOnError: true }),
   ])
-  return [settled(fileRes, "file"), settled(folderRes, "folder")]
+  const failed = fileRes.status === "rejected" && folderRes.status === "rejected"
+  return { files: settled(fileRes, "file"), folders: settled(folderRes, "folder"), failed }
 }
 
 /** Path of the active editor relative to `dir`, or undefined when it lives elsewhere. */
@@ -95,10 +100,17 @@ type Gathered = {
   active?: string
   /** Inserted path to its root-relative form, so ranking is not skewed by the filesystem prefix. */
   relative: Map<string, string>
+  failed?: boolean
 }
 
 /** A fresh empty result. Not a shared constant: the sets and maps are mutable. */
-const empty = (): Gathered => ({ files: [], folders: [], open: new Set(), relative: new Map() })
+const empty = (failed = false): Gathered => ({
+  files: [],
+  folders: [],
+  open: new Set(),
+  relative: new Map(),
+  ...(failed ? { failed: true } : {}),
+})
 
 /**
  * Collect the session's own project, without ranking it.
@@ -118,17 +130,18 @@ async function gather(
 ): Promise<Gathered> {
   if (!root) return empty()
   try {
-    const [files, folders] = await fetchBackend(client, root, query)
+    const { files, folders, failed } = await fetchBackend(client, root, query)
     return {
       files: files.map(slash),
       folders: folders.map(slash),
       open: await open(root),
       active: activeIn(root),
       relative: new Map(),
+      ...(failed ? { failed: true } : {}),
     }
   } catch (err) {
     console.error(`[Kilo New] File search failed for ${root}:`, err)
-    return empty()
+    return empty(true)
   }
 }
 
@@ -280,7 +293,14 @@ async function gatherExternal(
 export async function handleFileSearch(input: Input): Promise<void> {
   const client = input.client
   if (!client) {
-    input.post({ type: "fileSearchResult", paths: [], items: [], dir: "", requestId: input.message.requestId })
+    input.post({
+      type: "fileSearchResult",
+      paths: [],
+      items: [],
+      dir: "",
+      requestId: input.message.requestId,
+      failed: true,
+    })
     return
   }
 
@@ -357,7 +377,14 @@ export async function handleFileSearch(input: Input): Promise<void> {
   // entries ever competed.
   const items = multi ? capFolders(merged, MULTI_FOLDER_LIMIT) : merged
 
-  input.post({ type: "fileSearchResult", paths, items, dir, requestId: input.message.requestId })
+  input.post({
+    type: "fileSearchResult",
+    paths,
+    items,
+    dir,
+    requestId: input.message.requestId,
+    ...(primary.failed ? { failed: true } : {}),
+  })
 }
 
 /** Keep the best `limit` folder entries, leaving files and their order untouched. */

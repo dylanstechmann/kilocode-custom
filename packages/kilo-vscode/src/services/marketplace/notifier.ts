@@ -39,12 +39,17 @@ export class MarketplaceNotifier implements vscode.Disposable {
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.schedule()),
       vscode.extensions.onDidChange(() => this.schedule()),
       vscode.workspace.onDidCreateFiles((event) => void this.created(event.files)),
+      {
+        dispose: this.connection.onStateChange((state) => {
+          if (state === "connected") this.schedule()
+        }),
+      },
     )
   }
 
-  /** Begin the first background scan. Safe to call once after activation. */
+  /** Begin background scanning once the backend is connected without cold-spawning it. */
   start(): void {
-    this.schedule()
+    if (this.connection.getConnectionState() === "connected") this.schedule()
   }
 
   dispose(): void {
@@ -58,6 +63,8 @@ export class MarketplaceNotifier implements vscode.Disposable {
 
   private schedule(): void {
     if (this.disposed) return
+    // Never cold-spawn `kilo serve` from a background notification timer when Kilo is unused.
+    if (this.connection.getConnectionState() !== "connected") return
     if (this.timer) clearTimeout(this.timer)
     this.timer = setTimeout(() => {
       this.timer = undefined
@@ -110,6 +117,7 @@ export class MarketplaceNotifier implements vscode.Disposable {
   }
 
   private async scan(): Promise<void> {
+    if (this.disposed || this.connection.getConnectionState() !== "connected") return
     const generation = ++this.generation
     const data = await fetchMarketplaceData(this.ctx, this.project(), this.directory()).catch((err: unknown) => {
       console.warn("[Kilo New] Marketplace suggestion scan failed:", err)

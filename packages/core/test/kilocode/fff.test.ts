@@ -195,4 +195,69 @@ describe("FFF lifecycle", () => {
       await dir[Symbol.asyncDispose]()
     }
   })
+
+  test("reuses one native picker when waitForScan times out and falls back to ripgrep for glob/grep", async () => {
+    if (!Fff.available()) return
+
+    const dir = await tmpdir()
+    await fs.writeFile(path.join(dir.path, "alpha.ts"), "export const needle = 1\n")
+    const create = FileFinder.create
+    const calls = { create: 0, destroy: 0, wait: 0 }
+    try {
+      FileFinder.create = (opts) => {
+        calls.create++
+        const result = create(opts)
+        if (!result.ok) return result
+        const destroy = result.value.destroy.bind(result.value)
+        result.value.destroy = () => {
+          calls.destroy++
+          destroy()
+        }
+        result.value.waitForScan = async () => {
+          calls.wait++
+          return { ok: true, value: false }
+        }
+        return result
+      }
+
+      await Effect.runPromise(
+        Effect.acquireUseRelease(
+          Scope.make(),
+          (scope) =>
+            Effect.gen(function* () {
+              const { FileSystemSearch } = yield* Effect.promise(() => import("@opencode-ai/core/filesystem/search"))
+              const layer = FileSystemSearch.fffLayer.pipe(
+                Layer.provide(FSUtil.defaultLayer),
+                Layer.provide(LayerNode.compile(Ripgrep.node)),
+                Layer.provide(
+                  Layer.succeed(
+                    Location.Service,
+                    Location.Service.of(location({ directory: AbsolutePath.make(dir.path) })),
+                  ),
+                ),
+              )
+              const context = yield* Layer.buildWithScope(layer, scope)
+              const service = Context.get(context, FileSystemSearch.Service)
+
+              // Repeated searches while initial scan has not completed must reuse the single Fff handle.
+              yield* service.find({ query: "alpha", type: "file", limit: 10 })
+              yield* service.find({ query: "alpha", type: "directory", limit: 10 })
+              const globbed = yield* service.glob({ pattern: "*.ts" })
+              const grepped = yield* service.grep({ pattern: "needle" })
+
+              expect(calls.create).toBe(1)
+              expect(calls.destroy).toBe(0)
+              expect(calls.wait).toBe(4)
+              expect(globbed.map((item) => String(item.path))).toEqual(["alpha.ts"])
+              expect(grepped.map((item) => String(item.entry.path))).toEqual(["alpha.ts"])
+            }),
+          (scope, exit) => Scope.close(scope, exit),
+        ),
+      )
+      expect(calls.destroy).toBe(1)
+    } finally {
+      FileFinder.create = create
+      await dir[Symbol.asyncDispose]()
+    }
+  })
 })

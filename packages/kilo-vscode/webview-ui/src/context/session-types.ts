@@ -55,6 +55,7 @@ export interface SessionContextValue {
   loading: Accessor<boolean>
   loadingOlderMessages: Accessor<boolean>
   hasOlderMessages: Accessor<boolean>
+  olderMessagesError: Accessor<boolean>
   messageMutation: Accessor<MessageMutation | undefined>
 
   // Messages for current session

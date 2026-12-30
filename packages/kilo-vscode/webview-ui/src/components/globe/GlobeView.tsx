@@ -1,4 +1,14 @@
-import { Component, For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount } from "solid-js"
+import {
+  Component,
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  onCleanup,
+  onMount,
+} from "solid-js"
 import { Button } from "@kilocode/kilo-ui/button"
 import { Icon } from "@kilocode/kilo-ui/icon"
 import { IconButton } from "@kilocode/kilo-ui/icon-button"
@@ -8,6 +18,7 @@ import { TextField } from "@kilocode/kilo-ui/text-field"
 import { Tooltip } from "@kilocode/kilo-ui/tooltip"
 import { normalizeIncludePaths } from "@kilocode/kilo-indexing/config"
 import { useVSCode } from "../../context/vscode"
+import { useServer } from "../../context/server"
 import { useSession } from "../../context/session"
 import { useTabConfig } from "../../context/tab-config"
 import { formatIndexingLabel, indexingTone, useIndexing } from "../../context/indexing"
@@ -39,6 +50,7 @@ function isRemoteSessionID(id: string | undefined): id is string {
 
 const GlobeView: Component<GlobeViewProps> = (props) => {
   const vscode = useVSCode()
+  const server = useServer()
   const session = useSession()
   const tabConfig = useTabConfig()
   const indexing = useIndexing()
@@ -177,14 +189,36 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     })
   })
 
-  // Auto-poll while any database is actively indexing so progress bars update live.
+  // Re-fetch when backend transitions to connected so initial load recovers after cold boot.
+  createEffect(() => {
+    if (!server.isConnected()) return
+    if (databases().length === 0 && !busyId()) {
+      vscode.postMessage({ type: "requestVectorDatabases" })
+    }
+  })
+
+  // Auto-poll while any database is actively indexing, paused when tab is hidden or a mutation is in flight.
   createEffect(() => {
     const anyRunning = databases().some((db) => db.running && db.status.state === "In Progress")
     if (!anyRunning) return
-    const timer = setInterval(() => {
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return
+      if (busyId() !== null) return
       vscode.postMessage({ type: "requestVectorDatabases" })
-    }, 3000)
-    onCleanup(() => clearInterval(timer))
+    }
+    const timer = setInterval(tick, 3000)
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) tick()
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility)
+    }
+    onCleanup(() => {
+      clearInterval(timer)
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility)
+      }
+    })
   })
 
   const filteredDatabases = createMemo(() => {

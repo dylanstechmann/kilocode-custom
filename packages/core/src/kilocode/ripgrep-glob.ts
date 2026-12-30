@@ -35,12 +35,33 @@ export function compile(pattern: string) {
 }
 
 /**
+ * Split a top-level `{a,b,...}` brace expression without nested braces into its branches, or return undefined.
+ */
+function branches(pattern: string): string[] | undefined {
+  if (!pattern.startsWith("{") || !pattern.endsWith("}")) return undefined
+  const inner = pattern.slice(1, -1)
+  if (!inner || inner.includes("{") || inner.includes("}")) return undefined
+  const items = inner.split(",")
+  return items.length > 1 && items.every((item) => item.length > 0) ? items : undefined
+}
+
+/**
  * Ripgrep can also apply the last path segment of the pattern as a file type. Types match file names after
  * ignore rules, so they keep ripgrep from printing (or, for grep, reading) every file; `match` still
- * decides, which covers the folder part of the pattern, hidden folders, and edge cases. Patterns whose
- * braces span folders, such as `{src/*.ts,lib/*.js}`, have no single last segment and skip this.
+ * decides, which covers the folder part of the pattern, hidden folders, and edge cases. For top-level
+ * brace alternations like `{**\/a, **\/b}`, emit one `--type-add` per unique branch filename segment.
  */
 function prefilter(pattern: string) {
+  const alts = branches(pattern)
+  if (alts) {
+    const names = new Set<string>()
+    for (const alt of alts) {
+      const seg = alt.split("/").at(-1) ?? ""
+      if (!seg || seg === "**" || seg.includes(":") || alt.includes("\\/")) return []
+      names.add(seg)
+    }
+    return [...[...names].map((seg) => `--type-add=kiloglob:${seg}`), "--type=kiloglob"]
+  }
   const name = pattern.split("/").at(-1) ?? ""
   if (!name || name === "**" || name.includes(":") || pattern.includes("\\/")) return []
   if (/\{[^}]*\//.test(pattern) || name.split("{").length !== name.split("}").length) return []

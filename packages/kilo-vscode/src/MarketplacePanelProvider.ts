@@ -8,6 +8,7 @@ import { resolvePanelProjectDirectory } from "./project-directory"
 import { seedSessionStatuses } from "./session-status"
 import { type KiloConnectionService, ServerStartupError } from "./services/cli-backend"
 import { MarketplaceService } from "./services/marketplace"
+import { filenamePatterns, matchesPattern } from "./services/marketplace/relevance"
 import {
   fetchMarketplaceData,
   installMarketplaceItem,
@@ -40,6 +41,9 @@ export class MarketplacePanelProvider implements vscode.Disposable {
   private ready = false
   private generation = 0
   private refresh: ReturnType<typeof setTimeout> | undefined
+  private fetchInFlight = false
+  private fetchQueued = false
+  private relevancePatterns: string[] = []
   private statuses = new Map<string, SessionStatus["type"]>()
   private pendingInstall: MarketplaceItem | undefined
   private pendingFocus: MarketplaceItem | undefined
@@ -130,9 +134,11 @@ export class MarketplacePanelProvider implements vscode.Disposable {
       panel.onDidDispose(() => this.cleanup()),
       watchFontSizeConfig((msg) => this.post(msg)),
       vscode.extensions.onDidChange(() => this.scheduleRefresh()),
-      vscode.workspace.onDidCreateFiles(() => this.scheduleRefresh()),
-      vscode.workspace.onDidDeleteFiles(() => this.scheduleRefresh()),
-      vscode.workspace.onDidRenameFiles(() => this.scheduleRefresh()),
+      vscode.workspace.onDidCreateFiles((event) => this.handleFilesChanged(event.files)),
+      vscode.workspace.onDidDeleteFiles((event) => this.handleFilesChanged(event.files)),
+      vscode.workspace.onDidRenameFiles((event) =>
+        this.handleFilesChanged(event.files.flatMap((entry) => [entry.oldUri, entry.newUri])),
+      ),
     )
     this.subscriptions.push(
       this.connection.onStateChange((state, err) => {
@@ -175,6 +181,9 @@ export class MarketplacePanelProvider implements vscode.Disposable {
     this.panel = undefined
     this.ready = false
     this.generation++
+    this.fetchInFlight = false
+    this.fetchQueued = false
+    this.relevancePatterns = []
     this.statuses.clear()
     this.pendingInstall = undefined
     this.pendingFocus = undefined
@@ -305,6 +314,18 @@ export class MarketplacePanelProvider implements vscode.Disposable {
     this.post({ type: "focusMarketplaceItem", mpItem: item })
   }
 
+  private isRelevantFile(uri: vscode.Uri): boolean {
+    const rel = vscode.workspace.asRelativePath(uri, false).replaceAll("\\", "/")
+    if (/(?:^|\/)(?:\.kilo|\.kilocode|\.opencode)(?:\/|$)/.test(rel)) return true
+    if (/(?:^|\/)(?:kilo|opencode)\.jsonc?$/.test(rel)) return true
+    return this.relevancePatterns.some((pattern) => matchesPattern(rel, pattern))
+  }
+
+  private handleFilesChanged(files: readonly vscode.Uri[]): void {
+    if (!this.ready) return
+    if (files.some((uri) => this.isRelevantFile(uri))) this.scheduleRefresh()
+  }
+
   private scheduleRefresh(): void {
     if (!this.ready) return
     if (this.refresh) clearTimeout(this.refresh)
@@ -315,24 +336,38 @@ export class MarketplacePanelProvider implements vscode.Disposable {
   }
 
   private async fetchData(): Promise<void> {
-    const generation = ++this.generation
+    if (this.fetchInFlight) {
+      this.fetchQueued = true
+      return
+    }
+    this.fetchInFlight = true
     try {
-      const project = this.project ?? undefined
-      const data = await fetchMarketplaceData(this.marketplaceCtx, project, this.directory())
-      if (generation !== this.generation) return
-      const dismissed = this.context.globalState.get<boolean>("kilo.agentMigrationBannerDismissed") ?? false
-      this.post({ type: "marketplaceData", ...data, showAgentMigrationBanner: !dismissed })
-    } catch (err) {
-      if (generation !== this.generation) return
-      const error = err instanceof Error ? err.message : String(err)
-      console.warn("[Kilo New] Marketplace data fetch failed:", err)
-      this.post({
-        type: "marketplaceData",
-        marketplaceItems: [],
-        marketplaceInstalledMetadata: { project: {}, global: {} },
-        marketplaceRelevance: {},
-        errors: [error],
-      })
+      while (true) {
+        this.fetchQueued = false
+        const generation = this.generation
+        try {
+          const project = this.project ?? undefined
+          const data = await fetchMarketplaceData(this.marketplaceCtx, project, this.directory())
+          if (generation !== this.generation) continue
+          this.relevancePatterns = filenamePatterns(data.marketplaceItems)
+          const dismissed = this.context.globalState.get<boolean>("kilo.agentMigrationBannerDismissed") ?? false
+          this.post({ type: "marketplaceData", ...data, showAgentMigrationBanner: !dismissed })
+        } catch (err) {
+          if (generation !== this.generation) continue
+          const error = err instanceof Error ? err.message : String(err)
+          console.warn("[Kilo New] Marketplace data fetch failed:", err)
+          this.post({
+            type: "marketplaceData",
+            marketplaceItems: [],
+            marketplaceInstalledMetadata: { project: {}, global: {} },
+            marketplaceRelevance: {},
+            errors: [error],
+          })
+        }
+        if (!this.fetchQueued) return
+      }
+    } finally {
+      this.fetchInFlight = false
     }
   }
 

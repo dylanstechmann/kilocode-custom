@@ -37,6 +37,16 @@ import { Log } from "../util/log"
 import type { IgnoreMatcher } from "./shared/load-ignore"
 
 const log = Log.create({ service: "indexing-factory" })
+const sharedParsers = new Map<string, CodeParser>()
+
+function getSharedParser(extensions?: readonly string[]): CodeParser {
+  const key = extensions ? [...new Set(extensions)].sort().join(",") : "__default__"
+  const existing = sharedParsers.get(key)
+  if (existing) return existing
+  const created = new CodeParser(extensions)
+  sharedParsers.set(key, created)
+  return created
+}
 
 // RATIONALE: The OpenAI SDK applies the per-attempt timeout and retries internally.
 const policy = {
@@ -327,7 +337,7 @@ export class CodeIndexServiceFactory {
 
     const embedder = this.createEmbedder()
     const vectorStore = this.createVectorStore()
-    const parser = new CodeParser(config.fileExtensions)
+    const parser = getSharedParser(config.fileExtensions)
     const scanner = this.createDirectoryScanner(embedder, vectorStore, parser, ignoreInstance)
     const fileWatcher = this.createFileWatcher(embedder, vectorStore, cacheManager, ignoreInstance, parser)
 

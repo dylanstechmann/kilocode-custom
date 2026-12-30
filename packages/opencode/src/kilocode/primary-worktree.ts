@@ -37,9 +37,25 @@ export const primaryPaths = Effect.fn("PrimaryWorktree.paths")(function* (
   return found
 })
 
+const WORKTREE_CACHE_TTL_MS = 30_000
+const worktreeCacheByGit = new WeakMap<object, Map<string, { value: string; expires: number }>>()
+
 export const primaryWorktree = Effect.fn("PrimaryWorktree.find")(function* (dir: string) {
   const cwd = FSUtil.normalizePath(path.resolve(dir))
   const git = yield* Git.Service
+  let cache = worktreeCacheByGit.get(git)
+  if (!cache) {
+    cache = new Map()
+    worktreeCacheByGit.set(git, cache)
+  }
+  const hit = cache.get(cwd)
+  if (hit && hit.expires > Date.now()) return hit.value
+
+  const store = (value: string | undefined) => {
+    if (value !== undefined) cache!.set(cwd, { value, expires: Date.now() + WORKTREE_CACHE_TTL_MS })
+    else cache!.delete(cwd)
+    return value
+  }
   const run = Effect.fnUntraced(function* (args: string[]) {
     const result = yield* git.run(args, { cwd })
     return result.exitCode === 0 ? result.text() : undefined
@@ -57,7 +73,7 @@ export const primaryWorktree = Effect.fn("PrimaryWorktree.find")(function* (dir:
     "--git-dir",
     "--git-common-dir",
   ])
-  if (info === undefined) return undefined
+  if (info === undefined) return store(undefined)
   const lines = line(info)!.split(/\r?\n/)
   // A path that contains a newline spreads over extra lines; fall back to one query per field.
   const [inside, root, gitdir, common] =
@@ -69,12 +85,12 @@ export const primaryWorktree = Effect.fn("PrimaryWorktree.find")(function* (dir:
           line(yield* run(["rev-parse", "--path-format=absolute", "--git-dir"])),
           line(yield* run(["rev-parse", "--path-format=absolute", "--git-common-dir"])),
         ]
-  if (inside !== "true" || !root || !gitdir || !common) return undefined
-  if (resolve(gitdir) === resolve(common)) return resolve(root)
+  if (inside !== "true" || !root || !gitdir || !common) return store(undefined)
+  if (resolve(gitdir) === resolve(common)) return store(resolve(root))
 
   const listing = yield* run(["worktree", "list", "--porcelain", "-z"])
   const fields = listing?.split("\0\0", 1)[0]?.split("\0")
   const worktree = fields?.find((field) => field.startsWith("worktree "))
-  if (!worktree || fields?.includes("bare")) return undefined
-  return resolve(worktree.slice("worktree ".length))
+  if (!worktree || fields?.includes("bare")) return store(undefined)
+  return store(resolve(worktree.slice("worktree ".length)))
 })

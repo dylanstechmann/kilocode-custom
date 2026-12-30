@@ -58,9 +58,9 @@ export class SdkSSEAdapter {
   private attemptController: AbortController | null = null
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null
 
-  // Server sends heartbeats every 10s, so this gives a 5s grace window before forcing a reconnect.
-  // Reduced from 90s: with 90s a dead connection could linger for ~1.5 minutes.
-  private static readonly HEARTBEAT_TIMEOUT_MS = 15_000
+  // Server sends heartbeats every 10s; a 35s window (3.5x heartbeat interval) avoids tearing
+  // down healthy localhost SSE streams during brief CPU/SQLite spikes while still catching dead streams.
+  private static readonly HEARTBEAT_TIMEOUT_MS = 35_000
   private static readonly RECONNECT_DELAY_MS = 250
   private static readonly MAX_RECONNECT_DELAY_MS = 5_000
 

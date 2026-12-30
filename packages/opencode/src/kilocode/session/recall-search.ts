@@ -52,11 +52,41 @@ export namespace RecallSearch {
         AND json_extract(p.data, '$.state.status') = 'error')
     )`
 
+  // Lazy-computed SQLite GLOB pattern matching any non-ASCII codepoint whose NFKC form contains
+  // an ASCII printable char (e.g. fullwidth Latin/digits, ligatures, superscripts, ellipsis).
+  // Unlike `length(t) <> length(CAST(t AS BLOB))`, this excludes em-dashes, arrows, curly quotes,
+  // CJK ideographs, and emojis so ASCII recall searches skip non-matching Unicode rows in SQLite.
+  let nfkcAsciiGlob: string | undefined
+  function getNfkcAsciiGlob(): string {
+    if (nfkcAsciiGlob !== undefined) return nfkcAsciiGlob
+    const ranges: Array<[number, number]> = []
+    for (let cp = 0x80; cp <= 0x10ffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue
+      const ch = String.fromCodePoint(cp)
+      const norm = ch.normalize("NFKC")
+      if (norm !== ch && /[\x20-\x7e]/.test(norm)) {
+        const last = ranges.at(-1)
+        if (last && last[1] + 1 === cp) last[1] = cp
+        else ranges.push([cp, cp])
+      }
+    }
+    const chars = ranges
+      .map(([a, b]) => (a === b ? String.fromCodePoint(a) : `${String.fromCodePoint(a)}-${String.fromCodePoint(b)}`))
+      .join("")
+    nfkcAsciiGlob = `*[${chars}]*`
+    return nfkcAsciiGlob
+  }
+
   export const query = (
     ids: SessionID[],
     terms: string[],
     cursor: { sessionID: SessionID | ""; partID: PartID | "" },
-  ) => sql`
+  ) => {
+    const asciiOnly = terms.every((term) => ASCII.test(term))
+    const unicodeFallback = asciiOnly
+      ? sql`${sql.raw(TEXT_SQL)} GLOB ${getNfkcAsciiGlob()} OR instr(CAST(${sql.raw(TEXT_SQL)} AS BLOB), X'00') > 0`
+      : sql`length(${sql.raw(TEXT_SQL)}) <> length(CAST(${sql.raw(TEXT_SQL)} AS BLOB))`
+    return sql`
     SELECT
       p.id AS partID,
       p.message_id AS messageID,
@@ -72,10 +102,11 @@ export namespace RecallSearch {
           terms.map((term) => sql`instr(lower(${sql.raw(TEXT_SQL)}), ${term}) > 0`),
           sql` OR `,
         )}
-        OR length(${sql.raw(TEXT_SQL)}) <> length(CAST(${sql.raw(TEXT_SQL)} AS BLOB))
+        OR ${unicodeFallback}
       )
     ORDER BY p.session_id, p.id
     LIMIT ${PAGE_SIZE}`
+  }
 
   const ensure = (db: Database.Interface["db"]) =>
     Effect.gen(function* () {

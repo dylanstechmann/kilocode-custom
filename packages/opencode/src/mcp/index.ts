@@ -365,7 +365,9 @@ const layer = Layer.effect(
       // bounded by the connect timeout so a stalled server cannot block MCP startup
       if (authProvider) {
         const timeout = mcp.timeout ?? DEFAULT_TIMEOUT
-        yield* Effect.promise(() => refreshExpired({ name: key, serverUrl: mcp.url, auth, fetch: remoteFetch, timeout }))
+        yield* Effect.promise(() =>
+          refreshExpired({ name: key, serverUrl: mcp.url, auth, fetch: remoteFetch, timeout }),
+        )
       }
       // kilocode_change end
 
@@ -403,7 +405,8 @@ const layer = Layer.effect(
               (authProvider && (lastError.message.includes("OAuth") || authFailure(lastError.message)))
             // kilocode_change end
 
-            if (isAuthError && authProvider) { // kilocode_change
+            if (isAuthError && authProvider) {
+              // kilocode_change
               if (lastError.message.includes("registration") || lastError.message.includes("client_id")) {
                 lastStatus = {
                   status: "needs_client_registration" as const,
@@ -469,7 +472,7 @@ const layer = Layer.effect(
       })
       // kilocode_change start - a piped stderr stream must be consumed or verbose MCP servers can block
       transport.stderr?.on("data", (chunk: Buffer) => {
-        bridge.fork(Effect.logInfo("mcp stderr", { key, output: chunk.toString() }))
+        bridge.fork(Effect.logDebug("mcp stderr", { key, output: KiloMcpCleanup.sanitizeStderr(chunk.toString()) }))
       })
       // kilocode_change end
 
@@ -643,7 +646,7 @@ const layer = Layer.effect(
                 watch(s, key, result.mcpClient, bridge, mcp.timeout)
               }
             }),
-          { concurrency: "unbounded" },
+          { concurrency: 4 }, // kilocode_change - bound cold-boot MCP spawn concurrency to prevent CPU stampede
         )
 
         yield* Effect.addFinalizer(() =>
@@ -683,7 +686,7 @@ const layer = Layer.effect(
       delete s.defs[name]
       delete s.instructions[name]
       if (!client) return Effect.void
-      return Effect.tryPromise(() => client.close()).pipe(Effect.ignore)
+      return KiloMcpCleanup.releaseOne(client, descendants) // kilocode_change - kill stdio descendants before closing
     }
 
     const storeClient = Effect.fnUntraced(function* (
@@ -702,7 +705,7 @@ const layer = Layer.effect(
       if (instructions) s.instructions[name] = instructions
       else delete s.instructions[name]
       watch(s, name, client, bridge, timeout)
-      if (previous) yield* Effect.tryPromise(() => previous.close()).pipe(Effect.ignore)
+      if (previous) yield* KiloMcpCleanup.releaseOne(previous, descendants) // kilocode_change - kill stdio descendants before replacing
       return s.status[name]
     })
 

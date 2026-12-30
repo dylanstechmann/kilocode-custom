@@ -14,6 +14,19 @@ import type { Connection } from "effect/unstable/sql/SqlConnection"
 import { classifySqliteError, SqlError } from "effect/unstable/sql/SqlError"
 import * as Statement from "effect/unstable/sql/Statement"
 import { Sqlite } from "./sqlite"
+import * as Log from "../util/log" // kilocode_change - slow SQLite query telemetry
+
+// kilocode_change start - warn on slow SQLite statements (template only, never parameter values)
+const SLOW_QUERY_MS = 200
+const sqlLog = Log.create({ service: "sqlite" })
+
+function warnSlow(query: string, started: number) {
+  const durationMs = Date.now() - started
+  if (durationMs < SLOW_QUERY_MS) return
+  const template = query.replace(/\s+/g, " ").trim().slice(0, 200)
+  sqlLog.warn("slow sqlite query", { durationMs, query: template })
+}
+// kilocode_change end
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name"
 
@@ -55,12 +68,16 @@ const make = (options: Config) =>
 
     const run = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
+        const started = Date.now() // kilocode_change
         const statement = native.query(query)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
         statement.safeIntegers(Context.get(fiber.context, Client.SafeIntegers))
         try {
-          return Effect.succeed((statement.all(...(params as any)) ?? []) as Array<Record<string, unknown>>)
+          const rows = (statement.all(...(params as any)) ?? []) as Array<Record<string, unknown>> // kilocode_change
+          warnSlow(query, started) // kilocode_change
+          return Effect.succeed(rows) // kilocode_change
         } catch (cause) {
+          warnSlow(query, started) // kilocode_change
           return Effect.fail(
             new SqlError({
               reason: classifySqliteError(cause, { message: "Failed to execute statement", operation: "execute" }),
@@ -71,12 +88,16 @@ const make = (options: Config) =>
 
     const runValues = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<unknown[]>, SqlError>((fiber) => {
+        const started = Date.now() // kilocode_change
         const statement = native.query(query)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
         statement.safeIntegers(Context.get(fiber.context, Client.SafeIntegers))
         try {
-          return Effect.succeed((statement.values(...(params as any)) ?? []) as Array<unknown[]>)
+          const rows = (statement.values(...(params as any)) ?? []) as Array<unknown[]> // kilocode_change
+          warnSlow(query, started) // kilocode_change
+          return Effect.succeed(rows) // kilocode_change
         } catch (cause) {
+          warnSlow(query, started) // kilocode_change
           return Effect.fail(
             new SqlError({
               reason: classifySqliteError(cause, { message: "Failed to execute statement", operation: "execute" }),

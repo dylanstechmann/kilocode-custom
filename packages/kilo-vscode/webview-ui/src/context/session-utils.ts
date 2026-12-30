@@ -28,6 +28,7 @@ export type MessageMutation = Exclude<MessageLoadMode, "focus"> | "append" | "up
 export interface MessagePageState {
   loadingInitial: boolean
   loadingOlder: boolean
+  olderError?: boolean
   before?: string
   hasMore: boolean
   lastMutation?: MessageMutation
@@ -36,7 +37,12 @@ export interface MessagePageState {
 export const emptyPageState: MessagePageState = {
   loadingInitial: false,
   loadingOlder: false,
+  olderError: false,
   hasMore: false,
+}
+
+export function errorPagePatch(prev?: MessagePageState): Partial<MessagePageState> {
+  return { loadingInitial: false, loadingOlder: false, ...(prev?.loadingOlder ? { olderError: true } : {}) }
 }
 
 /** Remove ids from a Set immutably, returning the original when nothing changed. */

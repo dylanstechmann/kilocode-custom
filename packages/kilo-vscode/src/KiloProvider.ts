@@ -90,10 +90,19 @@ import { ToolInputStream } from "./kilo-provider/tool-input-stream"
 import { handleSidebarWorktreeMessage } from "./kilo-provider/sidebar-worktree"
 import { parseMessageFiles, type MessageFile } from "./kilo-provider/message-files"
 import { renameSession } from "./kilo-provider/rename-session"
-import { sessionIndexing, updateSessionIndexing, type SessionIndexingOverride } from "./shared/session-indexing"
+import {
+  sessionIndexing,
+  updateSessionIndexing,
+  withSessionIndexing,
+  type SessionIndexingOverride,
+} from "./shared/session-indexing"
 import { listWorkspaceSubfolders } from "./kilo-provider/workspace-subfolders"
-import { updateSubagentModel, type SubagentModelSelection } from "./shared/subagent-model"
-import { updateSessionTabSettings, type SessionTabSettings } from "./shared/session-tab-settings"
+import { updateSubagentModel, withSubagentModel, type SubagentModelSelection } from "./shared/subagent-model"
+import {
+  updateSessionTabSettings,
+  withSessionTabSettings,
+  type SessionTabSettings,
+} from "./shared/session-tab-settings"
 import { inspectGlobalSetting } from "./shared/machine-setting"
 import { handleFileSearch, type SearchRoot } from "./kilo-provider/file-search"
 import { handleSessionSearch } from "./kilo-provider/session-search"
@@ -1094,18 +1103,19 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
 
     void this.syncTelemetryState()
 
-    // Always attempt to fetch+push profile when connected.
+    // Always attempt to fetch+push profile when connected without blocking hydration or
+    // session refresh on remote gateway network latency.
     // Profile returns 401 when user isn't logged into Kilo Gateway — that's expected.
     if (this.connectionState === "connected" && this.client) {
       console.log("[Kilo New] KiloProvider: 👤 syncWebviewState fetching profile...")
       const client = this.client
-      await sendProfile(
+      void sendProfile(
         client,
         (msg) => this.postMessage(msg),
         () => retry(() => client.kilo.profile({ scope: "policy" })),
         this.profileCurrent(client),
         () => this.notifyLegacyLogin(),
-      )
+      ).catch((err) => console.warn("[Kilo New] KiloProvider: profile fetch failed:", err))
 
       if (this.currentSession) {
         this.refreshSessionDetails(this.currentSession.id, this.getWorkspaceDirectory(this.currentSession.id))
@@ -2392,22 +2402,30 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
 
         if (state === "connected") {
           const target = this.indexingScope
-          this.fetchAndSendIndexingStatus(target.directory, target.projectId)
+          void this.fetchAndSendIndexingStatus(target.directory, target.projectId)
           this.flushPendingKiloModel()
           // A fetch that ran without a usable client set this flag. Fetch again
           // so the model picker does not stay on "No providers".
           if (this.providersRetry) void this.fetchAndSendProviders()
+          // Repopulate config bindings cleared on connectionGeneration bump and recover
+          // any dataset that failed or was skipped during a transient disconnect.
+          if (this.isWebviewReady) {
+            if (changed || !this.cachedConfigMessage) void this.fetchAndSendConfig()
+            if (!this.cachedAgentsMessage) void this.fetchAndSendAgents()
+            if (!this.cachedSkillsMessage) void this.fetchAndSendSkills()
+            if (!this.cachedCommandsMessage) void this.fetchAndSendCommands()
+            if (!this.cachedMcpStatusMessage) void this.fetchAndSendMcpStatus()
+          }
           // Fire config warnings independently so a failure in the
           // sequential await chain doesn't prevent warnings from being shown
           void this.checkConfigWarnings("state")
           try {
-            // Profile fetch is best-effort — returns 401 when user isn't logged into gateway.
-            const sdkClient = this.client
-            if (sdkClient) {
-              await sendProfile(sdkClient, (msg) => this.postMessage(msg), undefined, this.profileCurrent(sdkClient))
-            }
+            // syncWebviewState kicks off the best-effort profile fetch once (no duplicate call).
             await this.syncWebviewState("sse-connected")
             await this.flushPendingSessionRefresh("sse-connected")
+            if (this.isWebviewReady && this.currentSession) {
+              void this.handleLoadMessages(this.currentSession.id, { mode: "reconcile" })
+            }
             this.recoverPendingPrompts()
           } catch (error) {
             console.error("[Kilo New] KiloProvider: ❌ Failed during connected state handling:", error)
@@ -2487,25 +2505,30 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       await this.flushPendingSessionRefresh("initializeConnection")
       this.recoverPendingPrompts()
 
-      // Fetch providers, agents, skills, config, notifications, and session statuses in parallel
+      // Tier 1: hydrate core chat controls before posting extensionDataReady so the webview
+      // becomes interactive immediately without blocking on MCP cold-start, remote APIs, or git.
       await Promise.all([
         this.fetchAndSendProviders(),
         this.fetchAndSendAgents(),
-        this.fetchAndSendSkills(),
-        this.fetchAndSendCommands(),
         this.fetchAndSendConfig(),
-        this.fetchAndSendIndexingStatus(),
-        this.fetchAndSendNotifications(),
-        this.memory.fetch(),
         this.seedSessionStatusMap(),
       ])
-      await this.refreshGitStatus(this.getWorkspaceDirectory())
       this.sendNotificationSettings()
       this.sendTimelineSetting()
       this.postMessage(buildThroughputSettingMessage())
       this.postMessage(buildAutoApprovalReasonSettingMessage())
       this.postMessage(buildShortcutContextMessage(this.extensionContext))
       this.postMessage({ type: "extensionDataReady" })
+
+      // Tier 2: populate secondary data asynchronously in the background.
+      void Promise.allSettled([
+        this.fetchAndSendSkills(),
+        this.fetchAndSendCommands(),
+        this.fetchAndSendIndexingStatus(),
+        this.fetchAndSendNotifications(),
+        this.memory.fetch(),
+        this.refreshGitStatus(this.getWorkspaceDirectory()),
+      ])
 
       console.log("[Kilo New] KiloProvider: ✅ initializeConnection completed successfully")
     } catch (error) {
@@ -2993,7 +3016,14 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       }
     } catch (error) {
       console.error("[Kilo New] KiloProvider: Failed to load sessions:", error)
-      if (!more) {
+      if (more) {
+        this.postMessage({
+          type: "sessionsLoaded",
+          sessions: [],
+          append: true,
+          hasMore: this.sessionPages.hasMore,
+        })
+      } else {
         this.postMessage({
           type: "error",
           message: getErrorMessage(error) || "Failed to load sessions",
@@ -3766,7 +3796,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
             scope !== accountScope() ||
             epoch !== this.connectionGeneration
           ) {
-            if (!this.providersQueued) return
+            if (!this.providersQueued) {
+              if (!this.retainedProviders()) this.providersRetry = true
+              return
+            }
             generation = this.providersGeneration
             continue
           }
@@ -4138,7 +4171,11 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       return
     }
     const client = this.client
-    if (!client) return
+    if (!client) {
+      // Always publish a terminal status payload so webview MCP toggle spinners cannot stick forever.
+      this.postMessage(this.cachedMcpStatusMessage ?? { type: "mcpStatusLoaded", status: {} })
+      return
+    }
     const dir = this.getWorkspaceDirectory()
     const refresh = () => this.refreshMcpStatus()
     if (type === "connectMcp") return McpOAuth.connectMcpServer(client, name, dir, refresh).catch(fail)
@@ -5774,13 +5811,45 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     indexingOverride?: SessionIndexingOverride | null
   }): Promise<void> {
     if (input.draftID) this.activeDraftIndexing.delete(input.draftID)
-    if (input.tabSettings !== undefined) await this.applySessionTabSettings(input.sid, input.dir, input.tabSettings)
-    if (input.subagentModel !== undefined) await this.applySubagentModel(input.sid, input.dir, input.subagentModel)
-    if (input.indexingOverride !== undefined) {
-      await this.applySessionIndexing(input.sid, input.dir, input.indexingOverride)
-      if (input.indexingOverride?.enabled === true) {
-        void this.fetchAndSendIndexingStatus(undefined, undefined, input.sid)
+    const count =
+      Number(input.tabSettings !== undefined) +
+      Number(input.subagentModel !== undefined) +
+      Number(input.indexingOverride !== undefined)
+    if (count === 0) return
+
+    if (count === 1) {
+      if (input.tabSettings !== undefined) await this.applySessionTabSettings(input.sid, input.dir, input.tabSettings)
+      if (input.subagentModel !== undefined) await this.applySubagentModel(input.sid, input.dir, input.subagentModel)
+      if (input.indexingOverride !== undefined) {
+        await this.applySessionIndexing(input.sid, input.dir, input.indexingOverride)
+        if (input.indexingOverride?.enabled === true) {
+          void this.fetchAndSendIndexingStatus(undefined, undefined, input.sid)
+        }
       }
+      return
+    }
+
+    // Batch multiple overrides into a single session.get + session.update round-trip.
+    const client = this.client
+    if (!client) throw new Error("Not connected to CLI backend")
+    const { data: current } = await client.session.get(
+      { sessionID: input.sid, directory: input.dir },
+      { throwOnError: true },
+    )
+    let metadata: Record<string, unknown> | undefined = current.metadata
+    if (input.tabSettings !== undefined) metadata = withSessionTabSettings(metadata, input.tabSettings)
+    if (input.subagentModel !== undefined) metadata = withSubagentModel(metadata, input.subagentModel)
+    if (input.indexingOverride !== undefined) metadata = withSessionIndexing(metadata, input.indexingOverride)
+    if (JSON.stringify(metadata ?? {}) !== JSON.stringify(current.metadata ?? {})) {
+      const { data: updated } = await client.session.update(
+        { sessionID: input.sid, directory: input.dir, metadata },
+        { throwOnError: true },
+      )
+      if (this.currentSession?.id === input.sid) this.setCurrentSession(updated)
+      this.postMessage({ type: "sessionUpdated", session: this.sessionToWebview(updated) })
+    }
+    if (input.indexingOverride?.enabled === true) {
+      void this.fetchAndSendIndexingStatus(undefined, undefined, input.sid)
     }
   }
 
@@ -6891,7 +6960,8 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       type: "browserSettingsLoaded",
       settings: {
         enabled: inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "enabled", false) === true,
-        useSystemChrome: inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "useSystemChrome", true) === true,
+        useSystemChrome:
+          inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "useSystemChrome", true) === true,
         headless: inspectGlobalSetting<boolean>("kilo-code.new.browserAutomation", "headless", false) === true,
       },
     })

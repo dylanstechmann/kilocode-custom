@@ -100,6 +100,7 @@ export class KiloConnectionService {
   private disposePromise: Promise<void> | null = null
   private abortPendingConnect: ((error: Error) => void) | null = null
   private healthPollTimer: ReturnType<typeof setInterval> | null = null
+  private healthFailures = 0
 
   private readonly eventListeners: Set<SSEEventListener> = new Set()
   private readonly filteredListeners = new Set<{ filter: SSEEventFilter; listener: SSEEventListener }>()
@@ -924,16 +925,29 @@ export class KiloConnectionService {
    */
   private startHealthPoll(baseUrl: string, password: string): void {
     this.stopHealthPoll()
+    this.healthFailures = 0
 
     this.healthPollTimer = setInterval(async () => {
       if (this.state !== "connected") {
+        this.healthFailures = 0
         return
       }
       const healthy = await this.checkHealth(baseUrl, password)
-      if (!healthy && this.state === "connected") {
-        console.warn("[Kilo New] ConnectionService: ❤️‍🩹 Health check failed — forcing SSE reconnect")
-        this.sseClient?.reconnect()
+      if (healthy) {
+        this.healthFailures = 0
+        return
       }
+      if (this.state !== "connected") return
+      this.healthFailures += 1
+      if (this.healthFailures < 3) {
+        console.warn(
+          `[Kilo New] ConnectionService: Health check missed (${this.healthFailures}/3) — tolerating transient stall`,
+        )
+        return
+      }
+      this.healthFailures = 0
+      console.warn("[Kilo New] ConnectionService: ❤️‍🩹 Health check failed 3 consecutive times — forcing SSE reconnect")
+      this.sseClient?.reconnect()
     }, HEALTH_POLL_INTERVAL_MS)
 
     // Don't keep the extension host alive just for the health poll
@@ -941,6 +955,7 @@ export class KiloConnectionService {
   }
 
   private stopHealthPoll(): void {
+    this.healthFailures = 0
     if (this.healthPollTimer) {
       clearInterval(this.healthPollTimer)
       this.healthPollTimer = null
@@ -948,17 +963,18 @@ export class KiloConnectionService {
   }
 
   private async checkHealth(baseUrl: string, password: string): Promise<boolean> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 8000)
     try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 3000)
       const res = await fetch(`${baseUrl}/global/health`, {
         headers: { Authorization: `Basic ${Buffer.from(`kilo:${password}`).toString("base64")}` },
         signal: controller.signal,
       })
-      clearTimeout(timer)
       return res.ok
     } catch {
       return false
+    } finally {
+      clearTimeout(timer)
     }
   }
 

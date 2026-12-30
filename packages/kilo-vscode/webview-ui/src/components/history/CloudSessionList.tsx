@@ -59,6 +59,7 @@ const CloudSessionList: Component<CloudSessionListProps> = (props) => {
 
   const [sessions, setSessions] = createSignal<DisplaySession[]>([])
   const [loading, setLoading] = createSignal(false)
+  const [error, setError] = createSignal<string | null>(null)
   const [nextCursor, setNextCursor] = createSignal<string | null>(null)
   const [gitUrl, setGitUrl] = createSignal<string | null>(null)
   const [repoOnly, setRepoOnly] = createSignal(true)
@@ -72,6 +73,12 @@ const CloudSessionList: Component<CloudSessionListProps> = (props) => {
   const unsub = vscode.onMessage((message: ExtensionMessage) => {
     if (message.type === "cloudSessionsLoaded") {
       if (activeGen !== loadGen) return
+      if (message.error) {
+        setError(message.error)
+        setLoading(false)
+        return
+      }
+      setError(null)
       const incoming = message.sessions.map(toDisplay)
       const cursor = nextCursor()
       if (cursor && incoming.length > 0) {
@@ -97,12 +104,12 @@ const CloudSessionList: Component<CloudSessionListProps> = (props) => {
     vscode.postMessage({ type: "requestGitRemoteUrl" })
   })
 
-  createEffect(() => {
-    if (!initialized()) return
+  function reload() {
     const url = repoOnly() ? gitUrl() : undefined
     loadGen++
     activeGen = loadGen
     setLoading(true)
+    setError(null)
     setSessions([])
     setNextCursor(null)
     vscode.postMessage({
@@ -110,6 +117,13 @@ const CloudSessionList: Component<CloudSessionListProps> = (props) => {
       limit: 50,
       gitUrl: url ?? undefined,
     })
+  }
+
+  createEffect(() => {
+    if (!initialized()) return
+    void repoOnly()
+    void gitUrl()
+    reload()
   })
 
   function announce(s: DisplaySession | undefined) {
@@ -159,7 +173,11 @@ const CloudSessionList: Component<CloudSessionListProps> = (props) => {
             ) : undefined,
         }}
         emptyMessage={
-          loading() ? (language.t("common.loading") ?? "Loading...") : (language.t("session.empty") ?? "No sessions")
+          loading()
+            ? (language.t("common.loading") ?? "Loading...")
+            : error()
+              ? error()!
+              : (language.t("session.empty") ?? "No sessions")
         }
         groupBy={(s) => language.t(dateGroupKey(s.updatedAt))}
         sortGroupsBy={(a, b) => {
@@ -179,6 +197,13 @@ const CloudSessionList: Component<CloudSessionListProps> = (props) => {
       <div data-slot="session-list-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {notice()}
       </div>
+      <Show when={error() && !loading()}>
+        <div class="cloud-session-load-more" role="alert">
+          <button class="cloud-session-load-more-btn" onClick={reload}>
+            {language.t("common.retry") ?? "Retry"}
+          </button>
+        </div>
+      </Show>
       <Show when={nextCursor() && !loading()}>
         <div class="cloud-session-load-more">
           <button class="cloud-session-load-more-btn" onClick={loadMore}>

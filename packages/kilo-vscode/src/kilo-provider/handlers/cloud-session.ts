@@ -43,6 +43,12 @@ export async function handleRequestCloudSessions(
   message: { cursor?: string; limit?: number; gitUrl?: string },
 ): Promise<void> {
   if (!ctx.client) {
+    ctx.postMessage({
+      type: "cloudSessionsLoaded",
+      sessions: [],
+      nextCursor: null,
+      error: "Not connected to CLI backend",
+    })
     ctx.postMessage({ type: "error", message: "Not connected to CLI backend" })
     return
   }
@@ -61,9 +67,16 @@ export async function handleRequestCloudSessions(
     })
   } catch (error) {
     console.error("[Kilo New] KiloProvider: Failed to fetch cloud sessions:", error)
+    const msg = error instanceof Error ? error.message : "Failed to fetch cloud sessions"
+    ctx.postMessage({
+      type: "cloudSessionsLoaded",
+      sessions: [],
+      nextCursor: null,
+      error: msg,
+    })
     ctx.postMessage({
       type: "error",
-      message: error instanceof Error ? error.message : "Failed to fetch cloud sessions",
+      message: msg,
     })
   }
 }

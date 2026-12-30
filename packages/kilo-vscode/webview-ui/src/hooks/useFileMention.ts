@@ -515,8 +515,9 @@ export function useFileMention(
 
     const items = message.items ?? message.paths.map((path) => ({ path, type: "file" as const }))
     if (message.dir) writeDir(request.scope, message.dir)
-    if (!request.query) writeCache(message.dir, items, request.revision)
+    if (!request.query && !message.failed) writeCache(message.dir, items, request.revision)
     if (!showMention() || request.query !== mentionQuery()) return
+    if (message.failed) return
     applyFiles(request.query, items)
   })
 

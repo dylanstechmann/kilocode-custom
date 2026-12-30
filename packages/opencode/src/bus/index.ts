@@ -107,7 +107,7 @@ export const layer = Layer.effect(
       return Effect.gen(function* () {
         const s = yield* InstanceState.get(state)
         const payload: Payload = { id: options?.id ?? createID(), type: def.type, properties }
-        log.info("publishing", { type: def.type })
+        log.debug("publishing", { type: def.type }) // kilocode_change - avoid high-frequency INFO log flood
 
         const ps = s.typed.get(def.type)
         if (ps) yield* PubSub.publish(ps, payload)
@@ -130,26 +130,26 @@ export const layer = Layer.effect(
       def: D,
     ): Effect.Effect<Stream.Stream<Payload<D>>, never, Scope.Scope> =>
       Effect.gen(function* () {
-        log.info("subscribing", { type: def.type })
+        log.debug("subscribing", { type: def.type }) // kilocode_change
         const s = yield* InstanceState.get(state)
         const ps = yield* getOrCreate(s, def)
         const subscription = yield* PubSub.subscribe(ps)
-        yield* Effect.addFinalizer(() => Effect.sync(() => log.info("unsubscribing", { type: def.type })))
+        yield* Effect.addFinalizer(() => Effect.sync(() => log.debug("unsubscribing", { type: def.type }))) // kilocode_change
         return Stream.fromSubscription(subscription)
       })
 
     const subscribeAll = (): Effect.Effect<Stream.Stream<Payload>, never, Scope.Scope> =>
       Effect.gen(function* () {
-        log.info("subscribing", { type: "*" })
+        log.debug("subscribing", { type: "*" }) // kilocode_change
         const s = yield* InstanceState.get(state)
         const subscription = yield* PubSub.subscribe(s.wildcard)
-        yield* Effect.addFinalizer(() => Effect.sync(() => log.info("unsubscribing", { type: "*" })))
+        yield* Effect.addFinalizer(() => Effect.sync(() => log.debug("unsubscribing", { type: "*" }))) // kilocode_change
         return Stream.fromSubscription(subscription)
       })
 
     function on<T>(pubsub: PubSub.PubSub<T>, type: string, callback: (event: T) => unknown) {
       return Effect.gen(function* () {
-        log.info("subscribing", { type })
+        log.debug("subscribing", { type }) // kilocode_change
         const bridge = yield* EffectBridge.make()
         const scope = yield* Scope.make()
         const subscription = yield* Scope.provide(scope)(PubSub.subscribe(pubsub))
@@ -169,7 +169,7 @@ export const layer = Layer.effect(
         )
 
         return () => {
-          log.info("unsubscribing", { type })
+          log.debug("unsubscribing", { type }) // kilocode_change
           bridge.fork(Scope.close(scope, Exit.void))
         }
       })

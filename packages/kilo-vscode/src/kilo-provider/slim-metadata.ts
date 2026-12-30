@@ -250,6 +250,12 @@ function slimReasoning<T>(part: T, obj: Record<string, unknown>): T {
   return { ...obj, metadata: { ...meta, openai: next } } as T
 }
 
+/** Cap oversized output on unknown/MCP tools without altering small or metadata-only parts. */
+function slimGenericOutput(state: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (typeof state.output !== "string" || state.output.length <= OUTPUT_CAP) return undefined
+  return { ...state, output: cap(state.output) }
+}
+
 /** Strip heavy metadata from a single transcript part. */
 export function slimPart<T>(part: T): T {
   if (!part || typeof part !== "object") return part
@@ -261,11 +267,14 @@ export function slimPart<T>(part: T): T {
   const tool = obj.tool
   if (typeof tool !== "string") return part
 
-  const fn = slimmers[tool]
-  if (!fn) return part
-
   const state = obj.state
   if (!isObj(state)) return part
+
+  const fn = slimmers[tool]
+  if (!fn) {
+    const slimmed = slimGenericOutput(state)
+    return slimmed ? ({ ...obj, state: slimmed } as T) : part
+  }
 
   return { ...obj, state: fn(state) } as T
 }

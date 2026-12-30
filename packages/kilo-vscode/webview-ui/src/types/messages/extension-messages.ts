@@ -328,6 +328,7 @@ export interface CloudSessionsLoadedMessage {
   type: "cloudSessionsLoaded"
   sessions: CloudSessionInfo[]
   nextCursor: string | null
+  error?: string
 }
 
 export interface GitRemoteUrlLoadedMessage {
@@ -733,6 +734,7 @@ export interface FileSearchResultMessage {
   items?: FileSearchItem[]
   dir: string
   requestId: string
+  failed?: boolean
 }
 
 export interface SessionSearchItem {

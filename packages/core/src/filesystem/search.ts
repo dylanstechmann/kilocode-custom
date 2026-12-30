@@ -2,7 +2,7 @@ export * as FileSystemSearch from "./search"
 
 import { makeLocationNode } from "../effect/app-node"
 import path from "path"
-import { Context, Duration, Effect, Layer, Scope } from "effect"
+import { Context, Duration, Effect, Layer, Option, Scope } from "effect" // kilocode_change - Option for optional Ripgrep fallback
 import { Fff } from "#fff"
 import fuzzysort from "fuzzysort"
 import { FileSystem } from "../filesystem"
@@ -60,8 +60,12 @@ export const ripgrepLayer = Layer.effect(
             Effect.sync(() => {
               state.files.push(entry.path)
               const parts = entry.path.split("/")
-              parts.slice(0, -1).forEach((_, index) => directories.add(parts.slice(0, index + 1).join("/") + path.sep))
-              state.directories = Array.from(directories)
+              for (let index = 0; index < parts.length - 1; index++) {
+                const dir = parts.slice(0, index + 1).join("/") + path.sep
+                if (directories.has(dir)) continue
+                directories.add(dir)
+                state.directories.push(dir)
+              }
             }),
         })
         .pipe(Effect.orDie, Effect.asVoid, Effect.forkIn(scope))
@@ -173,6 +177,8 @@ export const fffLayer = Layer.effect(
     // kilocode_change end
     // kilocode_change start - defer FFF until search because other location consumers do not need its native index.
     const scope = yield* Scope.Scope
+    const ripgrep = Option.getOrUndefined(yield* Effect.serviceOption(Ripgrep.Service))
+    const SCAN_WAIT_MS = 2_500
     const release = (entry: { finder: { destroy(): void }; closed: boolean }) =>
       Effect.sync(() => {
         if (entry.closed) return
@@ -194,30 +200,31 @@ export const fffLayer = Layer.effect(
           catch: (cause) => cause,
         }).pipe(Effect.orDie)
         if (!result.ok) return yield* Effect.die(result.error)
-        const entry = { finder: result.value, closed: false }
+        const entry = { finder: result.value, closed: false, scanned: false }
         yield* Scope.addFinalizer(scope, release(entry))
         return entry
       }),
     )
-    const [load, invalidate] = yield* Effect.cachedInvalidateWithTTL(
-      make.pipe(
-        Effect.flatMap((entry) =>
-          Effect.promise(() => entry.finder.waitForScan())
-            .pipe(
-              Effect.orDie,
-              Effect.onError(() => release(entry)),
-            )
-            .pipe(
-              Effect.flatMap((scan) => {
-                if (!scan.ok || !scan.value) return Effect.die(new Error("FFF initial scan did not complete"))
-                return Effect.succeed(entry)
-              }),
-            ),
-        ),
-      ),
-      Duration.infinity,
+    // Cache creation independently of initial scan completion so a slow filesystem scan never
+    // evicts the live native handle and spawns duplicate scanner threads/watchers in a loop.
+    const [load, invalidate] = yield* Effect.cachedInvalidateWithTTL(make, Duration.infinity)
+    const get = load.pipe(
+      Effect.onError(() => invalidate),
+      Effect.flatMap((entry) => {
+        if (entry.scanned) return Effect.succeed(entry)
+        return Effect.promise(() => entry.finder.waitForScan(SCAN_WAIT_MS)).pipe(
+          Effect.orDie,
+          Effect.onError(() => release(entry).pipe(Effect.andThen(invalidate))),
+          Effect.flatMap((scan) => {
+            if (!scan.ok) {
+              return release(entry).pipe(Effect.andThen(invalidate), Effect.andThen(Effect.die(new Error(scan.error))))
+            }
+            if (scan.value) entry.scanned = true
+            return Effect.succeed(entry)
+          }),
+        )
+      }),
     )
-    const get = load.pipe(Effect.onError(() => invalidate))
     yield* Scope.addFinalizer(scope, invalidate)
     // kilocode_change end
     return Service.of({
@@ -226,6 +233,27 @@ export const fffLayer = Layer.effect(
         Effect.gen(function* () {
           const { root, target } = yield* inspect(input.path)
           const result = yield* get
+          if (!result.scanned && ripgrep) {
+            const cwd = target.type === "file" ? path.dirname(target.path) : target.path
+            return yield* ripgrep
+              .glob({
+                cwd,
+                pattern: input.pattern,
+                limit: input.limit ?? Number.MAX_SAFE_INTEGER,
+                validate: SearchTarget.validate(fs, target),
+              })
+              .pipe(
+                Effect.map((found) =>
+                  found.items.map((entry) =>
+                    FileSystem.Entry.make({
+                      ...entry,
+                      path: RelativePath.make(path.relative(location.directory, path.resolve(cwd, entry.path))),
+                    }),
+                  ),
+                ),
+                Effect.orDie,
+              )
+          }
           // kilocode_change end
           const prefix = input.path?.replaceAll("\\", "/").replace(/\/$/, "")
           // kilocode_change start
@@ -253,6 +281,32 @@ export const fffLayer = Layer.effect(
         Effect.gen(function* () {
           const { root, target } = yield* inspect(input.path)
           const result = yield* get
+          if (!result.scanned && ripgrep) {
+            const cwd = target.type === "file" ? path.dirname(target.path) : target.path
+            return yield* ripgrep
+              .grep({
+                cwd,
+                pattern: input.pattern,
+                file: target.type === "file" ? path.basename(target.path) : undefined,
+                include: input.include,
+                limit: input.limit ?? Number.MAX_SAFE_INTEGER,
+                validate: SearchTarget.validate(fs, target),
+              })
+              .pipe(
+                Effect.map((found) =>
+                  found.items.map((match) =>
+                    FileSystem.Match.make({
+                      ...match,
+                      entry: FileSystem.Entry.make({
+                        ...match.entry,
+                        path: RelativePath.make(path.relative(location.directory, path.resolve(cwd, match.entry.path))),
+                      }),
+                    }),
+                  ),
+                ),
+                Effect.orDie,
+              )
+          }
           // kilocode_change end
           const prefix = input.path?.replaceAll("\\", "/").replace(/\/$/, "")
           // kilocode_change start

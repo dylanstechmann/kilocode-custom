@@ -13,18 +13,29 @@ import { useVSCode } from "../../context/vscode"
 import type { BackgroundJobInfo } from "../../types/messages"
 import { backgroundAgents, backgroundJobAgents, showBackgroundAgent, type BackgroundAgent } from "./background-agents"
 
-/** Polls the job list of the current session while the view is mounted. */
+/** Polls the job list of the current session while visible and active. */
 export function pollBackgroundJobs() {
   const session = useSession()
   const vscode = useVSCode()
   let pending: string | undefined
   let revision = 0
+  let activeJobs = false
 
-  const request = () => {
+  const request = (force = false) => {
     const id = session.currentSessionID()
     if (!id || pending) return
+    if (!force && typeof document !== "undefined" && document.hidden) return
     pending = `${id}:${++revision}`
     vscode.postMessage({ type: "requestBackgroundJobs", sessionID: id, requestID: pending })
+  }
+
+  const needsPolling = () => {
+    const id = session.currentSessionID()
+    if (!id) return false
+    if (activeJobs) return true
+    const status = session.allStatusMap()[id]?.type
+    if (status && status !== "idle") return true
+    return Object.values(session.allStatusMap()).some((entry) => entry?.type && entry.type !== "idle")
   }
 
   createEffect(
@@ -32,7 +43,8 @@ export function pollBackgroundJobs() {
       session.currentSessionID,
       () => {
         pending = undefined
-        request()
+        activeJobs = false
+        request(true)
       },
       { defer: true },
     ),
@@ -40,13 +52,28 @@ export function pollBackgroundJobs() {
 
   onMount(() => {
     const unsub = vscode.onMessage((message) => {
-      if (message.type === "backgroundJobsLoaded" && message.requestID === pending) pending = undefined
+      if (message.type !== "backgroundJobsLoaded") return
+      if (message.requestID === pending) pending = undefined
+      if (message.sessionID === session.currentSessionID()) {
+        activeJobs = !message.error && message.jobs.some((job) => job.status === "running")
+      }
     })
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) request()
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility)
+    }
     request()
-    const timer = setInterval(request, 1000)
+    const timer = setInterval(() => {
+      if (needsPolling()) request()
+    }, 2000)
     onCleanup(() => {
       unsub()
       clearInterval(timer)
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility)
+      }
     })
   })
 }

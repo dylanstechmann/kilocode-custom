@@ -24,13 +24,14 @@ export const SpeechToTextModelsProvider: ParentComponent = (props) => {
   const config = useConfig().config
   const [catalog, setCatalog] = createSignal(initialSpeechToTextCatalog)
   const request = () => vscode.postMessage({ type: "requestSpeechToTextModels" })
+  const retry = setTimeout(request, 3000)
   const unsubscribe = vscode.onMessage((message: ExtensionMessage) => {
     if (message.type !== "speechToTextModelsLoaded") return
+    clearTimeout(retry)
     setCatalog((prev) => reduceSpeechToTextCatalog(prev, message))
   })
 
   request()
-  const retry = setTimeout(request, 3000)
   onCleanup(() => clearTimeout(retry))
   onCleanup(unsubscribe)
 

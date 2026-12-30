@@ -16,6 +16,24 @@ type Entry = {
 
 const enabled = process.env.KILO_INDEXING_LOG === "1" || process.env.KILO_INDEXING_LOG === "true"
 
+function serialize(value: unknown, depth = 0): unknown {
+  if (value instanceof Error) {
+    return {
+      name: value.name,
+      message: value.message,
+      ...(value.stack ? { stack: value.stack } : {}),
+      ...(value.cause !== undefined && depth < 3 ? { cause: serialize(value.cause, depth + 1) } : {}),
+    }
+  }
+  if (!value || typeof value !== "object" || depth >= 3) return value
+  if (Array.isArray(value)) return value.map((item) => serialize(item, depth + 1))
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = serialize(v, depth + 1)
+  }
+  return out
+}
+
 export namespace Log {
   export type Logger = Entry
 
@@ -23,16 +41,20 @@ export namespace Log {
     const tags = { ...input }
 
     function write(level: string, message?: unknown, extra?: Record<string, unknown>) {
-      if (!enabled) return
+      if (!enabled && level !== "WARN" && level !== "ERROR") return
 
-      const line = JSON.stringify({
+      const payload: Record<string, unknown> = {
         level,
         time: new Date().toISOString(),
-        message,
+        message: serialize(message),
         ...tags,
-        ...extra,
-      })
-      console.error(line)
+      }
+      if (extra) {
+        for (const [k, v] of Object.entries(extra)) {
+          payload[k] = serialize(v)
+        }
+      }
+      console.error(JSON.stringify(payload))
     }
 
     const log: Entry = {

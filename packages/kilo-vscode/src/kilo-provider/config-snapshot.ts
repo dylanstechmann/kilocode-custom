@@ -16,8 +16,8 @@ type Settings = {
 export async function fetchSnapshot(client: Client, dir: string, settings: () => Settings) {
   const [{ data: config }, { data: global }, { data: overlay }, capabilities] = await Promise.all([
     retry(() => client.config.get({ directory: dir }, { throwOnError: true })),
-    client.global.config.get({ throwOnError: true }),
-    client.config.overlay({ directory: dir, scope: "project" }, { throwOnError: true }),
+    Promise.resolve().then(() => client.global.config.get({ throwOnError: true })),
+    Promise.resolve().then(() => client.config.overlay({ directory: dir, scope: "project" }, { throwOnError: true })),
     retry(() => serverFeatures(client, dir)),
   ])
   return {

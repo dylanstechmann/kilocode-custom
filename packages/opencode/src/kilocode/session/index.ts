@@ -430,46 +430,122 @@ export namespace KiloSession {
       if (!input.archived) conditions.push(isNull(SessionTable.time_archived))
 
       const limit = input.limit ?? 100
+      const resolvedCache = new Map<string, string>()
+      const safeResolve = (dir: string): string => {
+        const hit = resolvedCache.get(dir)
+        if (hit !== undefined) return hit
+        let out = dir
+        try {
+          out = Filesystem.resolve(dir)
+        } catch {
+          out = dir
+        }
+        resolvedCache.set(dir, out)
+        return out
+      }
       const sorted = [...dirs].sort((a, b) => b.length - a.length)
+      const gitCache = new Map<string, boolean>()
+      const hasGit = (dir: string): boolean => {
+        const hit = gitCache.get(dir)
+        if (hit !== undefined) return hit
+        let value = false
+        try {
+          value = existsSync(path.join(dir, ".git"))
+        } catch {
+          value = false
+        }
+        gitCache.set(dir, value)
+        return value
+      }
+      const nestedCache = new Map<string, boolean>()
       const nested = (root: string, dir: string): boolean => {
         if (dir === root || !Filesystem.contains(root, dir)) return false
-        if (existsSync(path.join(dir, ".git"))) return true
+        const key = `${root}\0${dir}`
+        const hit = nestedCache.get(key)
+        if (hit !== undefined) return hit
         const parent = path.dirname(dir)
-        return parent !== dir && nested(root, parent)
+        const value = hasGit(dir) || (parent !== dir && nested(root, parent))
+        nestedCache.set(key, value)
+        return value
       }
+      const worktreeCache = new Map<string, string | undefined>()
       const worktree = (dir: string) => {
+        if (worktreeCache.has(dir)) return worktreeCache.get(dir)
+        let match: string | undefined
         for (const root of sorted) {
           if (!Filesystem.contains(root, dir) || nested(root, dir)) continue
           const rel = path.relative(root, dir)
           const parts = rel.split(path.sep)
           if ((parts[0] === ".kilo" || parts[0] === ".kilocode") && parts[1] === "worktrees" && parts[2]) {
-            return path.join(root, parts[0], parts[1], parts[2])
+            match = path.join(root, parts[0], parts[1], parts[2])
+            break
           }
-          return root
+          match = root
+          break
         }
+        worktreeCache.set(dir, match)
+        return match
       }
-      const current = input.currentDirectory ? worktree(Filesystem.resolve(input.currentDirectory)) : undefined
+      const current = input.currentDirectory ? worktree(safeResolve(input.currentDirectory)) : undefined
 
-      const query =
-        conditions.length > 0
-          ? db
-              .select()
-              .from(SessionTable)
-              .where(and(...conditions))
-          : db.select().from(SessionTable)
-      const ordered = query.orderBy(desc(SessionTable.time_updated), desc(SessionTable.id))
-      const rows = yield* (dirs.length ? ordered.all() : ordered.limit(limit).all()).pipe(Effect.orDie)
-
-      const list =
-        dirs.length > 0
-          ? rows.filter((row) => {
-              const dir = Filesystem.resolve(row.directory)
-              const root = worktree(dir)
-              if (!root) return false
-              if (input.currentDirectory) return root === current
-              return true
-            })
-          : rows
+      let list: SessionRow[]
+      if (dirs.length === 0) {
+        const query =
+          conditions.length > 0
+            ? db
+                .select()
+                .from(SessionTable)
+                .where(and(...conditions))
+            : db.select().from(SessionTable)
+        list = yield* query
+          .orderBy(desc(SessionTable.time_updated), desc(SessionTable.id))
+          .limit(limit)
+          .all()
+          .pipe(Effect.orDie)
+      } else {
+        // Scan in bounded keyset pages instead of loading the entire session table into memory.
+        const pageSize = Math.max(limit * 4, 200)
+        const matched: SessionRow[] = []
+        let lastUpdated: number | undefined
+        let lastId: SessionRow["id"] | undefined
+        while (matched.length < limit) {
+          const pageConditions = [...conditions]
+          if (lastUpdated !== undefined && lastId !== undefined) {
+            pageConditions.push(
+              or(
+                lt(SessionTable.time_updated, lastUpdated),
+                and(eq(SessionTable.time_updated, lastUpdated), lt(SessionTable.id, lastId)),
+              )!,
+            )
+          }
+          const pageQuery =
+            pageConditions.length > 0
+              ? db
+                  .select()
+                  .from(SessionTable)
+                  .where(and(...pageConditions))
+              : db.select().from(SessionTable)
+          const batch = yield* pageQuery
+            .orderBy(desc(SessionTable.time_updated), desc(SessionTable.id))
+            .limit(pageSize)
+            .all()
+            .pipe(Effect.orDie)
+          if (batch.length === 0) break
+          for (const row of batch) {
+            const dir = safeResolve(row.directory)
+            const root = worktree(dir)
+            if (!root) continue
+            if (input.currentDirectory && root !== current) continue
+            matched.push(row)
+            if (matched.length >= limit) break
+          }
+          if (batch.length < pageSize) break
+          const tail = batch.at(-1)!
+          lastUpdated = tail.time_updated
+          lastId = tail.id
+        }
+        list = matched
+      }
 
       const ids = [...new Set(list.slice(0, limit).map((row) => row.project_id))]
       const projects = new Map<string, ProjectInfo>()
