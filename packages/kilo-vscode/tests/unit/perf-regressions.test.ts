@@ -7,6 +7,7 @@ import { MarketplaceNotifier } from "../../src/services/marketplace/notifier"
 import { handleFileSearch } from "../../src/kilo-provider/file-search"
 import { fetchSnapshot } from "../../src/kilo-provider/config-snapshot"
 import { slimPart } from "../../src/kilo-provider/slim-metadata"
+import { KiloProvider } from "../../src/KiloProvider"
 
 describe("Phase 1/2 VS Code performance & reliability regressions", () => {
   const descriptors = Object.getOwnPropertyDescriptors(vscode.workspace)
@@ -257,5 +258,248 @@ describe("Phase 1/2 VS Code performance & reliability regressions", () => {
       "agentManager.worktreePool": false,
     })
     await expect(fetchSnapshot(partial, "/repo", settings)).rejects.toThrow()
+  })
+
+  test("BrowserAutomationService disconnects duplicate kilo-playwright when another Playwright MCP is connected and ready() succeeds on race", async () => {
+    Object.defineProperty(vscode.workspace, "workspaceFolders", {
+      configurable: true,
+      value: [{ uri: vscode.Uri.file("/repo"), name: "repo", index: 0 }],
+    })
+    Object.defineProperty(vscode.workspace, "isTrusted", { configurable: true, value: true })
+    vscode.workspace.getConfiguration = (() => ({
+      get: (key: string, fallback: unknown) => (key === "enabled" ? true : fallback),
+    })) as typeof vscode.workspace.getConfiguration
+
+    const disconnected: string[] = []
+    let statusCalls = 0
+    const client = {
+      mcp: {
+        status: async () => {
+          statusCalls++
+          // Call 1 (reregisterIfEnabled): both playwright and kilo-playwright connected -> must disconnect kilo-playwright
+          if (statusCalls === 1) {
+            return { data: { playwright: { status: "connected" }, "kilo-playwright": { status: "connected" } } }
+          }
+          // Call 2 (ready initial status): neither connected yet; Call 3 (register inside ready): playwright now connected
+          if (statusCalls === 2) return { data: {} }
+          return { data: { playwright: { status: "connected" } } }
+        },
+        add: async () => {
+          throw new Error("should not add kilo-playwright when another playwright is connected")
+        },
+        disconnect: async ({ name }: { name: string }) => {
+          disconnected.push(name)
+        },
+      },
+    } as unknown as KiloClient
+
+    const connection = {
+      onEvent: () => () => {},
+      getClient: () => client,
+    } as unknown as KiloConnectionService
+
+    const service = new BrowserAutomationService(connection)
+    try {
+      await service.reregisterIfEnabled()
+      expect(disconnected).toEqual(["kilo-playwright"])
+      // Must NOT throw when another Playwright MCP becomes connected between ready()'s status and register()!
+      await service.ready("/repo")
+    } finally {
+      service.dispose()
+    }
+  })
+
+  test("handleFileSearch marks failed: true on half-failure so empty results are not negative-cached", async () => {
+    const posted: Array<Record<string, unknown>> = []
+    const halfFailingClient = {
+      find: {
+        files: async ({ type }: { type: string }) => {
+          if (type === "file") throw new Error("500 file search failed")
+          return { data: [] }
+        },
+      },
+    } as unknown as KiloClient
+
+    await handleFileSearch({
+      client: halfFailingClient,
+      message: { query: "foo", requestId: "req-half" },
+      dir: () => "/repo",
+      open: async () => new Set(),
+      post: (msg) => posted.push(msg as Record<string, unknown>),
+    })
+    expect(posted[0]?.failed).toBe(true)
+  })
+
+  test("KiloProvider SSE reconnect recovers cleared configBindings, unhydrated Tier-2 data, providersRetry after error, and active session messages", async () => {
+    let stateCb: ((state: string, error?: string) => Promise<void>) | undefined
+    const client = {
+      kilo: {
+        profile: async () => ({ data: null }),
+        notifications: async () => ({ data: [] }),
+      },
+      session: {
+        status: async () => ({ data: {} }),
+        wakeups: async () => ({ data: {} }),
+      },
+    } as unknown as KiloClient
+    const connection = {
+      connect: async () => {},
+      getClient: () => client,
+      getServerInfo: () => ({ port: 4096 }),
+      getServerConfig: () => ({ baseUrl: "http://127.0.0.1:4096", password: "pw" }),
+      getConnectionState: () => "connected",
+      getConnectionError: () => undefined,
+      onEventFiltered: () => () => {},
+      onStateChange: (cb: (state: string, error?: string) => Promise<void>) => {
+        stateCb = cb
+        return () => {}
+      },
+      onNotificationDismissed: () => () => {},
+      onLanguageChanged: () => () => {},
+      onProfileChanged: () => () => {},
+      onEnrollmentChanged: () => () => {},
+      onFavoritesChanged: () => () => {},
+      onModelSelectorExpandedChanged: () => () => {},
+      onClearPendingPrompts: () => () => {},
+      registerDirectoryProvider: () => () => {},
+    } as unknown as KiloConnectionService
+
+    const provider = new KiloProvider({} as never, connection)
+    const internal = provider as any
+    const calls: string[] = []
+    internal.isWebviewReady = true
+    internal.currentSession = { id: "ses_active", directory: "/repo" }
+    internal.fetchAndSendConfig = async () => {
+      calls.push("config")
+    }
+    internal.fetchAndSendAgents = async () => {
+      calls.push("agents")
+    }
+    internal.fetchAndSendSkills = async () => {
+      calls.push("skills")
+    }
+    internal.fetchAndSendCommands = async () => {
+      calls.push("commands")
+    }
+    internal.fetchAndSendMcpStatus = async () => {
+      calls.push("mcpStatus")
+      return true
+    }
+    internal.fetchAndSendProviders = async () => {
+      calls.push("providers")
+    }
+    internal.fetchAndSendIndexingStatus = async () => {
+      calls.push("indexing")
+    }
+    internal.fetchAndSendNotifications = async () => {}
+    internal.memory = { fetch: async () => {} }
+    internal.refreshGitStatus = async () => {}
+    internal.checkConfigWarnings = async () => {}
+    internal.syncWebviewState = async () => {}
+    internal.flushPendingSessionRefresh = async () => {}
+    internal.recoverPendingPrompts = () => {}
+    internal.seedSessionStatusMap = async () => {}
+    internal.handleLoadMessages = async (sid: string, opts: { mode?: string }) => {
+      calls.push(`messages:${sid}:${opts?.mode}`)
+    }
+    provider.postMessage = () => {}
+
+    await internal.initializeConnection()
+    expect(stateCb).toBeDefined()
+    calls.length = 0
+
+    // Simulate transient SSE disconnect followed by reconnect with unhydrated caches & providersRetry
+    internal.providersRetry = true
+    internal.cachedConfigMessage = { type: "configLoaded" }
+    internal.cachedAgentsMessage = null
+    internal.cachedSkillsMessage = null
+    internal.cachedCommandsMessage = null
+    internal.cachedMcpStatusMessage = null
+
+    await stateCb!("connecting")
+    await stateCb!("connected")
+    await new Promise((r) => setTimeout(r, 10))
+
+    expect(calls).toContain("config")
+    expect(calls).toContain("agents")
+    expect(calls).toContain("skills")
+    expect(calls).toContain("commands")
+    expect(calls).toContain("mcpStatus")
+    expect(calls).toContain("providers")
+    expect(calls).toContain("messages:ses_active:reconcile")
+  })
+
+  test("KiloProvider connectMcp posts terminal mcpStatusLoaded even when both connect and status fail", async () => {
+    const posted: Array<Record<string, unknown>> = []
+    const failingClient = {
+      mcp: {
+        connect: async () => {
+          throw new Error("connect failed")
+        },
+        status: async () => {
+          throw new Error("status failed")
+        },
+      },
+    } as unknown as KiloClient
+
+    const connection = {
+      getClient: () => failingClient,
+    } as unknown as KiloConnectionService
+
+    const provider = new KiloProvider({} as never, connection)
+    const internal = provider as any
+    internal.getWorkspaceDirectory = () => "/repo"
+    provider.postMessage = (msg) => posted.push(msg as Record<string, unknown>)
+
+    await internal.handleMcpMessage({ type: "connectMcp", name: "broken-mcp" })
+    expect(posted.some((m) => m.type === "mcpStatusLoaded")).toBe(true)
+  })
+
+  test("KiloProvider vector DB mutation supersedes an in-flight poll response", async () => {
+    const posted: Array<Record<string, unknown>> = []
+    const pollGate = Promise.withResolvers<Response>()
+    const origFetch = globalThis.fetch
+    let fetchCount = 0
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      fetchCount++
+      if ((init?.method ?? "GET") === "GET") return pollGate.promise
+      return new Response(
+        JSON.stringify({ ok: true, message: "Created", databases: [{ id: "db-new", kind: "unit", diskBytes: 10 }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }) as typeof fetch
+
+    try {
+      const connection = {
+        getClient: () => ({}),
+        getServerConfig: () => ({ baseUrl: "http://127.0.0.1:4096", password: "pw" }),
+      } as unknown as KiloConnectionService
+      const provider = new KiloProvider({} as never, connection)
+      const internal = provider as any
+      internal.resolveVectorDbRoot = async () => ({ baseUrl: "http://127.0.0.1:4096", auth: "abc", root: "/repo" })
+      provider.postMessage = (msg) => posted.push(msg as Record<string, unknown>)
+
+      // Start poll first (stays in flight)
+      const poll = internal.handleRequestVectorDatabases()
+      await Promise.resolve()
+      // Start mutation while poll is still in flight
+      const create = internal.handleCreateVectorDatabase({ includePaths: ["src"] })
+      await create
+      // Stale poll resolves AFTER mutation started -> must be discarded!
+      pollGate.resolve(
+        new Response(
+          JSON.stringify({ workspacePath: "/repo", lancedbDirectory: "/db", totalDiskBytes: 0, databases: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      await poll
+
+      expect(fetchCount).toBe(2)
+      const loaded = posted.filter((m) => m.type === "vectorDatabasesLoaded")
+      expect(loaded).toHaveLength(1)
+      expect((loaded[0]?.databases as Array<{ id: string }>)[0]?.id).toBe("db-new")
+    } finally {
+      globalThis.fetch = origFetch
+    }
   })
 })

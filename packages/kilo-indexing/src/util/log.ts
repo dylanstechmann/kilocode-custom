@@ -16,20 +16,26 @@ type Entry = {
 
 const enabled = process.env.KILO_INDEXING_LOG === "1" || process.env.KILO_INDEXING_LOG === "true"
 
-function serialize(value: unknown, depth = 0): unknown {
+function serialize(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+  if (typeof value === "bigint") return value.toString()
   if (value instanceof Error) {
+    if (seen.has(value)) return "[Circular]"
+    seen.add(value)
     return {
       name: value.name,
       message: value.message,
       ...(value.stack ? { stack: value.stack } : {}),
-      ...(value.cause !== undefined && depth < 3 ? { cause: serialize(value.cause, depth + 1) } : {}),
+      ...(value.cause !== undefined && depth < 3 ? { cause: serialize(value.cause, depth + 1, seen) } : {}),
     }
   }
-  if (!value || typeof value !== "object" || depth >= 3) return value
-  if (Array.isArray(value)) return value.map((item) => serialize(item, depth + 1))
+  if (!value || typeof value !== "object") return value
+  if (seen.has(value)) return "[Circular]"
+  if (depth >= 3) return Object.prototype.toString.call(value)
+  seen.add(value)
+  if (Array.isArray(value)) return value.map((item) => serialize(item, depth + 1, seen))
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = serialize(v, depth + 1)
+    out[k] = serialize(v, depth + 1, seen)
   }
   return out
 }
@@ -54,7 +60,11 @@ export namespace Log {
           payload[k] = serialize(v)
         }
       }
-      console.error(JSON.stringify(payload))
+      try {
+        console.error(JSON.stringify(payload))
+      } catch {
+        console.error(JSON.stringify({ level, time: payload.time, message: String(message) }))
+      }
     }
 
     const log: Entry = {

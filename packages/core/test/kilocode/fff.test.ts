@@ -8,7 +8,7 @@ import { Flag } from "@opencode-ai/core/flag/flag"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import fs from "node:fs/promises"
 import path from "path"
-import { Cause, Context, Effect, Layer, Scope } from "effect"
+import { Cause, Context, Effect, Fiber, Layer, Scope } from "effect"
 import { allowed, message, notices } from "@opencode-ai/core/kilocode/fff"
 import { Location } from "@opencode-ai/core/location"
 import { AbsolutePath, RelativePath } from "@opencode-ai/core/schema"
@@ -247,9 +247,104 @@ describe("FFF lifecycle", () => {
 
               expect(calls.create).toBe(1)
               expect(calls.destroy).toBe(0)
-              expect(calls.wait).toBe(4)
+              // Subsequent non-blocking probes use timeout 0 instead of re-blocking for 2.5s.
+              expect(calls.wait).toBeGreaterThanOrEqual(1)
               expect(globbed.map((item) => String(item.path))).toEqual(["alpha.ts"])
               expect(grepped.map((item) => String(item.entry.path))).toEqual(["alpha.ts"])
+            }),
+          (scope, exit) => Scope.close(scope, exit),
+        ),
+      )
+      expect(calls.destroy).toBe(1)
+    } finally {
+      FileFinder.create = create
+      await dir[Symbol.asyncDispose]()
+    }
+  })
+
+  test("interrupting a search during waitForScan does not destroy the shared picker and skips blocking while isScanning is true", async () => {
+    if (!Fff.available()) return
+
+    const dir = await tmpdir()
+    await fs.writeFile(path.join(dir.path, "alpha.ts"), "export const needle = 1\n")
+    const create = FileFinder.create
+    const calls = { create: 0, destroy: 0, timeouts: [] as Array<number | undefined> }
+    let scanning = true
+    const waitStarted = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<{ ok: true; value: boolean }>()
+    try {
+      FileFinder.create = (opts) => {
+        calls.create++
+        const result = create(opts)
+        if (!result.ok) return result
+        const destroy = result.value.destroy.bind(result.value)
+        result.value.destroy = () => {
+          calls.destroy++
+          destroy()
+        }
+        result.value.isScanning = () => scanning
+        result.value.waitForScan = async (timeoutMs?: number) => {
+          calls.timeouts.push(timeoutMs)
+          if (calls.timeouts.length === 1) {
+            waitStarted.resolve()
+            return gate.promise
+          }
+          return { ok: true, value: !scanning }
+        }
+        return result
+      }
+
+      await Effect.runPromise(
+        Effect.acquireUseRelease(
+          Scope.make(),
+          (scope) =>
+            Effect.gen(function* () {
+              const { FileSystemSearch } = yield* Effect.promise(() => import("@opencode-ai/core/filesystem/search"))
+              const layer = FileSystemSearch.fffLayer.pipe(
+                Layer.provide(FSUtil.defaultLayer),
+                Layer.provide(LayerNode.compile(Ripgrep.node)),
+                Layer.provide(
+                  Layer.succeed(
+                    Location.Service,
+                    Location.Service.of(location({ directory: AbsolutePath.make(dir.path) })),
+                  ),
+                ),
+              )
+              const context = yield* Layer.buildWithScope(layer, scope)
+              const service = Context.get(context, FileSystemSearch.Service)
+
+              // Start two concurrent searches while the initial wait is in flight, then interrupt the first.
+              const fiber1 = yield* Effect.forkChild(service.glob({ pattern: "*.ts" }))
+              const fiber2 = yield* Effect.forkChild(service.glob({ pattern: "*.ts" }))
+              yield* Effect.promise(() => waitStarted.promise)
+              yield* Effect.yieldNow
+              yield* Fiber.interrupt(fiber1)
+
+              // Interrupting fiber1 must NOT destroy or respawn the native picker.
+              expect(calls.create).toBe(1)
+              expect(calls.destroy).toBe(0)
+              expect(calls.timeouts).toHaveLength(1)
+
+              // Initial wait times out: fiber2 falls back to ripgrep.
+              gate.resolve({ ok: true, value: false })
+              const res2 = yield* Fiber.join(fiber2)
+              expect(res2.map((item) => String(item.path))).toEqual(["alpha.ts"])
+
+              // While isScanning() is still true, follow-up searches must NOT call waitForScan again.
+              const res3 = yield* service.grep({ pattern: "needle" })
+              expect(res3.map((item) => String(item.entry.path))).toEqual(["alpha.ts"])
+              expect(calls.timeouts).toHaveLength(1)
+              expect(calls.create).toBe(1)
+              expect(calls.destroy).toBe(0)
+
+              // Once background scan finishes, a 0ms probe promotes entry.scanned = true.
+              scanning = false
+              const res4 = yield* service.glob({ pattern: "*.ts" })
+              expect(res4.map((item) => String(item.path))).toEqual(["alpha.ts"])
+              expect(calls.timeouts).toEqual([2_500, 0])
+              // Subsequent calls no longer probe waitForScan at all.
+              yield* service.glob({ pattern: "*.ts" })
+              expect(calls.timeouts).toEqual([2_500, 0])
             }),
           (scope, exit) => Scope.close(scope, exit),
         ),

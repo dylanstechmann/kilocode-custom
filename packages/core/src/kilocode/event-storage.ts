@@ -16,6 +16,10 @@ const CONTENT_TYPES = new Set(["session.next.tool.progress", "session.next.tool.
 /** Cap persisted patch size in event rows, matching Snapshot.MAX_DIFF_SIZE (256 KiB). */
 const MAX_EVENT_PATCH_BYTES = 256 * 1024
 
+function isOversizedPatch(value: unknown): boolean {
+  return typeof value === "string" && Buffer.byteLength(value) > MAX_EVENT_PATCH_BYTES
+}
+
 function keepPatch(value: unknown): string | undefined {
   if (typeof value !== "string" || !value) return undefined
   if (Buffer.byteLength(value) > MAX_EVENT_PATCH_BYTES) return undefined
@@ -50,11 +54,7 @@ export function slimToolPart(item: Record<string, unknown>): {
 
   if (typeof m.filediff === "object" && m.filediff !== null) {
     const fd = m.filediff as Record<string, unknown>
-    if (
-      "before" in fd ||
-      "after" in fd ||
-      (typeof fd.patch === "string" && Buffer.byteLength(fd.patch) > MAX_EVENT_PATCH_BYTES)
-    ) {
+    if ("before" in fd || "after" in fd || isOversizedPatch(fd.patch)) {
       const { before: _b, after: _a, patch, ...rest } = fd
       const kept = keepPatch(patch)
       next = { ...next, filediff: { ...rest, ...(kept ? { patch: kept } : {}) } }
@@ -63,9 +63,11 @@ export function slimToolPart(item: Record<string, unknown>): {
   }
 
   if (Array.isArray(m.files) && m.files.length > 0) {
-    const needs = m.files.some(
-      (f) => typeof f === "object" && f !== null && ("before" in f || "after" in f || "diff" in f),
-    )
+    const needs = m.files.some((f) => {
+      if (typeof f !== "object" || f === null) return false
+      const row = f as Record<string, unknown>
+      return "before" in row || "after" in row || "diff" in row || isOversizedPatch(row.patch)
+    })
     if (needs) {
       next = {
         ...next,
@@ -86,7 +88,9 @@ export function slimToolPart(item: Record<string, unknown>): {
       const row = r as Record<string, unknown>
       if ("diff" in row) return true
       const fd = row.filediff
-      return typeof fd === "object" && fd !== null && ("before" in fd || "after" in fd)
+      if (typeof fd !== "object" || fd === null) return false
+      const file = fd as Record<string, unknown>
+      return "before" in file || "after" in file || isOversizedPatch(file.patch)
     })
     if (needs) {
       next = {

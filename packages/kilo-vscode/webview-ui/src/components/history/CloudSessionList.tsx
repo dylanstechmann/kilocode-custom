@@ -199,12 +199,18 @@ const CloudSessionList: Component<CloudSessionListProps> = (props) => {
       </div>
       <Show when={error() && !loading()}>
         <div class="cloud-session-load-more" role="alert">
-          <button class="cloud-session-load-more-btn" onClick={reload}>
+          <Show when={sessions().length > 0}>
+            <span class="cloud-session-error-text">{error()}</span>
+          </Show>
+          <button
+            class="cloud-session-load-more-btn"
+            onClick={() => (sessions().length > 0 && nextCursor() ? loadMore() : reload())}
+          >
             {language.t("common.retry") ?? "Retry"}
           </button>
         </div>
       </Show>
-      <Show when={nextCursor() && !loading()}>
+      <Show when={nextCursor() && !loading() && !error()}>
         <div class="cloud-session-load-more">
           <button class="cloud-session-load-more-btn" onClick={loadMore}>
             {language.t("common.loadMore") ?? "Load more"}

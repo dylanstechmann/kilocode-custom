@@ -52,29 +52,81 @@ export namespace RecallSearch {
         AND json_extract(p.data, '$.state.status') = 'error')
     )`
 
-  // Lazy-computed SQLite GLOB pattern matching any non-ASCII codepoint whose NFKC form contains
-  // an ASCII printable char (e.g. fullwidth Latin/digits, ligatures, superscripts, ellipsis).
-  // Unlike `length(t) <> length(CAST(t AS BLOB))`, this excludes em-dashes, arrows, curly quotes,
-  // CJK ideographs, and emojis so ASCII recall searches skip non-matching Unicode rows in SQLite.
-  let nfkcAsciiGlob: string | undefined
-  function getNfkcAsciiGlob(): string {
-    if (nfkcAsciiGlob !== undefined) return nfkcAsciiGlob
-    const ranges: Array<[number, number]> = []
-    for (let cp = 0x80; cp <= 0x10ffff; cp++) {
-      if (cp >= 0xd800 && cp <= 0xdfff) continue
-      const ch = String.fromCodePoint(cp)
-      const norm = ch.normalize("NFKC")
-      if (norm !== ch && /[\x20-\x7e]/.test(norm)) {
-        const last = ranges.at(-1)
-        if (last && last[1] + 1 === cp) last[1] = cp
-        else ranges.push([cp, cp])
+  // Unicode pages containing every non-ASCII codepoint whose NFKC.toLowerCase() contains an ASCII
+  // printable char (covers fullwidth Latin/digits, math alphanumerics, ligatures, superscripts,
+  // ellipsis, U+0130 dotted I, compatibility spaces, etc.) in ~7.4k iterations (~2ms) instead of 1.1M.
+  const NFKC_ASCII_PAGES: ReadonlyArray<readonly [number, number]> = [
+    [0x0080, 0x03ff],
+    [0x1d00, 0x21ff],
+    [0x2400, 0x24ff],
+    [0x2a00, 0x2aff],
+    [0x2c00, 0x2cff],
+    [0x3000, 0x30ff],
+    [0x3200, 0x33ff],
+    [0xa700, 0xa7ff],
+    [0xfb00, 0xffff],
+    [0x10700, 0x107ff],
+    [0x1cc00, 0x1ccff],
+    [0x1d400, 0x1d7ff],
+    [0x1f100, 0x1f1ff],
+    [0x1fb00, 0x1fbff],
+  ]
+
+  let nfkcByAsciiChar: Map<string, number[]> | undefined
+  function getNfkcByAsciiChar(): Map<string, number[]> {
+    if (nfkcByAsciiChar) return nfkcByAsciiChar
+    const map = new Map<string, number[]>()
+    for (const [lo, hi] of NFKC_ASCII_PAGES) {
+      for (let cp = lo; cp <= hi; cp++) {
+        const folded = String.fromCodePoint(cp).normalize("NFKC").toLowerCase()
+        let added: Set<string> | undefined
+        for (let i = 0; i < folded.length; i++) {
+          const code = folded.charCodeAt(i)
+          if (code < 0x20 || code > 0x7e) continue
+          const ch = folded[i]!
+          if (added?.has(ch)) continue
+          ;(added ??= new Set()).add(ch)
+          let list = map.get(ch)
+          if (!list) {
+            list = []
+            map.set(ch, list)
+          }
+          list.push(cp)
+        }
       }
+    }
+    nfkcByAsciiChar = map
+    return map
+  }
+
+  /**
+   * Build a query-specific SQLite GLOB matching only non-ASCII codepoints whose NFKC.toLowerCase()
+   * produces a character present in `terms`. Excludes unrelated Unicode noise (em-dashes, arrows,
+   * emojis, CJK, and even ellipsis `…` / NBSP when the query has no `.` or space).
+   */
+  function getNfkcGlobForTerms(terms: readonly string[]): string | undefined {
+    const map = getNfkcByAsciiChar()
+    const cps = new Set<number>()
+    for (const term of terms) {
+      const lower = term.toLowerCase()
+      for (let i = 0; i < lower.length; i++) {
+        const list = map.get(lower[i]!)
+        if (!list) continue
+        for (const cp of list) cps.add(cp)
+      }
+    }
+    if (cps.size === 0) return undefined
+    const sorted = [...cps].sort((a, b) => a - b)
+    const ranges: Array<[number, number]> = []
+    for (const cp of sorted) {
+      const last = ranges.at(-1)
+      if (last && last[1] + 1 === cp) last[1] = cp
+      else ranges.push([cp, cp])
     }
     const chars = ranges
       .map(([a, b]) => (a === b ? String.fromCodePoint(a) : `${String.fromCodePoint(a)}-${String.fromCodePoint(b)}`))
       .join("")
-    nfkcAsciiGlob = `*[${chars}]*`
-    return nfkcAsciiGlob
+    return `*[${chars}]*`
   }
 
   export const query = (
@@ -83,8 +135,11 @@ export namespace RecallSearch {
     cursor: { sessionID: SessionID | ""; partID: PartID | "" },
   ) => {
     const asciiOnly = terms.every((term) => ASCII.test(term))
+    const asciiGlob = asciiOnly ? getNfkcGlobForTerms(terms) : undefined
     const unicodeFallback = asciiOnly
-      ? sql`${sql.raw(TEXT_SQL)} GLOB ${getNfkcAsciiGlob()} OR instr(CAST(${sql.raw(TEXT_SQL)} AS BLOB), X'00') > 0`
+      ? asciiGlob
+        ? sql`${sql.raw(TEXT_SQL)} GLOB ${asciiGlob} OR instr(CAST(${sql.raw(TEXT_SQL)} AS BLOB), X'00') > 0`
+        : sql`instr(CAST(${sql.raw(TEXT_SQL)} AS BLOB), X'00') > 0`
       : sql`length(${sql.raw(TEXT_SQL)}) <> length(CAST(${sql.raw(TEXT_SQL)} AS BLOB))`
     return sql`
     SELECT

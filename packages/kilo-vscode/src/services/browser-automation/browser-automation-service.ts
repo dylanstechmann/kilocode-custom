@@ -79,8 +79,10 @@ export class BrowserAutomationService implements vscode.Disposable {
       if (server?.status === "failed") throw BrowserAutomationService.failure((server as { error?: string }).error)
       this.registered.delete(dir)
       if (!this.enabled()) return
-      await this.register([dir])
-      if (this.enabled() && !this.registered.has(dir)) throw BrowserAutomationService.failure()
+      const satisfied = await this.register([dir])
+      if (this.enabled() && !this.registered.has(dir) && !satisfied.has(dir)) {
+        throw BrowserAutomationService.failure()
+      }
     })
     return BrowserAutomationService.bounded(task, this.wait)
   }
@@ -173,24 +175,41 @@ export class BrowserAutomationService implements vscode.Disposable {
     return false
   }
 
-  private async register(dirs: string[], reuseConnected = false): Promise<void> {
+  private async checkExistingPlaywright(
+    client: KiloClient,
+    directory: string,
+    reuseConnected: boolean,
+  ): Promise<boolean> {
+    if (typeof client.mcp.status !== "function") return false
+    const existing = await client.mcp.status({ directory }, { throwOnError: true }).catch(() => undefined)
+    const map = existing?.data
+    if (BrowserAutomationService.hasOtherPlaywright(map)) {
+      this.registered.delete(directory)
+      if (map?.[BrowserAutomationService.MCP_SERVER_NAME]?.status === "connected") {
+        await client.mcp
+          .disconnect({ name: BrowserAutomationService.MCP_SERVER_NAME, directory })
+          .catch(() => undefined)
+      }
+      return true
+    }
+    if (reuseConnected && map?.[BrowserAutomationService.MCP_SERVER_NAME]?.status === "connected") {
+      this.registered.add(directory)
+      return true
+    }
+    return false
+  }
+
+  private async register(dirs: string[], reuseConnected = false): Promise<Set<string>> {
+    const satisfied = new Set<string>()
     const client = this.getClient()
-    if (!client) return
+    if (!client) return satisfied
     const command = this.command()
     let failure: unknown
     for (const directory of dirs) {
       try {
-        if (typeof client.mcp.status === "function") {
-          const existing = await client.mcp.status({ directory }, { throwOnError: true }).catch(() => undefined)
-          const map = existing?.data
-          if (reuseConnected && map?.[BrowserAutomationService.MCP_SERVER_NAME]?.status === "connected") {
-            this.registered.add(directory)
-            continue
-          }
-          if (BrowserAutomationService.hasOtherPlaywright(map)) {
-            this.registered.delete(directory)
-            continue
-          }
+        if (await this.checkExistingPlaywright(client, directory, reuseConnected)) {
+          satisfied.add(directory)
+          continue
         }
         const { data: status } = await client.mcp.add(
           {
@@ -208,6 +227,7 @@ export class BrowserAutomationService implements vscode.Disposable {
         const server = status[BrowserAutomationService.MCP_SERVER_NAME]
         if (server?.status === "connected") {
           this.registered.add(directory)
+          satisfied.add(directory)
           continue
         }
         this.registered.delete(directory)
@@ -220,8 +240,9 @@ export class BrowserAutomationService implements vscode.Disposable {
         failure = error
       }
     }
-    if (this.registered.size > 0) return
+    if (this.registered.size > 0 || satisfied.size > 0) return satisfied
     if (failure) console.error("[Kilo New] BrowserAutomationService: Failed to register MCP server:", failure)
+    return satisfied
   }
 
   private async unregister(dirs = [...this.registered]): Promise<void> {

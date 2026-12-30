@@ -80,7 +80,7 @@ async function fetchBackend(
     client.find.files({ query, directory: dir, type: "file", limit: 50 }, { throwOnError: true }),
     client.find.files({ query, directory: dir, type: "directory", limit: 50 }, { throwOnError: true }),
   ])
-  const failed = fileRes.status === "rejected" && folderRes.status === "rejected"
+  const failed = fileRes.status === "rejected" || folderRes.status === "rejected"
   return { files: settled(fileRes, "file"), folders: settled(folderRes, "folder"), failed }
 }
 

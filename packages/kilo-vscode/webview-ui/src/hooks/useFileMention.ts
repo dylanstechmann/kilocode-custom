@@ -496,28 +496,33 @@ export function useFileMention(
     if (open) replaceResults(results(open, files(mentionResults())))
   }
 
+  const takeFileRequest = (requestId: string) => {
+    const request =
+      requestId === fileSearchRequest?.id
+        ? fileSearchRequest
+        : requestId === prewarmRequest?.id
+          ? prewarmRequest
+          : undefined
+    if (!request || request.scope !== scope()) return undefined
+    if (request === fileSearchRequest) fileSearchRequest = undefined
+    if (request === prewarmRequest) prewarmRequest = undefined
+    return request.revision < fileSearchRevision ? undefined : request
+  }
+
   const unsubscribe = vscode.onMessage((message) => {
     if (message.type === "sessionSearchResult") {
       if (message.requestId === `session-search-${sessionSearchCounter}`) applySessions(message.sessions)
       return
     }
     if (message.type !== "fileSearchResult") return
-    const request =
-      message.requestId === fileSearchRequest?.id
-        ? fileSearchRequest
-        : message.requestId === prewarmRequest?.id
-          ? prewarmRequest
-          : undefined
-    if (!request || request.scope !== scope()) return
-    if (request === fileSearchRequest) fileSearchRequest = undefined
-    if (request === prewarmRequest) prewarmRequest = undefined
-    if (request.revision < fileSearchRevision) return
+    const request = takeFileRequest(message.requestId)
+    if (!request) return
 
     const items = message.items ?? message.paths.map((path) => ({ path, type: "file" as const }))
     if (message.dir) writeDir(request.scope, message.dir)
     if (!request.query && !message.failed) writeCache(message.dir, items, request.revision)
     if (!showMention() || request.query !== mentionQuery()) return
-    if (message.failed) return
+    if (message.failed && items.length === 0) return
     applyFiles(request.query, items)
   })
 

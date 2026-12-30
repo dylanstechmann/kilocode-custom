@@ -8,7 +8,7 @@ import { InstanceRef } from "@/effect/instance-ref"
 import { InstanceState } from "@/effect/instance-state"
 import { Session } from "@/session/session"
 import { MessageID, SessionID } from "@/session/schema"
-import { and, desc, eq, gte, inArray, isNull, like, lt, or, type SQL } from "drizzle-orm"
+import { and, desc, eq, gte, inArray, isNull, like, lt, or, sql, type SQL } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { ProjectV2 } from "@opencode-ai/core/project"
@@ -401,7 +401,20 @@ export namespace KiloSession {
     return Effect.gen(function* () {
       const { db } = yield* Database.Service
       const conditions: SQL[] = []
-      const dirs = [...new Set((input.directories ?? []).map((dir) => Filesystem.resolve(dir)))]
+      const resolvedCache = new Map<string, string>()
+      const safeResolve = (dir: string): string => {
+        const hit = resolvedCache.get(dir)
+        if (hit !== undefined) return hit
+        let out = dir
+        try {
+          out = Filesystem.resolve(dir)
+        } catch {
+          out = dir
+        }
+        resolvedCache.set(dir, out)
+        return out
+      }
+      const dirs = [...new Set((input.directories ?? []).map((dir) => safeResolve(dir)))]
 
       if (input.projectID) {
         const projects = yield* db
@@ -422,7 +435,7 @@ export namespace KiloSession {
         }
       }
 
-      if (input.directory) conditions.push(eq(SessionTable.directory, Filesystem.resolve(input.directory)))
+      if (input.directory) conditions.push(eq(SessionTable.directory, safeResolve(input.directory)))
       if (input.roots) conditions.push(isNull(SessionTable.parent_id))
       if (input.start) conditions.push(gte(SessionTable.time_updated, input.start))
       if (input.cursor) conditions.push(lt(SessionTable.time_updated, input.cursor))
@@ -430,19 +443,6 @@ export namespace KiloSession {
       if (!input.archived) conditions.push(isNull(SessionTable.time_archived))
 
       const limit = input.limit ?? 100
-      const resolvedCache = new Map<string, string>()
-      const safeResolve = (dir: string): string => {
-        const hit = resolvedCache.get(dir)
-        if (hit !== undefined) return hit
-        let out = dir
-        try {
-          out = Filesystem.resolve(dir)
-        } catch {
-          out = dir
-        }
-        resolvedCache.set(dir, out)
-        return out
-      }
       const sorted = [...dirs].sort((a, b) => b.length - a.length)
       const gitCache = new Map<string, boolean>()
       const hasGit = (dir: string): boolean => {
@@ -511,12 +511,9 @@ export namespace KiloSession {
         while (matched.length < limit) {
           const pageConditions = [...conditions]
           if (lastUpdated !== undefined && lastId !== undefined) {
-            pageConditions.push(
-              or(
-                lt(SessionTable.time_updated, lastUpdated),
-                and(eq(SessionTable.time_updated, lastUpdated), lt(SessionTable.id, lastId)),
-              )!,
-            )
+            // Row-value comparison lets SQLite perform a B-tree seek on session_time_updated_id_idx
+            // instead of scanning from the start of the index on every page.
+            pageConditions.push(sql`(${SessionTable.time_updated}, ${SessionTable.id}) < (${lastUpdated}, ${lastId})`)
           }
           const pageQuery =
             pageConditions.length > 0

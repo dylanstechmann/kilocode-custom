@@ -36,12 +36,37 @@ export function compile(pattern: string) {
 
 /**
  * Split a top-level `{a,b,...}` brace expression without nested braces into its branches, or return undefined.
+ * Commas inside character classes `[...]` or preceded by `\` do not split branches.
  */
 function branches(pattern: string): string[] | undefined {
   if (!pattern.startsWith("{") || !pattern.endsWith("}")) return undefined
   const inner = pattern.slice(1, -1)
-  if (!inner || inner.includes("{") || inner.includes("}")) return undefined
-  const items = inner.split(",")
+  if (!inner) return undefined
+  const items: string[] = []
+  let start = 0
+  let inClass = false
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]
+    if (ch === "\\") {
+      i++
+      continue
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false
+      continue
+    }
+    if (ch === "[") {
+      inClass = true
+      continue
+    }
+    if (ch === "{" || ch === "}") return undefined
+    if (ch === ",") {
+      items.push(inner.slice(start, i))
+      start = i + 1
+    }
+  }
+  if (inClass) return undefined
+  items.push(inner.slice(start))
   return items.length > 1 && items.every((item) => item.length > 0) ? items : undefined
 }
 

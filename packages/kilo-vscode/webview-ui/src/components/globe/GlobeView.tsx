@@ -6,6 +6,7 @@ import {
   createMemo,
   createSignal,
   createUniqueId,
+  on,
   onCleanup,
   onMount,
 } from "solid-js"
@@ -189,13 +190,19 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     })
   })
 
-  // Re-fetch when backend transitions to connected so initial load recovers after cold boot.
-  createEffect(() => {
-    if (!server.isConnected()) return
-    if (databases().length === 0 && !busyId()) {
-      vscode.postMessage({ type: "requestVectorDatabases" })
-    }
-  })
+  // Re-fetch when backend transitions from disconnected/connecting to connected so initial load recovers after cold boot.
+  createEffect(
+    on(
+      server.isConnected,
+      (connected, prev) => {
+        if (!connected || prev !== false) return
+        if (databases().length === 0 && !busyId()) {
+          vscode.postMessage({ type: "requestVectorDatabases" })
+        }
+      },
+      { defer: true },
+    ),
+  )
 
   // Auto-poll while any database is actively indexing, paused when tab is hidden or a mutation is in flight.
   createEffect(() => {

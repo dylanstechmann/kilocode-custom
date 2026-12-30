@@ -12,6 +12,10 @@ const ROTATE_CHECK_BYTES = 256 * 1024
 async function rotate(file: string, maxBytes: number, maxFiles: number) {
   const stat = await fs.stat(file).catch(() => undefined)
   if (!stat || stat.size < maxBytes) return
+  if (maxFiles <= 1) {
+    await fs.unlink(file).catch(() => {})
+    return
+  }
   for (let i = maxFiles - 1; i >= 1; i--) {
     const src = i === 1 ? file : `${file}.${i - 1}`
     const dst = `${file}.${i}`
@@ -84,6 +88,7 @@ export function fileLogger(
       let sinceCheck = 0
       let timer: ReturnType<typeof setTimeout> | undefined
       let chain = Promise.resolve()
+      let closing = false
       let closed = false
 
       const flush = () => {
@@ -104,7 +109,7 @@ export function fileLogger(
             }
             await handle.write(chunk)
             sinceCheck += bytes
-            if (!closed && sinceCheck >= checkAt) {
+            if (!closing && !closed && sinceCheck >= checkAt) {
               sinceCheck = 0
               const stat = await handle.stat().catch(() => undefined)
               if (stat && stat.size >= maxBytes) {
@@ -120,7 +125,7 @@ export function fileLogger(
       }
 
       const logger = Logger.make((options) => {
-        if (closed) return
+        if (closing || closed) return
         const line = fmt.log(options) + "\n"
         pending.push(line)
         pendingBytes += Buffer.byteLength(line)
@@ -137,9 +142,10 @@ export function fileLogger(
       return {
         logger,
         close: async () => {
-          closed = true
+          closing = true
           await flush()
           await chain
+          closed = true
           if (handle) {
             await handle.close().catch(() => {})
             handle = undefined

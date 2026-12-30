@@ -18,7 +18,16 @@ function defaultDbPath(): string {
   return path.join(dataHome, "kilo", "kilo.db")
 }
 
-function parseArgs(argv: string[]) {
+export interface CompactCliArgs {
+  dbPath: string
+  apply: boolean
+  backupPath?: string
+  vacuum: boolean
+  stripParts: boolean
+  help?: boolean
+}
+
+export function parseCompactArgs(argv: string[]): CompactCliArgs {
   let dbPath = defaultDbPath()
   let apply = false
   let backupPath: string | undefined
@@ -35,35 +44,56 @@ function parseArgs(argv: string[]) {
       vacuum = false
     } else if (arg === "--no-strip-parts") {
       stripParts = false
-    } else if (arg === "--db" && argv[i + 1]) {
-      dbPath = argv[++i]!
-    } else if (arg === "--backup" && argv[i + 1]) {
-      backupPath = argv[++i]!
+    } else if (arg === "--db") {
+      const next = argv[++i]
+      if (!next || next.startsWith("--")) {
+        throw new Error("--db requires a file path argument")
+      }
+      dbPath = next
+    } else if (arg === "--backup") {
+      const next = argv[++i]
+      if (!next || next.startsWith("--")) {
+        throw new Error("--backup requires a file path argument")
+      }
+      backupPath = next
     } else if (arg === "--help" || arg === "-h") {
-      console.log(
-        [
-          "Usage: bun packages/opencode/script/compact-kilo-db.ts [options]",
-          "",
-          "Options:",
-          "  --db <path>        Path to SQLite database (default: ~/.local/share/kilo/kilo.db)",
-          "  --dry-run          Inspect only without modifying the database (default)",
-          "  --apply            Apply compaction mutations (stop kilo serve first!)",
-          "  --backup <path>    Write a consistent VACUUM INTO backup before applying",
-          "  --no-vacuum        Skip VACUUM + WAL truncate after pruning",
-          "  --no-strip-parts   Keep bulky filediff/diff metadata in the part table",
-        ].join("\n"),
-      )
-      process.exit(0)
+      return { dbPath, apply, backupPath, vacuum, stripParts, help: true }
+    } else {
+      throw new Error(`unknown option "${arg}". Run with --help for usage.`)
     }
   }
   return { dbPath, apply, backupPath, vacuum, stripParts }
 }
 
-const opts = parseArgs(process.argv.slice(2))
-const report = compactDatabase(opts.dbPath, {
-  apply: opts.apply,
-  backupPath: opts.backupPath,
-  vacuum: opts.vacuum,
-  stripParts: opts.stripParts,
-})
-console.log(JSON.stringify(report, null, 2))
+if (import.meta.main) {
+  let opts: CompactCliArgs
+  try {
+    opts = parseCompactArgs(process.argv.slice(2))
+  } catch (err) {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`)
+    process.exit(1)
+  }
+  if (opts.help) {
+    console.log(
+      [
+        "Usage: bun packages/opencode/script/compact-kilo-db.ts [options]",
+        "",
+        "Options:",
+        "  --db <path>        Path to SQLite database (default: ~/.local/share/kilo/kilo.db)",
+        "  --dry-run          Inspect only without modifying the database (default)",
+        "  --apply            Apply compaction mutations (stop kilo serve first!)",
+        "  --backup <path>    Write a consistent VACUUM INTO backup before applying",
+        "  --no-vacuum        Skip VACUUM + WAL truncate after pruning",
+        "  --no-strip-parts   Keep bulky filediff/diff metadata in the part table",
+      ].join("\n"),
+    )
+    process.exit(0)
+  }
+  const report = compactDatabase(opts.dbPath, {
+    apply: opts.apply,
+    backupPath: opts.backupPath,
+    vacuum: opts.vacuum,
+    stripParts: opts.stripParts,
+  })
+  console.log(JSON.stringify(report, null, 2))
+}

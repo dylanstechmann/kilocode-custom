@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Fiber } from "effect"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -86,8 +86,65 @@ describe("performance & security regressions", () => {
     }),
   )
 
+  it.live("MarketplaceRelevance does not cache transient errors and recovers when a leading caller is interrupted", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({ git: true })
+      const items = [item("node", ["package.json"])]
+
+      // 1. Transient error must not be cached for 60s.
+      let attempt = 0
+      const flaky = {
+        glob: () => {
+          attempt++
+          if (attempt === 1) {
+            return Effect.succeed({ items: [], truncated: false, partial: true, invalidPattern: false })
+          }
+          return Effect.succeed({
+            items: [{ path: "package.json", type: "file" as const }],
+            truncated: false,
+            partial: false,
+            invalidPattern: false,
+          })
+        },
+      } as unknown as Ripgrep.Interface
+
+      const first = yield* MarketplaceRelevance.detect({ ripgrep: flaky, directory: dir, items })
+      expect(first).toEqual([])
+      const recovered = yield* MarketplaceRelevance.detect({ ripgrep: flaky, directory: dir, items })
+      expect(recovered).toEqual(["package.json"])
+      expect(attempt).toBe(2)
+
+      // 2. Interrupting the leading caller must not poison a coalesced second caller with [].
+      const started = Promise.withResolvers<void>()
+      let scanCount = 0
+      const slowThenFast = {
+        glob: () => {
+          scanCount++
+          if (scanCount === 1) {
+            started.resolve()
+            return Effect.never
+          }
+          return Effect.succeed({
+            items: [{ path: "package.json", type: "file" as const }],
+            truncated: false,
+            partial: false,
+            invalidPattern: false,
+          })
+        },
+      } as unknown as Ripgrep.Interface
+
+      const f1 = yield* Effect.forkChild(MarketplaceRelevance.detect({ ripgrep: slowThenFast, directory: dir, items }))
+      yield* Effect.promise(() => started.promise)
+      const f2 = yield* Effect.forkChild(MarketplaceRelevance.detect({ ripgrep: slowThenFast, directory: dir, items }))
+      yield* Effect.yieldNow
+      yield* Fiber.interrupt(f1)
+      const f2Result = yield* Fiber.join(f2)
+      expect(f2Result).toEqual(["package.json"])
+    }),
+  )
+
   it.instance(
-    "RecallSearch ASCII query skips non-matching emoji/em-dash/arrow rows while still matching fullwidth NFKC",
+    "RecallSearch ASCII query skips ellipsis, NBSP, emoji, and em-dash rows while matching fullwidth NFKC and U+0130",
     () =>
       Effect.gen(function* () {
         yield* seedProject
@@ -119,20 +176,21 @@ describe("performance & security regressions", () => {
               .pipe(Effect.orDie)
           })
 
-        // Non-matching rows full of em-dashes, arrows, curly quotes, emojis, and CJK
+        // Non-matching rows full of em-dashes, arrows, curly quotes, ellipsis, NBSP, superscripts, emojis, and CJK
         for (let i = 0; i < 20; i++) {
-          yield* insertText(`Progress — step ${i} → done ✅ “great” 你好世界`)
+          yield* insertText(`Thinking… step\u00a0${i} — x² → done ✅ “great” 你好世界`)
         }
         yield* insertText("Compatibility ＦＯＯ marker")
+        yield* insertText("Istanbul İndex")
 
+        // Searching "webpack" (no '.', no space, no '2', no 'i', no 'f', no 'o') must skip ALL 22 rows in SQLite!
         const miss = yield* RecallSearch.search({
-          query: "nonexistent-ascii-token",
+          query: "webpack",
           projectID: Instance.project.id,
           directories: [Instance.worktree],
         })
         expect(miss.results).toEqual([])
-        // Must NOT return the 20 emoji/em-dash rows across the SQLite boundary!
-        expect(miss.candidates).toBe(1)
+        expect(miss.candidates).toBe(0)
 
         const hit = yield* RecallSearch.search({
           query: "foo",
@@ -141,6 +199,22 @@ describe("performance & security regressions", () => {
         })
         expect(hit.results).toHaveLength(1)
         expect(hit.results[0]?.matches[0]?.text).toContain("ＦＯＯ")
+
+        // Dotted capital I (U+0130) lowercases to "i\u0307" which contains ASCII "i".
+        const dotted = yield* RecallSearch.search({
+          query: "i",
+          projectID: Instance.project.id,
+          directories: [Instance.worktree],
+        })
+        expect(dotted.results).toHaveLength(1)
+
+        // Ellipsis "…" NFKC-normalizes to "..." so searching "..." still matches.
+        const ellipsis = yield* RecallSearch.search({
+          query: "...",
+          projectID: Instance.project.id,
+          directories: [Instance.worktree],
+        })
+        expect(ellipsis.results).toHaveLength(1)
       }),
     { git: true },
   )

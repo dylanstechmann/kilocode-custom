@@ -496,9 +496,9 @@ export function invalidateVectorDatabaseCache(dbPath?: string): void {
 }
 
 async function statStamp(target: string): Promise<string> {
-  const st = await fs.stat(target).catch(() => null)
+  const st = await fs.stat(target, { bigint: true }).catch(() => null)
   if (!st) return "-"
-  return `${Math.trunc(st.mtimeMs)}:${st.size}`
+  return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
 }
 
 async function dbStamp(dbPath: string): Promise<string> {
@@ -713,10 +713,18 @@ async function runDiscoverVectorDatabases(input: {
     }
   })
 
+  const liveDbPaths = new Set<string>()
   for (const item of inspected) {
     if (!item) continue
+    if (item.info.dbPath) liveDbPaths.add(path.resolve(item.info.dbPath))
     results.push(item.info)
     if (item.unitKey) unitsByKey.set(item.unitKey, item.info)
+  }
+  const resolvedRoot = path.resolve(lancedbDirectory)
+  for (const cachedKey of dbSnapshotCache.keys()) {
+    if (path.dirname(cachedKey) === resolvedRoot && !liveDbPaths.has(cachedKey)) {
+      dbSnapshotCache.delete(cachedKey)
+    }
   }
 
   for (const col of collections) {
@@ -937,6 +945,8 @@ export async function pruneVectorDatabase(input: {
   }
 
   const after = (await getDirectorySize(dbPath)).bytes
+  invalidateVectorDatabaseCache(dbPath)
+  if (cachePath) invalidateVectorDatabaseCache(cachePath)
   return {
     removedFiles,
     removedChunks,
@@ -1165,6 +1175,8 @@ export async function extractSubfolderDatabase(input: {
     await fs.rm(targetDbPath, { recursive: true, force: true })
   }
   await fs.rename(stagingDbPath, targetDbPath)
+  invalidateVectorDatabaseCache(targetDbPath)
+  invalidateVectorDatabaseCache(targetCachePath)
 
   // Extract matching file hashes into the unit store's cache file so incremental scans skip unchanged files.
   const extractedCache: Record<string, string> = {}

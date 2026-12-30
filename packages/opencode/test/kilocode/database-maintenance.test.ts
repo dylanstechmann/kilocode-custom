@@ -4,6 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { compactDatabase, inspectDatabase } from "../../src/kilocode/database-maintenance"
+import { parseCompactArgs } from "../../script/compact-kilo-db"
 
 function seedDatabase(dbPath: string) {
   const db = new SQLite(dbPath, { create: true, readwrite: true })
@@ -193,5 +194,101 @@ describe("database-maintenance", () => {
       locker.close()
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test("scans 6,000 mixed events in linear time and strips oversized filediff patches without before/after", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kilo-db-maint-linear-"))
+    try {
+      const dbPath = path.join(dir, "kilo.db")
+      const db = new SQLite(dbPath, { create: true, readwrite: true })
+      try {
+        db.run("CREATE TABLE session (id text PRIMARY KEY, directory text NOT NULL, time_updated integer NOT NULL)")
+        db.run("CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, data text NOT NULL)")
+        db.run(
+          "CREATE TABLE part (id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL, data text NOT NULL)",
+        )
+        db.run(
+          "CREATE TABLE event (id text PRIMARY KEY, aggregate_id text NOT NULL, seq integer NOT NULL, type text NOT NULL, data text NOT NULL)",
+        )
+        db.run("CREATE UNIQUE INDEX event_aggregate_seq_idx ON event (aggregate_id, seq)")
+        db.run("CREATE INDEX event_aggregate_type_seq_idx ON event (aggregate_id, type, seq)")
+
+        const ins = db.query("INSERT INTO event VALUES (?, ?, ?, ?, ?)")
+        db.transaction(() => {
+          for (let i = 0; i < 500; i++) {
+            ins.run(
+              `evt_orphan_${i}`,
+              "ses_1",
+              i,
+              "message.part.updated.1",
+              JSON.stringify({
+                sessionID: "ses_1",
+                part: { id: `prt_orphan_${i}`, type: "tool", tool: "bash", state: { status: "running" } },
+              }),
+            )
+          }
+          for (let i = 500; i < 6000; i++) {
+            ins.run(
+              `evt_text_${i}`,
+              "ses_1",
+              i,
+              "message.part.updated.1",
+              JSON.stringify({
+                sessionID: "ses_1",
+                part: { id: `prt_text_${i}`, type: "text", text: "hello world" },
+              }),
+            )
+          }
+          // Oversized patch (>256 KiB) with NO before/after/diff
+          const hugePatch = "P".repeat(300 * 1024)
+          const patchPart = {
+            id: "prt_bigpatch",
+            type: "tool",
+            tool: "edit",
+            state: { status: "completed", metadata: { filediff: { file: "big.ts", patch: hugePatch } } },
+          }
+          ins.run(
+            "evt_bigpatch",
+            "ses_1",
+            6000,
+            "message.part.updated.1",
+            JSON.stringify({ sessionID: "ses_1", part: patchPart }),
+          )
+          db.run("INSERT INTO part VALUES ('prt_bigpatch', 'msg_1', 'ses_1', ?)", [JSON.stringify(patchPart)])
+        })()
+      } finally {
+        db.close()
+      }
+
+      const started = performance.now()
+      const dry = compactDatabase(dbPath, { apply: false })
+      const elapsedMs = performance.now() - started
+      expect(dry.before.redundantRunningToolEvents).toBe(0)
+      expect(dry.before.bulkyEventRows).toBe(1)
+      expect(dry.before.bulkyPartRows).toBe(1)
+      // Must be linear O(N), not O(N^2) (which took ~2.5s for this fixture).
+      expect(elapsedMs).toBeLessThan(1000)
+
+      const applied = compactDatabase(dbPath, { apply: true, vacuum: false })
+      expect(applied.slimmedEventRows).toBe(1)
+      expect(applied.slimmedPartRows).toBe(1)
+      expect(applied.after.bulkyEventRows).toBe(0)
+      expect(applied.after.bulkyPartRows).toBe(0)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("CLI arg parser rejects unknown flags and missing --db/--backup values", () => {
+    expect(() => parseCompactArgs(["--aply"])).toThrow(/unknown option/)
+    expect(() => parseCompactArgs(["--db"])).toThrow(/--db requires a file path/)
+    expect(() => parseCompactArgs(["--db", "--apply"])).toThrow(/--db requires a file path/)
+    expect(() => parseCompactArgs(["--backup"])).toThrow(/--backup requires a file path/)
+    expect(parseCompactArgs(["--db", "/tmp/x.db", "--apply", "--no-vacuum", "--no-strip-parts"])).toMatchObject({
+      dbPath: "/tmp/x.db",
+      apply: true,
+      vacuum: false,
+      stripParts: false,
+    })
   })
 })

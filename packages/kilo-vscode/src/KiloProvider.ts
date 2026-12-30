@@ -3017,14 +3017,14 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     } catch (error) {
       console.error("[Kilo New] KiloProvider: Failed to load sessions:", error)
       if (more) {
-        this.postMessage({
+        ctx.postMessage({
           type: "sessionsLoaded",
           sessions: [],
           append: true,
           hasMore: this.sessionPages.hasMore,
         })
       } else {
-        this.postMessage({
+        ctx.postMessage({
           type: "error",
           message: getErrorMessage(error) || "Failed to load sessions",
         })
@@ -3540,6 +3540,8 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       this.postVectorDatabaseNotConnected("Server is not connected yet.")
       return
     }
+    // Supersede any in-flight poll so it cannot clear webview busy state or close drawers mid-mutation.
+    this.vectorDbRequestSeq += 1
     try {
       const res = await fetch(`${target.baseUrl}/indexing/databases`, {
         method: "POST",
@@ -3575,6 +3577,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       this.postVectorDatabaseNotConnected("Server is not connected yet.")
       return
     }
+    this.vectorDbRequestSeq += 1
     try {
       const res = await fetch(`${target.baseUrl}/indexing/databases/action`, {
         method: "POST",
@@ -3606,6 +3609,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       this.postVectorDatabaseNotConnected("Server is not connected yet.")
       return
     }
+    this.vectorDbRequestSeq += 1
     try {
       const res = await fetch(`${target.baseUrl}/indexing/databases/merge`, {
         method: "POST",
@@ -3834,7 +3838,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
             scope !== accountScope() ||
             epoch !== this.connectionGeneration
           ) {
-            if (!this.providersQueued) return
+            if (!this.providersQueued) {
+              if (!this.retainedProviders()) this.providersRetry = true
+              return
+            }
             generation = this.providersGeneration
             continue
           }
@@ -4124,12 +4131,13 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     await this.fetchAndSendMcpStatus()
   }
 
-  private async fetchAndSendMcpStatus(): Promise<void> {
+  private async fetchAndSendMcpStatus(): Promise<boolean> {
     if (!this.client) {
       if (this.cachedMcpStatusMessage) {
         this.postMessage(this.cachedMcpStatusMessage)
+        return true
       }
-      return
+      return false
     }
 
     try {
@@ -4139,10 +4147,12 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         const message = { type: "mcpStatusLoaded", status: data }
         this.cachedMcpStatusMessage = message
         this.postMessage(message)
+        return true
       }
     } catch (error) {
       console.error("[Kilo New] KiloProvider: Failed to fetch MCP status:", error)
     }
+    return false
   }
 
   /**
@@ -4159,7 +4169,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
 
   private async routeMcpMessage(type: string, name: string | undefined, message: { notify?: unknown }): Promise<void> {
     const fail = (e: unknown) => console.error("[Kilo New] handleMcpMessage failed:", type, e)
-    if (type === "requestMcpStatus") return this.fetchAndSendMcpStatus().catch(fail)
+    if (type === "requestMcpStatus") {
+      await this.fetchAndSendMcpStatus().catch(fail)
+      return
+    }
     if (type === "requestMcpAuthState") return this.refreshMcpAuthConsumers().catch(fail)
     if (type === "requestMcpBundles") return this.fetchAndSendMcpBundles().catch(fail)
     if (!name) return
@@ -4177,7 +4190,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       return
     }
     const dir = this.getWorkspaceDirectory()
-    const refresh = () => this.refreshMcpStatus()
+    const refresh = async () => {
+      const posted = await this.fetchAndSendMcpStatus()
+      if (!posted) this.postMessage(this.cachedMcpStatusMessage ?? { type: "mcpStatusLoaded", status: {} })
+    }
     if (type === "connectMcp") return McpOAuth.connectMcpServer(client, name, dir, refresh).catch(fail)
     await McpOAuth.disconnectMcpServer(client, name, dir, refresh).catch(fail)
   }

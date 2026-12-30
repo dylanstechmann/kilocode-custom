@@ -340,4 +340,18 @@ describe("Kilo ripgrep glob", () => {
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ),
   )
+
+  it.live("preserves character classes containing commas inside top-level brace alternations", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() => seed(tmp.path))
+          const result = yield* run({ cwd: tmp.path, pattern: "{**/[a,d].ts,**/package.json}" })
+          expect(result.invalidPattern).toBeFalsy()
+          expect(result.paths).toEqual(["package.json", "src/a.ts", "src/gen/d.ts"])
+        }),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
 })

@@ -2,7 +2,7 @@ export * as FileSystemSearch from "./search"
 
 import { makeLocationNode } from "../effect/app-node"
 import path from "path"
-import { Context, Duration, Effect, Layer, Option, Scope } from "effect" // kilocode_change - Option for optional Ripgrep fallback
+import { Cause, Context, Duration, Effect, Layer, Option, Scope } from "effect" // kilocode_change - Cause/Option for interrupt-safe FFF and Ripgrep fallback
 import { Fff } from "#fff"
 import fuzzysort from "fuzzysort"
 import { FileSystem } from "../filesystem"
@@ -179,6 +179,13 @@ export const fffLayer = Layer.effect(
     const scope = yield* Scope.Scope
     const ripgrep = Option.getOrUndefined(yield* Effect.serviceOption(Ripgrep.Service))
     const SCAN_WAIT_MS = 2_500
+    type Entry = {
+      finder: Fff.Picker
+      closed: boolean
+      scanned: boolean
+      waited: boolean
+      waitPromise: Promise<Fff.Result<boolean>> | undefined
+    }
     const release = (entry: { finder: { destroy(): void }; closed: boolean }) =>
       Effect.sync(() => {
         if (entry.closed) return
@@ -200,26 +207,52 @@ export const fffLayer = Layer.effect(
           catch: (cause) => cause,
         }).pipe(Effect.orDie)
         if (!result.ok) return yield* Effect.die(result.error)
-        const entry = { finder: result.value, closed: false, scanned: false }
+        const entry: Entry = { finder: result.value, closed: false, scanned: false, waited: false, waitPromise: undefined }
         yield* Scope.addFinalizer(scope, release(entry))
         return entry
       }),
     )
     // Cache creation independently of initial scan completion so a slow filesystem scan never
     // evicts the live native handle and spawns duplicate scanner threads/watchers in a loop.
+    // Interruption of a caller must never destroy or invalidate the shared native handle.
     const [load, invalidate] = yield* Effect.cachedInvalidateWithTTL(make, Duration.infinity)
+    const runWait = (finder: Fff.Picker, timeoutMs: number): Promise<Fff.Result<boolean>> =>
+      finder.waitForScan(timeoutMs).then(
+        (res) => res,
+        (cause) => ({ ok: false as const, error: cause instanceof Error ? cause.message : String(cause) }),
+      )
     const get = load.pipe(
-      Effect.onError(() => invalidate),
+      Effect.onError((cause) => (Cause.hasInterruptsOnly(cause) ? Effect.void : invalidate)),
       Effect.flatMap((entry) => {
         if (entry.scanned) return Effect.succeed(entry)
-        return Effect.promise(() => entry.finder.waitForScan(SCAN_WAIT_MS)).pipe(
-          Effect.orDie,
-          Effect.onError(() => release(entry).pipe(Effect.andThen(invalidate))),
+        if (entry.waited) {
+          if (entry.finder.isScanning()) return Effect.succeed(entry)
+          return Effect.promise(() => runWait(entry.finder, 0)).pipe(
+            Effect.flatMap((scan) => {
+              if (!scan.ok) {
+                return release(entry).pipe(Effect.andThen(invalidate), Effect.andThen(Effect.die(new Error(scan.error))))
+              }
+              if (scan.value) entry.scanned = true
+              return Effect.succeed(entry)
+            }),
+          )
+        }
+        let pending = entry.waitPromise
+        if (!pending) {
+          const next = runWait(entry.finder, SCAN_WAIT_MS).finally(() => {
+            if (entry.waitPromise === next) entry.waitPromise = undefined
+          })
+          entry.waitPromise = next
+          pending = next
+        }
+        const wait = pending
+        return Effect.promise(() => wait).pipe(
           Effect.flatMap((scan) => {
             if (!scan.ok) {
               return release(entry).pipe(Effect.andThen(invalidate), Effect.andThen(Effect.die(new Error(scan.error))))
             }
             if (scan.value) entry.scanned = true
+            else entry.waited = true
             return Effect.succeed(entry)
           }),
         )

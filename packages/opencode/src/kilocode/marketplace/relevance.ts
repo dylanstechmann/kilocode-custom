@@ -1,4 +1,4 @@
-import { Cause, Duration, Effect } from "effect"
+import { Cause, Duration, Effect, Option } from "effect"
 import { minimatch } from "minimatch"
 import type { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { allowed } from "@opencode-ai/core/kilocode/fff"
@@ -18,7 +18,7 @@ type CachedEntry = {
 
 // WeakMap keyed by the Ripgrep service instance so unit tests with distinct stubs never collide.
 const cacheByRipgrep = new WeakMap<object, Map<string, CachedEntry>>()
-const inFlightByRipgrep = new WeakMap<object, Map<string, Promise<string[]>>>()
+const inFlightByRipgrep = new WeakMap<object, Map<string, Promise<string[] | undefined>>>()
 
 /** Unique `suggest_for.filename` patterns of the given items. */
 export function patterns(items: readonly MarketplaceItem[]): string[] {
@@ -93,14 +93,17 @@ export const detect = Effect.fn("MarketplaceRelevance.detect")(function* (input:
   }
   const pending = flights.get(key)
   if (pending) {
-    return [...(yield* Effect.promise(() => pending))]
+    const joined = yield* Effect.promise(() => pending)
+    if (joined !== undefined) return [...joined]
   }
 
-  const deferred = Promise.withResolvers<string[]>()
+  const deferred = Promise.withResolvers<string[] | undefined>()
   flights.set(key, deferred.promise)
 
   const found = new Set<string>()
   let hadTransientError = false
+  let completed = false
+  let resolvedValue: string[] | undefined
 
   const search = (pattern: string) =>
     input.ripgrep.glob({
@@ -174,9 +177,12 @@ export const detect = Effect.fn("MarketplaceRelevance.detect")(function* (input:
       return Effect.logWarning("marketplace relevance scan failed", { cause: Cause.pretty(cause) })
     }),
     Effect.timeoutOption(BUDGET),
-    Effect.map(() => {
+    Effect.map((outcome) => {
       const result = [...found]
-      if (!hadTransientError || result.length > 0) {
+      completed = true
+      resolvedValue = result
+      // Only cache complete scans without transient errors or budget timeouts.
+      if (Option.isSome(outcome) && !hadTransientError) {
         dirCache!.set(key, { found: result, expires: Date.now() + CACHE_TTL_MS })
       }
       return result
@@ -184,7 +190,7 @@ export const detect = Effect.fn("MarketplaceRelevance.detect")(function* (input:
     Effect.ensuring(
       Effect.sync(() => {
         if (flights!.get(key) === deferred.promise) flights!.delete(key)
-        deferred.resolve([...found])
+        deferred.resolve(completed ? resolvedValue : undefined)
       }),
     ),
   )

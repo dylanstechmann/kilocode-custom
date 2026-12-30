@@ -62,4 +62,52 @@ describe("rotating fileLogger & event-storage slimming", () => {
     expect(meta.files).toEqual([{ filePath: "b.ts" }])
     expect(meta.results).toEqual([{ filediff: { file: "c.ts", patch: smallPatch } }])
   })
+
+  test("EventStorage.encode strips oversized patches in files[] and results[] even without before/after/diff", () => {
+    const oversizedPatch = "P".repeat(300 * 1024)
+    const encoded = EventStorage.encode("message.part.updated", {
+      sessionID: "ses_1",
+      time: 123,
+      part: {
+        id: "prt_2",
+        type: "tool",
+        tool: "apply_patch",
+        state: {
+          status: "completed",
+          metadata: {
+            files: [{ filePath: "only-patch.ts", patch: oversizedPatch }],
+            results: [{ filediff: { file: "only-patch-res.ts", patch: oversizedPatch } }],
+          },
+        },
+      },
+    }) as { part: { state: { metadata: Record<string, any> } } }
+
+    const meta = encoded.part.state.metadata
+    expect(meta.files).toEqual([{ filePath: "only-patch.ts" }])
+    expect(meta.results).toEqual([{ filediff: { file: "only-patch-res.ts" } }])
+  })
+
+  test("fileLogger rotates safely when maxFiles is 1", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "kilo-log-rot-one-"))
+    try {
+      const file = path.join(dir, "opencode.log")
+      const payload = "y".repeat(600)
+      for (let run = 0; run < 3; run++) {
+        await Effect.forEach(
+          Array.from({ length: 3 }, (_, i) => i),
+          (i) => Effect.logInfo(`single-${run}-${i}-${payload}`),
+        ).pipe(
+          Effect.provide(Logger.layer([fileLogger(file, `run-${run}`, { maxBytes: 1024, maxFiles: 1 })])),
+          Effect.scoped,
+          Effect.runPromise,
+        )
+      }
+      const names = (await fs.readdir(dir)).sort()
+      expect(names).toEqual(["opencode.log"])
+      const stat = await fs.stat(file)
+      expect(stat.size).toBeLessThan(3000)
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
 })

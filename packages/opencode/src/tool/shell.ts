@@ -659,22 +659,38 @@ export const ShellTool = Tool.define(
 
           // kilocode_change start - throttle streaming tool progress metadata writes to avoid O(N^2) SQLite/event amplification
           const METADATA_INTERVAL_MS = 75
+          const shellScope = yield* Effect.scope
           let lastMetadataAt = 0
           let dirty = false
-          const emitMetadata = (force = false) => {
-            const now = Date.now()
-            if (!force && lastMetadataAt > 0 && now - lastMetadataAt < METADATA_INTERVAL_MS) {
-              dirty = true
-              return Effect.void
-            }
-            lastMetadataAt = now
-            dirty = false
-            return ctx.metadata({
-              metadata: {
-                output: last,
-              },
+          let trailingScheduled = false
+          const emitMetadata = (force = false): Effect.Effect<void> =>
+            Effect.suspend(() => {
+              const now = Date.now()
+              if (!force && lastMetadataAt > 0 && now - lastMetadataAt < METADATA_INTERVAL_MS) {
+                dirty = true
+                if (!trailingScheduled) {
+                  trailingScheduled = true
+                  return Effect.sleep(`${METADATA_INTERVAL_MS} millis`).pipe(
+                    Effect.andThen(
+                      Effect.suspend(() => {
+                        trailingScheduled = false
+                        return dirty ? emitMetadata(true) : Effect.void
+                      }),
+                    ),
+                    Effect.forkIn(shellScope),
+                    Effect.asVoid,
+                  )
+                }
+                return Effect.void
+              }
+              lastMetadataAt = now
+              dirty = false
+              return ctx.metadata({
+                metadata: {
+                  output: last,
+                },
+              })
             })
-          }
           // kilocode_change end
 
           const reader = yield* Effect.forkScoped(
@@ -706,7 +722,7 @@ export const ShellTool = Tool.define(
                         full = ""
                       }),
                     ),
-                    Effect.andThen(emitMetadata()), // kilocode_change
+                    Effect.andThen(() => emitMetadata()), // kilocode_change
                   )
                 }
               }

@@ -77,23 +77,7 @@ function countTable(db: SQLite, name: string): number {
 
 export { slimToolPart as slimToolPartObject }
 
-const REDUNDANT_RUNNING_EVENTS_SQL = `
-  SELECT e.id
-  FROM event e
-  WHERE e.type = 'message.part.updated.1'
-    AND json_valid(e.data)
-    AND json_extract(e.data, '$.part.type') = 'tool'
-    AND json_extract(e.data, '$.part.state.status') = 'running'
-    AND EXISTS (
-      SELECT 1
-      FROM event newer
-      WHERE newer.aggregate_id = e.aggregate_id
-        AND newer.seq > e.seq
-        AND newer.type = 'message.part.updated.1'
-        AND json_valid(newer.data)
-        AND json_extract(newer.data, '$.part.id') = json_extract(e.data, '$.part.id')
-    )
-`
+const MAX_EVENT_PATCH_BYTES = 256 * 1024
 
 const BULKY_EVENT_ROWS_WHERE = `
   type = 'message.part.updated.1'
@@ -103,6 +87,7 @@ const BULKY_EVENT_ROWS_WHERE = `
     json_extract(data, '$.part.state.metadata.diff') IS NOT NULL
     OR json_extract(data, '$.part.state.metadata.filediff.before') IS NOT NULL
     OR json_extract(data, '$.part.state.metadata.filediff.after') IS NOT NULL
+    OR length(json_extract(data, '$.part.state.metadata.filediff.patch')) > ${MAX_EVENT_PATCH_BYTES}
     OR json_type(data, '$.part.state.metadata.files') = 'array'
     OR json_type(data, '$.part.state.metadata.results') = 'array'
   )
@@ -115,10 +100,56 @@ const BULKY_PART_ROWS_WHERE = `
     json_extract(data, '$.state.metadata.diff') IS NOT NULL
     OR json_extract(data, '$.state.metadata.filediff.before') IS NOT NULL
     OR json_extract(data, '$.state.metadata.filediff.after') IS NOT NULL
+    OR length(json_extract(data, '$.state.metadata.filediff.patch')) > ${MAX_EVENT_PATCH_BYTES}
     OR json_type(data, '$.state.metadata.files') = 'array'
     OR json_type(data, '$.state.metadata.results') = 'array'
   )
 `
+
+/**
+ * Single-pass O(N) scan over `message.part.updated.1` ordered by `(aggregate_id ASC, seq DESC)`.
+ * Any running tool event whose `part.id` already appeared at a higher `seq` in the same aggregate
+ * is superseded and safe to prune.
+ */
+function scanRedundantRunningToolEvents(db: SQLite, collectIds: boolean): { count: number; ids: string[] } {
+  if (!hasTable(db, "event")) return { count: 0, ids: [] }
+  const stmt = db.query(`
+    SELECT
+      id,
+      aggregate_id,
+      json_extract(data, '$.part.id') AS part_id,
+      json_extract(data, '$.part.type') AS part_type,
+      json_extract(data, '$.part.state.status') AS part_status
+    FROM event
+    WHERE type = 'message.part.updated.1'
+      AND json_valid(data)
+    ORDER BY aggregate_id ASC, seq DESC
+  `)
+  let currentAggregate: string | undefined
+  const seenParts = new Set<string>()
+  let count = 0
+  const ids: string[] = []
+  for (const row of stmt.iterate() as Iterable<{
+    id: string
+    aggregate_id: string
+    part_id: unknown
+    part_type: unknown
+    part_status: unknown
+  }>) {
+    if (row.aggregate_id !== currentAggregate) {
+      currentAggregate = row.aggregate_id
+      seenParts.clear()
+    }
+    if (typeof row.part_id !== "string" || !row.part_id) continue
+    const superseded = seenParts.has(row.part_id)
+    seenParts.add(row.part_id)
+    if (superseded && row.part_type === "tool" && row.part_status === "running") {
+      count++
+      if (collectIds) ids.push(row.id)
+    }
+  }
+  return { count, ids }
+}
 
 function collectStats(db: SQLite, dbPath: string): DatabaseStats {
   const pageSize = (db.query("PRAGMA page_size").get() as { page_size: number } | null)?.page_size ?? 4096
@@ -129,10 +160,7 @@ function collectStats(db: SQLite, dbPath: string): DatabaseStats {
   const hasEvent = hasTable(db, "event")
   const hasPart = hasTable(db, "part")
 
-  const redundantRunningToolEvents = hasEvent
-    ? ((db.query(`SELECT COUNT(*) AS count FROM (${REDUNDANT_RUNNING_EVENTS_SQL})`).get() as { count: number } | null)
-        ?.count ?? 0)
-    : 0
+  const redundantRunningToolEvents = hasEvent ? scanRedundantRunningToolEvents(db, false).count : 0
   const bulkyEventRows = hasEvent
     ? ((
         db.query(`SELECT COUNT(*) AS count FROM event WHERE ${BULKY_EVENT_ROWS_WHERE}`).get() as {
@@ -276,16 +304,15 @@ export function compactDatabase(dbPath: string, opts: CompactOptions = {}): Comp
 
     let prunedRunningToolEvents = 0
     if (hasTable(db, "event")) {
-      const selectBatch = db.query(`${REDUNDANT_RUNNING_EVENTS_SQL} LIMIT ?`)
+      const { ids } = scanRedundantRunningToolEvents(db, true)
       const deleteRow = db.query("DELETE FROM event WHERE id = ?")
-      const deleteTx = db.transaction((ids: string[]) => {
-        for (const id of ids) deleteRow.run(id)
+      const deleteTx = db.transaction((chunk: string[]) => {
+        for (const id of chunk) deleteRow.run(id)
       })
-      while (true) {
-        const rows = selectBatch.all(batchSize) as Array<{ id: string }>
-        if (rows.length === 0) break
-        deleteTx(rows.map((r) => r.id))
-        prunedRunningToolEvents += rows.length
+      for (let offset = 0; offset < ids.length; offset += batchSize) {
+        const chunk = ids.slice(offset, offset + batchSize)
+        deleteTx(chunk)
+        prunedRunningToolEvents += chunk.length
       }
     }
 
