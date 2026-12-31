@@ -19,7 +19,30 @@ export type EndBulkWriteOptions = {
   compact?: boolean
 }
 
+export type MaintainTablesOptions = {
+  prune: boolean
+  compact: boolean
+  unitDir: string
+  ancestorRoot?: string
+  retentionMs?: number
+  isCancelled?: () => boolean
+  syncCacheKey?: (absPath: string) => void
+  flushCache?: () => Promise<void>
+}
+
+export type MaintainTablesResult = {
+  removedFiles: number
+  removedChunks: number
+  beforeBytes: number
+  afterBytes: number
+  reclaimedBytes: number
+  /** Present when maintenance stopped early or skipped (cancelled, concurrent scan, or store not indexed). */
+  skipped?: "scan_in_progress" | "not_indexed" | "cancelled"
+}
+
 export interface IVectorStore {
+  /** Absolute on-disk path for file-backed stores (e.g. LanceDB); undefined for remote stores like Qdrant. */
+  readonly databasePath?: string
   /**
    * Opens an existing complete store without mutating it.
    */
@@ -123,6 +146,17 @@ export interface IVectorStore {
    * Should be called at the start of indexing to indicate work in progress
    */
   markIndexingIncomplete(): Promise<void>
+
+  /**
+   * Marks the index as queryable-but-partial after some files failed to embed.
+   */
+  markIndexingPartial?(opts: { failedFiles: number; message?: string }): Promise<void>
+
+  /**
+   * Prunes stale file vectors and/or compacts table fragments on an open store without
+   * touching `indexing_complete`, closing the store, or re-initializing tables.
+   */
+  maintainTables?(opts: MaintainTablesOptions): Promise<MaintainTablesResult>
 }
 
 export interface VectorStoreSearchResult {

@@ -14,6 +14,15 @@ interface BaselineSearch {
 
 const log = Log.create({ service: "indexing-search" })
 
+/**
+ * Pure extension allowlist predicate shared by unit search and cross-database federation.
+ */
+export function isAllowedSearchFile(filePath: unknown, fileExtensions?: ReadonlySet<string>): boolean {
+  if (typeof filePath !== "string") return false
+  if (!fileExtensions) return true
+  return fileExtensions.has(path.extname(filePath).toLowerCase())
+}
+
 export class CodeIndexSearchService {
   constructor(
     private readonly configManager: CodeIndexConfigManager,
@@ -24,9 +33,7 @@ export class CodeIndexSearchService {
   ) {}
 
   private allowed(result: VectorStoreSearchResult, extensions: ReadonlySet<string>): boolean {
-    const file = result.payload?.filePath
-    if (typeof file !== "string") return false
-    return extensions.has(path.extname(file).toLowerCase())
+    return isAllowedSearchFile(result.payload?.filePath, extensions)
   }
 
   public async searchIndex(query: string, directoryPrefix?: string): Promise<VectorStoreSearchResult[]> {
@@ -37,8 +44,10 @@ export class CodeIndexSearchService {
     const minScore = this.configManager.currentSearchMinScore
     const maxResults = this.configManager.currentSearchMaxResults
 
-    const currentState = this.stateManager.getCurrentStatus().systemStatus
-    if (currentState !== "Indexed" && currentState !== "Indexing") {
+    const status = this.stateManager.getCurrentStatus()
+    const currentState = status.systemStatus
+    const partialStandby = currentState === "Standby" && (status.message ?? "").startsWith("Incomplete:")
+    if (currentState !== "Indexed" && currentState !== "Indexing" && !partialStandby) {
       throw new Error(`Code index is not ready for search. Current state: ${currentState}`)
     }
 

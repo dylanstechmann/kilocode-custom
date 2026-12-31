@@ -190,4 +190,43 @@ describe("CodeIndexSearchService worktree search", () => {
     expect(limits).toEqual([2, 4])
     expect(results.map((item) => item.payload?.filePath)).toEqual(["src/c.ts", "src/d.ts"])
   })
+
+  test("isAllowedSearchFile enforces optional extension allowlist case-insensitively", async () => {
+    const { isAllowedSearchFile } = await import("../../../src/indexing/search-service")
+    expect(isAllowedSearchFile("src/a.ts")).toBe(true)
+    expect(isAllowedSearchFile(123)).toBe(false)
+    expect(isAllowedSearchFile("src/a.TS", new Set([".ts"]))).toBe(true)
+    expect(isAllowedSearchFile("src/a.py", new Set([".ts"]))).toBe(false)
+  })
+})
+
+describe("CodeIndexSearchService Standby gating", () => {
+  test("allows partial Incomplete Standby search and returns partial hits", async () => {
+    const state = new CodeIndexStateManager()
+    state.setSystemState("Standby", "Incomplete: 2 file(s) failed to embed; partial index ready (rescan to retry)")
+    const limits: number[] = []
+    const service = new CodeIndexSearchService(
+      config(),
+      state,
+      embedder([]),
+      store([result("src/ok.ts", 0.95)], limits),
+    )
+    const hits = await service.searchIndex("query")
+    expect(hits.map((h) => h.payload?.filePath)).toEqual(["src/ok.ts"])
+  })
+
+  test("still rejects ordinary cancelled, watcher-stopped, and generic Standby states", async () => {
+    for (const message of [
+      "Indexing cancelled.",
+      "File watcher stopped.",
+      "Missing configuration. Save your settings to start indexing.",
+    ]) {
+      const state = new CodeIndexStateManager()
+      state.setSystemState("Standby", message)
+      const service = new CodeIndexSearchService(config(), state, embedder([]), store([result("src/ok.ts", 0.95)], []))
+      await expect(service.searchIndex("query")).rejects.toThrow(
+        "Code index is not ready for search. Current state: Standby",
+      )
+    }
+  })
 })

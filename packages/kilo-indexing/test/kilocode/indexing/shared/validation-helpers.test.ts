@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test"
-import { sanitizeErrorMessage } from "../../../../src/indexing/shared/validation-helpers"
+import { sanitizeErrorMessage, sanitizeShortError } from "../../../../src/indexing/shared/validation-helpers"
 
 describe("sanitizeErrorMessage", () => {
   test("should sanitize Unix-style file paths", () => {
@@ -89,5 +89,33 @@ describe("sanitizeErrorMessage", () => {
     const input = "Copy from /src/file1.js to /dest/file2.js failed"
     const expected = "Copy from [REDACTED_PATH] to [REDACTED_PATH] failed"
     expect(sanitizeErrorMessage(input)).toBe(expected)
+  })
+})
+
+describe("sanitizeShortError key redaction", () => {
+  test("redacts Bearer, sk-, gsk_, hf_, and AIza keys with prefix boundaries", () => {
+    const out = sanitizeShortError(
+      [
+        "Bearer supersecrettoken999999",
+        "key sk-1234567890abcdefghijkl",
+        "groq gsk_1234567890abcdefghijkl",
+        "hf hf_1234567890abcdefghijkl",
+        "gcp AIzaSyA1234567890abcdefghijklmn",
+      ].join(" | "),
+    )
+    expect(out).not.toContain("supersecrettoken999999")
+    expect(out).not.toContain("1234567890abcdefghijkl")
+    expect(out).not.toContain("AIzaSyA1234567890abcdefghijklmn")
+    expect(out).toContain("Bearer [REDACTED]")
+    expect(out).toContain("sk-[REDACTED]")
+    expect(out).toContain("gsk_[REDACTED]")
+    expect(out).toContain("hf_[REDACTED]")
+    expect(out).toContain("AIza[REDACTED]")
+  })
+
+  test("does not over-redact ordinary words and preserves partial Standby message verbatim", () => {
+    expect(sanitizeShortError("Incomplete: 2 files failed")).toBe("Incomplete: 2 files failed")
+    const ordinary = "skip shelf_1234567890abcdef disk_1234567890abcdef hf_short sk-tiny task-failed"
+    expect(sanitizeShortError(ordinary)).toBe(ordinary)
   })
 })

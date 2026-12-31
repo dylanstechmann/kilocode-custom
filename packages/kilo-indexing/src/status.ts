@@ -82,11 +82,12 @@ export function normalizeIndexingStatus(manager: StatusSource): IndexingStatus {
     }
   }
 
+  const completeFiles = Math.max(processedFiles, totalFiles, 0)
   return {
     state: "Complete",
     message: cfg.message || "Index up-to-date.",
-    processedFiles,
-    totalFiles,
-    percent: totalFiles > 0 ? percent : 100,
+    processedFiles: completeFiles,
+    totalFiles: completeFiles,
+    percent: 100,
   }
 }

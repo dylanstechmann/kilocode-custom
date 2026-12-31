@@ -10,6 +10,7 @@ import {
 import { scannerExtensions } from "../shared/supported-extensions"
 import type {
   CodeBlock,
+  DirectoryScanResult,
   ICodeParser,
   IEmbedder,
   IVectorStore,
@@ -33,7 +34,7 @@ import {
 } from "../constants"
 import { FileIgnore } from "../../file/ignore"
 import { Log } from "../../util/log"
-import { sanitizeErrorMessage } from "../shared/validation-helpers"
+import { sanitizeErrorMessage, sanitizeShortError } from "../shared/validation-helpers"
 import { EmbeddingProblem } from "../shared/embedding-problem"
 import type { IndexingTelemetryMeta, IndexingTelemetryMode, IndexingTelemetryReporter } from "../interfaces/telemetry"
 import type { IgnoreMatcher } from "../shared/load-ignore"
@@ -164,7 +165,7 @@ export class DirectoryScanner implements IDirectoryScanner {
     onFileParsed?: () => void,
     mode: IndexingTelemetryMode = "full",
     options?: ScanDirectoryOptions,
-  ): Promise<{ stats: { processed: number; skipped: number }; totalBlockCount: number }> {
+  ): Promise<DirectoryScanResult> {
     // reset cooperative cancel flag on new full scan
     this._cancelled = false
 
@@ -190,13 +191,12 @@ export class DirectoryScanner implements IDirectoryScanner {
     onFileParsed?: () => void,
     mode: IndexingTelemetryMode = "full",
     options?: ScanDirectoryOptions,
-  ): Promise<{ stats: { processed: number; skipped: number }; totalBlockCount: number }> {
+  ): Promise<DirectoryScanResult> {
     // cancel() may have been called while this scan was queued
     if (this._cancelled) {
       return { stats: { processed: 0, skipped: 0 }, totalBlockCount: 0 }
     }
     const resuming = options?.resume === true
-    const skipDeleteOnFirstAttempt = options?.fresh === true || resuming
 
     const directoryPath = directory
     // Use the directory path directly as the workspace root
@@ -271,6 +271,8 @@ export class DirectoryScanner implements IDirectoryScanner {
 
     // Initialize tracking variables
     const processedFiles = new Set<string>()
+    const failedEmbeddingFileSet = new Set<string>()
+    let firstEmbeddingError: string | undefined
     let processedCount = 0
     let skippedCount = 0
 
@@ -306,7 +308,10 @@ export class DirectoryScanner implements IDirectoryScanner {
           const entry = fileProgress.get(fp)
           if (!entry) continue
           entry.remainingBatches -= 1
-          if (!succeeded) entry.failed = true
+          if (!succeeded) {
+            entry.failed = true
+            failedEmbeddingFileSet.add(fp)
+          }
           if (entry.parsingDone && entry.remainingBatches === 0) {
             fileProgress.delete(fp)
             if (!entry.failed) {
@@ -344,8 +349,12 @@ export class DirectoryScanner implements IDirectoryScanner {
                 batchFileInfos,
                 scanWorkspace,
                 mode,
-                skipDeleteOnFirstAttempt,
                 onError,
+                (batchErr) => {
+                  if (firstEmbeddingError === undefined) {
+                    firstEmbeddingError = sanitizeShortError(batchErr.message)
+                  }
+                },
               )
               await finalizeBatchFiles(batchFiles, succeeded)
             })
@@ -371,205 +380,207 @@ export class DirectoryScanner implements IDirectoryScanner {
 
     // Process all files in parallel with concurrency control
     const parsePromises = supportedPaths.map((filePath) =>
-      parseLimiter(() => ScanScheduler.parse(async () => {
-        // Early exit if cancellation requested
-        if (this._cancelled) {
-          return
-        }
-
-        try {
-          // Reject direct or ancestor symlinks escaping the workspace root before reading file content
-          const contained = await resolveContainedWorkspaceFile(filePath, realWorkspace)
-          if (this._cancelled) {
-            return
-          }
-          if (!contained.ok) {
-            skippedCount++
-            return
-          }
-          const stats = contained.stats
+      parseLimiter(() =>
+        ScanScheduler.parse(async () => {
+          // Early exit if cancellation requested
           if (this._cancelled) {
             return
           }
 
-          if (stats.size > MAX_FILE_SIZE_BYTES) {
-            skippedCount++ // Skip large files
-            return
-          }
+          try {
+            // Reject direct or ancestor symlinks escaping the workspace root before reading file content
+            const contained = await resolveContainedWorkspaceFile(filePath, realWorkspace)
+            if (this._cancelled) {
+              return
+            }
+            if (!contained.ok) {
+              skippedCount++
+              return
+            }
+            const stats = contained.stats
+            if (this._cancelled) {
+              return
+            }
 
-          // Read file content using fs/promises from verified contained path
-          const bytes = await withFsRetry(() => readFile(contained.realPath))
-          if (isBinary(bytes)) {
-            skippedCount++
-            return
-          }
-          const content = bytes.toString("utf-8")
+            if (stats.size > MAX_FILE_SIZE_BYTES) {
+              skippedCount++ // Skip large files
+              return
+            }
 
-          if (this._cancelled) {
-            return
-          }
+            // Read file content using fs/promises from verified contained path
+            const bytes = await withFsRetry(() => readFile(contained.realPath))
+            if (isBinary(bytes)) {
+              skippedCount++
+              return
+            }
+            const content = bytes.toString("utf-8")
 
-          // Calculate current hash
-          const currentFileHash = createHash("sha256").update(content).digest("hex")
-          processedFiles.add(filePath)
+            if (this._cancelled) {
+              return
+            }
 
-          // Check against cache
-          const cachedFileHash = this.cacheManager.getHash(filePath)
-          const isNewFile = !cachedFileHash
-          if (cachedFileHash === currentFileHash) {
-            // File is unchanged
-            skippedCount++
-            return
-          }
+            // Calculate current hash
+            const currentFileHash = createHash("sha256").update(content).digest("hex")
+            processedFiles.add(filePath)
 
-          // File is new or changed - parse it using the injected parser function
-          const blocks = await this.codeParser.parseFile(filePath, { content, fileHash: currentFileHash })
+            // Check against cache
+            const cachedFileHash = this.cacheManager.getHash(filePath)
+            const isNewFile = !cachedFileHash
+            if (cachedFileHash === currentFileHash) {
+              // File is unchanged
+              skippedCount++
+              return
+            }
 
-          if (this._cancelled) {
-            return
-          }
+            // File is new or changed - parse it using the injected parser function
+            const blocks = await this.codeParser.parseFile(filePath, { content, fileHash: currentFileHash })
 
-          const fileBlockCount = blocks.length
-          onFileParsed?.()
-          processedCount++
+            if (this._cancelled) {
+              return
+            }
 
-          if ((!isNewFile || (resuming && !resumeOrphansCleared)) && this.vectorStore) {
-            await this.vectorStore.deletePointsByMultipleFilePaths([filePath])
-          }
+            const fileBlockCount = blocks.length
+            onFileParsed?.()
+            processedCount++
 
-          const validBlocks = blocks.filter((block) => block.content.trim().length > 0)
+            if ((!isNewFile || (resuming && !resumeOrphansCleared)) && this.vectorStore) {
+              await this.vectorStore.deletePointsByMultipleFilePaths([filePath])
+            }
 
-          // Process embeddings if configured
-          if (this.embedder && this.vectorStore && validBlocks.length > 0) {
-            // Track per-file batch completion so completed files checkpoint immediately
-            // even if a later file fails or the scan is cancelled.
-            const initRelease = await mutex.acquire()
-            try {
-              fileProgress.set(filePath, {
+            const validBlocks = blocks.filter((block) => block.content.trim().length > 0)
+
+            // Process embeddings if configured
+            if (this.embedder && this.vectorStore && validBlocks.length > 0) {
+              // Track per-file batch completion so completed files checkpoint immediately
+              // even if a later file fails or the scan is cancelled.
+              const initRelease = await mutex.acquire()
+              try {
+                fileProgress.set(filePath, {
+                  fileHash: currentFileHash,
+                  remainingBatches: 0,
+                  parsingDone: false,
+                  failed: false,
+                })
+              } finally {
+                initRelease()
+              }
+
+              let addedBlocksFromFile = false
+              let queued = false
+              const info = {
+                filePath,
                 fileHash: currentFileHash,
-                remainingBatches: 0,
-                parsingDone: false,
-                failed: false,
-              })
-            } finally {
-              initRelease()
-            }
+                isNew: true,
+              }
+              for (const block of validBlocks) {
+                if (this._cancelled) break
+                const trimmedContent = block.content.trim()
+                const nextBatch = await (async () => {
+                  const release = await mutex.acquire()
+                  try {
+                    if (this._cancelled) {
+                      // Abort adding more items if cancelled
+                      return null
+                    }
 
-            let addedBlocksFromFile = false
-            let queued = false
-            const info = {
-              filePath,
-              fileHash: currentFileHash,
-              isNew: true,
-            }
-            for (const block of validBlocks) {
-              if (this._cancelled) break
-              const trimmedContent = block.content.trim()
-              const nextBatch = await (async () => {
+                    currentBatchBlocks.push(block)
+                    currentBatchTexts.push(trimmedContent)
+                    addedBlocksFromFile = true
+                    if (!currentBatchFiles.has(filePath)) {
+                      currentBatchFiles.add(filePath)
+                      const progress = fileProgress.get(filePath)
+                      if (progress) progress.remainingBatches += 1
+                    }
+
+                    // Check if batch threshold is met
+                    if (currentBatchBlocks.length < this.batchSegmentThreshold) {
+                      return null
+                    }
+
+                    // Copy current batch data and clear accumulators
+                    const batchBlocks = [...currentBatchBlocks]
+                    const batchTexts = [...currentBatchTexts]
+                    // RATIONALE: Include the current file metadata before the flush snapshot
+                    // so threshold-triggered batches still run delete updates for this file.
+                    const batchFileInfos = queued ? [...currentBatchFileInfos] : [...currentBatchFileInfos, info]
+                    const batchFiles = [...currentBatchFiles]
+                    queued = true
+                    currentBatchBlocks = []
+                    currentBatchTexts = []
+                    currentBatchFileInfos = []
+                    currentBatchFiles.clear()
+
+                    return {
+                      batchBlocks,
+                      batchTexts,
+                      batchFileInfos,
+                      batchFiles,
+                    }
+                  } finally {
+                    release()
+                  }
+                })()
+
+                if (!nextBatch) {
+                  continue
+                }
+
+                await queueBatch(
+                  nextBatch.batchBlocks,
+                  nextBatch.batchTexts,
+                  nextBatch.batchFileInfos,
+                  nextBatch.batchFiles,
+                )
+              }
+
+              // Mark parsing complete for this file; checkpoint immediately if all of its batches already settled.
+              if (addedBlocksFromFile && !this._cancelled) {
+                let completedNow = false
                 const release = await mutex.acquire()
                 try {
-                  if (this._cancelled) {
-                    // Abort adding more items if cancelled
-                    return null
+                  totalBlockCount += fileBlockCount
+                  if (!queued) {
+                    currentBatchFileInfos.push(info)
+                    queued = true
                   }
-
-                  currentBatchBlocks.push(block)
-                  currentBatchTexts.push(trimmedContent)
-                  addedBlocksFromFile = true
-                  if (!currentBatchFiles.has(filePath)) {
-                    currentBatchFiles.add(filePath)
-                    const progress = fileProgress.get(filePath)
-                    if (progress) progress.remainingBatches += 1
-                  }
-
-                  // Check if batch threshold is met
-                  if (currentBatchBlocks.length < this.batchSegmentThreshold) {
-                    return null
-                  }
-
-                  // Copy current batch data and clear accumulators
-                  const batchBlocks = [...currentBatchBlocks]
-                  const batchTexts = [...currentBatchTexts]
-                  // RATIONALE: Include the current file metadata before the flush snapshot
-                  // so threshold-triggered batches still run delete updates for this file.
-                  const batchFileInfos = queued ? [...currentBatchFileInfos] : [...currentBatchFileInfos, info]
-                  const batchFiles = [...currentBatchFiles]
-                  queued = true
-                  currentBatchBlocks = []
-                  currentBatchTexts = []
-                  currentBatchFileInfos = []
-                  currentBatchFiles.clear()
-
-                  return {
-                    batchBlocks,
-                    batchTexts,
-                    batchFileInfos,
-                    batchFiles,
+                  const entry = fileProgress.get(filePath)
+                  if (entry) {
+                    entry.parsingDone = true
+                    if (entry.remainingBatches === 0) {
+                      fileProgress.delete(filePath)
+                      if (!entry.failed) {
+                        this.cacheManager.updateHash(filePath, entry.fileHash)
+                        completedNow = true
+                      }
+                    }
                   }
                 } finally {
                   release()
                 }
-              })()
-
-              if (!nextBatch) {
-                continue
+                if (completedNow) {
+                  onFilesIndexed?.(1)
+                }
               }
-
-              await queueBatch(
-                nextBatch.batchBlocks,
-                nextBatch.batchTexts,
-                nextBatch.batchFileInfos,
-                nextBatch.batchFiles,
+            } else {
+              // Only update hash if not being processed in a batch
+              this.cacheManager.updateHash(filePath, currentFileHash)
+            }
+          } catch (error) {
+            log.error(`Error processing file ${filePath} in workspace ${scanWorkspace}`, {
+              error: sanitizeErrorMessage(error instanceof Error ? error.message : String(error)),
+              stack: error instanceof Error ? sanitizeErrorMessage(error.stack || "") : undefined,
+              location: "scanDirectory:processFile",
+            })
+            if (onError) {
+              onError(
+                error instanceof Error
+                  ? new Error(`${error.message} (Workspace: ${scanWorkspace}, File: ${filePath})`)
+                  : new Error(`Unknown error processing file ${filePath} (Workspace: ${scanWorkspace})`),
               )
             }
-
-            // Mark parsing complete for this file; checkpoint immediately if all of its batches already settled.
-            if (addedBlocksFromFile && !this._cancelled) {
-              let completedNow = false
-              const release = await mutex.acquire()
-              try {
-                totalBlockCount += fileBlockCount
-                if (!queued) {
-                  currentBatchFileInfos.push(info)
-                  queued = true
-                }
-                const entry = fileProgress.get(filePath)
-                if (entry) {
-                  entry.parsingDone = true
-                  if (entry.remainingBatches === 0) {
-                    fileProgress.delete(filePath)
-                    if (!entry.failed) {
-                      this.cacheManager.updateHash(filePath, entry.fileHash)
-                      completedNow = true
-                    }
-                  }
-                }
-              } finally {
-                release()
-              }
-              if (completedNow) {
-                onFilesIndexed?.(1)
-              }
-            }
-          } else {
-            // Only update hash if not being processed in a batch
-            this.cacheManager.updateHash(filePath, currentFileHash)
           }
-        } catch (error) {
-          log.error(`Error processing file ${filePath} in workspace ${scanWorkspace}`, {
-            error: sanitizeErrorMessage(error instanceof Error ? error.message : String(error)),
-            stack: error instanceof Error ? sanitizeErrorMessage(error.stack || "") : undefined,
-            location: "scanDirectory:processFile",
-          })
-          if (onError) {
-            onError(
-              error instanceof Error
-                ? new Error(`${error.message} (Workspace: ${scanWorkspace}, File: ${filePath})`)
-                : new Error(`Unknown error processing file ${filePath} (Workspace: ${scanWorkspace})`),
-            )
-          }
-        }
-      })),
+        }),
+      ),
     )
 
     // Wait for all parsing to complete
@@ -612,12 +623,7 @@ export class DirectoryScanner implements IDirectoryScanner {
     })()
 
     if (finalBatch) {
-      await queueBatch(
-        finalBatch.batchBlocks,
-        finalBatch.batchTexts,
-        finalBatch.batchFileInfos,
-        finalBatch.batchFiles,
-      )
+      await queueBatch(finalBatch.batchBlocks, finalBatch.batchTexts, finalBatch.batchFileInfos, finalBatch.batchFiles)
     }
 
     // Short-circuit if cancelled before handling deletions, draining in-flight batches and persisting checkpoints.
@@ -636,6 +642,8 @@ export class DirectoryScanner implements IDirectoryScanner {
           skipped: skippedCount,
         },
         totalBlockCount,
+        failedEmbeddingFiles: failedEmbeddingFileSet.size,
+        ...(firstEmbeddingError !== undefined ? { firstEmbeddingError } : {}),
       }
     } else {
       await Promise.all(activeBatchPromises)
@@ -668,7 +676,9 @@ export class DirectoryScanner implements IDirectoryScanner {
             onError(
               error instanceof Error
                 ? new Error(`${error.message} (Workspace: ${scanWorkspace}, Files: ${chunk.length})`)
-                : new Error(`Unknown error deleting points for ${chunk.length} removed files (Workspace: ${scanWorkspace})`),
+                : new Error(
+                    `Unknown error deleting points for ${chunk.length} removed files (Workspace: ${scanWorkspace})`,
+                  ),
             )
           }
         }
@@ -690,17 +700,19 @@ export class DirectoryScanner implements IDirectoryScanner {
         skipped: skippedCount,
       },
       totalBlockCount,
+      failedEmbeddingFiles: failedEmbeddingFileSet.size,
+      ...(firstEmbeddingError !== undefined ? { firstEmbeddingError } : {}),
     }
   }
 
   private async processBatch(
     batchBlocks: CodeBlock[],
     batchTexts: string[],
-    batchFileInfos: { filePath: string; fileHash: string; isNew: boolean }[],
+    _batchFileInfos: { filePath: string; fileHash: string; isNew: boolean }[],
     scanWorkspace: string,
     mode: IndexingTelemetryMode,
-    skipDeleteOnFirstAttempt: boolean,
     onError?: (error: Error) => void,
+    onBatchFailure?: (error: Error) => void,
   ): Promise<boolean> {
     // Respect cooperative cancellation
     if (this._cancelled || batchBlocks.length === 0) return false
@@ -724,45 +736,6 @@ export class DirectoryScanner implements IDirectoryScanner {
       log.debug(`Processing batch attempt ${attempts}/${this.maxBatchRetries} for ${batchBlocks.length} blocks`)
 
       try {
-        // --- Deletion Step ---
-        log.debug("Starting deletion step for modified files")
-        const uniqueFilePaths = [
-          ...new Set(
-            batchFileInfos
-              .filter((info) => !info.isNew) // Only modified files (not new)
-              .map((info) => info.filePath),
-          ),
-        ]
-        log.debug(`Identified ${uniqueFilePaths.length} modified files to delete points for`)
-
-        if (uniqueFilePaths.length > 0) {
-          try {
-            await this.vectorStore.deletePointsByMultipleFilePaths(uniqueFilePaths)
-            log.debug(`Successfully deleted points for ${uniqueFilePaths.length} files`)
-          } catch (deleteError: any) {
-            const errorStatus = deleteError?.status || deleteError?.response?.status || deleteError?.statusCode
-            const errorMessage = deleteError instanceof Error ? deleteError.message : String(deleteError)
-
-            log.error(
-              `Failed to delete points for ${uniqueFilePaths.length} files before upsert in workspace ${scanWorkspace}`,
-              {
-                error: sanitizeErrorMessage(errorMessage),
-                stack: deleteError instanceof Error ? sanitizeErrorMessage(deleteError.stack || "") : undefined,
-                location: "processBatch:deletePointsByMultipleFilePaths",
-                fileCount: uniqueFilePaths.length,
-                errorStatus,
-              },
-            )
-
-            // Re-throw with workspace context
-            throw new Error(
-              `Failed to delete points for ${uniqueFilePaths.length} files. Workspace: ${scanWorkspace}. ${errorMessage}`,
-              { cause: deleteError },
-            )
-          }
-        }
-        // --- End Deletion Step ---
-
         // Create embeddings for batch
         if (this._cancelled) return false
 
@@ -804,10 +777,10 @@ export class DirectoryScanner implements IDirectoryScanner {
 
         log.debug("Starting vector store upsert")
 
-        // On attempt 1, modified files were already deleted by filePath before queueing and new files
-        // have no prior rows, so skip redundant per-ID pre-deletes when the batch has no un-deleted updates.
-        const skipDelete = attempts === 1 && (skipDeleteOnFirstAttempt || uniqueFilePaths.length === 0)
-        await this.vectorStore.upsertPoints(points, skipDelete ? { skipDelete: true } : undefined)
+        // Always delete deterministic point IDs before adding: a cache miss can occur while old rows
+        // (e.g. after a failed prune) still exist, and retries must be idempotent too.
+        // Parse-time pre-delete by filePath removes obsolete segment IDs for modified files.
+        await this.vectorStore.upsertPoints(points, { skipDelete: false })
         log.debug("Completed vector store upsert")
 
         success = true
@@ -835,6 +808,7 @@ export class DirectoryScanner implements IDirectoryScanner {
 
     if (!success && lastError) {
       log.error(`Failed to process batch after ${attempts} attempts`)
+      onBatchFailure?.(lastError)
       this.emitError(mode, "scanner:processBatch", lastError, attempts)
       if (onError) {
         // Preserve the original error message from embedders which now have detailed messages

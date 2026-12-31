@@ -93,7 +93,13 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
       {
         id: "11111111-1111-4111-8111-111111111111",
         vector: [1, 0, 0, 0, 0, 0, 0, 0],
-        payload: { filePath: "projA/src/main.ts", fileHash: "h1", codeChunk: "export const a = 1", startLine: 1, endLine: 1 },
+        payload: {
+          filePath: "projA/src/main.ts",
+          fileHash: "h1",
+          codeChunk: "export const a = 1",
+          startLine: 1,
+          endLine: 1,
+        },
       },
       {
         id: "22222222-2222-4222-8222-222222222222",
@@ -108,7 +114,13 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
       {
         id: "44444444-4444-4444-8444-444444444444",
         vector: [0, 0, 0, 1, 0, 0, 0, 0],
-        payload: { filePath: "projB/src/index.ts", fileHash: "h4", codeChunk: "export const b = 2", startLine: 1, endLine: 1 },
+        payload: {
+          filePath: "projB/src/index.ts",
+          fileHash: "h4",
+          codeChunk: "export const b = 2",
+          startLine: 1,
+          endLine: 1,
+        },
       },
     ])
     await wsStore.markIndexingComplete()
@@ -122,7 +134,11 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
     await wsCache.flush()
 
     // 2. Discover detects whole-workspace DB with accurate counts
-    const discovered1 = await discoverVectorDatabases({ cacheDirectory: cacheDir, lancedbDirectory: lanceDir, workspacePath: workspace })
+    const discovered1 = await discoverVectorDatabases({
+      cacheDirectory: cacheDir,
+      lancedbDirectory: lanceDir,
+      workspacePath: workspace,
+    })
     expect(discovered1).toHaveLength(1)
     expect(discovered1[0]!.isWholeWorkspace).toBe(true)
     expect(discovered1[0]!.chunkCount).toBe(4)
@@ -171,7 +187,11 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
     const compacted = await compactVectorDatabase(discovered1[0]!.dbPath!)
     expect(compacted.afterBytes).toBeGreaterThan(0)
 
-    const discovered2 = await discoverVectorDatabases({ cacheDirectory: cacheDir, lancedbDirectory: lanceDir, workspacePath: workspace })
+    const discovered2 = await discoverVectorDatabases({
+      cacheDirectory: cacheDir,
+      lancedbDirectory: lanceDir,
+      workspacePath: workspace,
+    })
     const dbA = discovered2.find((d) => d.name === "projA")!
     const dbB = discovered2.find((d) => d.name === "projB")!
     expect(dbA).toBeDefined()
@@ -221,7 +241,11 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
     await snapStore.close()
 
     // Verify all 5 items (2 collections + 3 unit DBs) show up in discovery, and A & B remain intact
-    const discovered3 = await discoverVectorDatabases({ cacheDirectory: cacheDir, lancedbDirectory: lanceDir, workspacePath: workspace })
+    const discovered3 = await discoverVectorDatabases({
+      cacheDirectory: cacheDir,
+      lancedbDirectory: lanceDir,
+      workspacePath: workspace,
+    })
     expect(discovered3.find((d) => d.id === virtualMerge.collection.id)?.chunkCount).toBe(2)
     expect(discovered3.find((d) => d.id === physicalMerge.collection.id)?.chunkCount).toBe(2)
     expect(discovered3.find((d) => d.id === dbA.id)?.chunkCount).toBe(1)
@@ -260,7 +284,7 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
     await fs.mkdir(path.join(workspace, "AI_Companion", "nested"), { recursive: true })
     await fs.mkdir(path.join(workspace, "other_proj"), { recursive: true })
     await fs.writeFile(path.join(workspace, "AI_Companion", "src", "app.py"), "def run(): return 1\n")
-    await fs.writeFile(path.join(workspace, "AI_Companion", "src", "data.json"), "{\"big\": true}\n")
+    await fs.writeFile(path.join(workspace, "AI_Companion", "src", "data.json"), '{"big": true}\n')
     await fs.writeFile(path.join(workspace, "AI_Companion", "nested", "mod.gd"), "func _ready(): pass\n")
     await fs.writeFile(path.join(workspace, "other_proj", "main.py"), "x = 2\n")
 
@@ -271,22 +295,46 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
       {
         id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
         vector: [1, 0, 0, 0, 0, 0, 0, 0],
-        payload: { filePath: "AI_Companion/src/app.py", fileHash: "hash-app", codeChunk: "def run(): return 1", startLine: 1, endLine: 1 },
+        payload: {
+          filePath: "AI_Companion/src/app.py",
+          fileHash: "hash-app",
+          codeChunk: "def run(): return 1",
+          startLine: 1,
+          endLine: 1,
+        },
       },
       {
         id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
         vector: [0, 1, 0, 0, 0, 0, 0, 0],
-        payload: { filePath: "AI_Companion/src/data.json", fileHash: "hash-json", codeChunk: "{\"big\": true}", startLine: 1, endLine: 1 },
+        payload: {
+          filePath: "AI_Companion/src/data.json",
+          fileHash: "hash-json",
+          codeChunk: '{"big": true}',
+          startLine: 1,
+          endLine: 1,
+        },
       },
       {
         id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
         vector: [0, 0, 1, 0, 0, 0, 0, 0],
-        payload: { filePath: "AI_Companion/nested/mod.gd", fileHash: "hash-gd", codeChunk: "func _ready(): pass", startLine: 1, endLine: 1 },
+        payload: {
+          filePath: "AI_Companion/nested/mod.gd",
+          fileHash: "hash-gd",
+          codeChunk: "func _ready(): pass",
+          startLine: 1,
+          endLine: 1,
+        },
       },
       {
         id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4",
         vector: [0, 0, 0, 1, 0, 0, 0, 0],
-        payload: { filePath: "other_proj/main.py", fileHash: "hash-other", codeChunk: "x = 2", startLine: 1, endLine: 1 },
+        payload: {
+          filePath: "other_proj/main.py",
+          fileHash: "hash-other",
+          codeChunk: "x = 2",
+          startLine: 1,
+          endLine: 1,
+        },
       },
     ])
     await wsStore.markIndexingComplete()
@@ -368,7 +416,7 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
     expect(nestedSlice.extractedFiles).toBe(1)
     expect(nestedSlice.extractedChunks).toBe(1)
 
-    // 5. Partial (incomplete) whole-workspace DB skips creating an empty slice for unscanned folders
+    // 5. Incomplete sources are never auto-sliced into partial child folders
     const partialRoot = await makeTempDir("kilo-autoslice-partial-")
     const partialWs = path.join(partialRoot, "ws")
     const partialCache = path.join(partialRoot, "cache")
@@ -396,7 +444,7 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
       profile: deepinfraProfile,
     })
     expect(emptyPartial.sliced).toBe(false)
-    expect(emptyPartial.reason).toBe("empty_slice")
+    expect(emptyPartial.reason).toBe("incomplete_source")
   })
 
   test("preserves repeated prefix segments (app/app/main.ts), rejects unsafe dbNames and virtual/out-of-workspace physical merges", async () => {
@@ -421,7 +469,13 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
       {
         id: "cccccccc-cccc-4ccc-8ccc-ccccccccccc1",
         vector: [1, 0, 0, 0],
-        payload: { filePath: "app/main.ts", fileHash: "h1", codeChunk: "export const nested = 1", startLine: 1, endLine: 1 },
+        payload: {
+          filePath: "app/main.ts",
+          fileHash: "h1",
+          codeChunk: "export const nested = 1",
+          startLine: 1,
+          endLine: 1,
+        },
       },
     ])
     await appStore.markIndexingComplete()
@@ -439,7 +493,11 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
     await pkgStore.markIndexingComplete()
     await pkgStore.close()
 
-    const discovered = await discoverVectorDatabases({ cacheDirectory: cacheDir, lancedbDirectory: lanceDir, workspacePath: workspace })
+    const discovered = await discoverVectorDatabases({
+      cacheDirectory: cacheDir,
+      lancedbDirectory: lanceDir,
+      workspacePath: workspace,
+    })
     const dbApp = discovered.find((d) => d.name === "app")!
     const dbPkg = discovered.find((d) => d.name === "pkg")!
 
@@ -471,7 +529,11 @@ describe("vector database manager (discover, compact, prune, extract, virtual & 
       mode: "virtual",
       sources: [dbApp, dbPkg],
     })
-    const afterVirt = await discoverVectorDatabases({ cacheDirectory: cacheDir, lancedbDirectory: lanceDir, workspacePath: workspace })
+    const afterVirt = await discoverVectorDatabases({
+      cacheDirectory: cacheDir,
+      lancedbDirectory: lanceDir,
+      workspacePath: workspace,
+    })
     const virtEntry = afterVirt.find((d) => d.id === virt.collection.id)!
     await expect(
       mergeVectorDatabases({

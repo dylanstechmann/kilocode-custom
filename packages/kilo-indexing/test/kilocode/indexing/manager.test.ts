@@ -627,4 +627,41 @@ describe("CodeIndexManager", () => {
     await mgr.handleSettingsChange(createInput({ openAiKey: "sk-1", modelId: "text-embedding-3-large" }))
     expect(starts).toBe(2)
   })
+
+  test("exposes maintenance getters for vector store, cache manager, unitDir, scanning flag and cancel", () => {
+    const mgr = new CodeIndexManager("/tmp/mgr-unit", "/tmp/mgr-root")
+    expect(mgr.unitDir).toBe("/tmp/mgr-unit")
+    expect(mgr.getVectorStore()).toBeUndefined()
+    expect(mgr.getCacheManager()).toBeUndefined()
+    expect(mgr.isScanInProgress()).toBe(false)
+
+    const fakeStore = {}
+    const fakeCache = {}
+    let cancels = 0
+    const internal = mgr as unknown as {
+      _orchestrator?: {
+        getVectorStore(): object
+        isScanInProgress(): boolean
+        cancelIndexing(): void
+      }
+      _cacheManager?: object
+      _searchService?: object
+      _configManager?: object
+    }
+    internal._cacheManager = fakeCache
+    internal._searchService = {}
+    internal._configManager = { isFeatureEnabled: true }
+    internal._orchestrator = {
+      getVectorStore: () => fakeStore,
+      isScanInProgress: () => true,
+      cancelIndexing: () => {
+        cancels += 1
+      },
+    }
+    expect(mgr.getVectorStore()).toBe(fakeStore)
+    expect(mgr.getCacheManager()).toBe(fakeCache)
+    expect(mgr.isScanInProgress()).toBe(true)
+    mgr.cancelIndexing()
+    expect(cancels).toBe(1)
+  })
 })

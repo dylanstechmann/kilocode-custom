@@ -464,6 +464,22 @@ export class CodeIndexManager {
     this._orchestrator?.cancelIndexing()
   }
 
+  public getVectorStore(): IVectorStore | undefined {
+    return this._orchestrator?.getVectorStore()
+  }
+
+  public getCacheManager(): CacheManager | undefined {
+    return this._cacheManager
+  }
+
+  public get unitDir(): string {
+    return this.workspacePath
+  }
+
+  public isScanInProgress(): boolean {
+    return this.getCurrentStatus().systemStatus === "Indexing" || (this._orchestrator?.isScanInProgress() ?? false)
+  }
+
   public updateBatchSegmentThreshold(newThreshold: number): void {
     this._orchestrator?.updateBatchSegmentThreshold(newThreshold)
   }

@@ -27,6 +27,9 @@ export class CodeIndexOrchestrator {
   private _isProcessing = false
   private _cancelRequested = false
   private _active?: Promise<void>
+  private _partialFailurePending = false
+  private _partialFailedFiles = 0
+  private _partialFailureError?: string
 
   constructor(
     private readonly configManager: CodeIndexConfigManager,
@@ -51,6 +54,18 @@ export class CodeIndexOrchestrator {
 
   private emitTelemetry(event: IndexingTelemetryEvent): void {
     this.onTelemetry?.(event)
+  }
+
+  private _partialMessage(failedFiles: number): string {
+    return `Incomplete: ${failedFiles} file(s) failed to embed; partial index ready (rescan to retry)`
+  }
+
+  private async _markStorePartial(failedFiles: number, message?: string): Promise<void> {
+    if (this.vectorStore.markIndexingPartial) {
+      await this.vectorStore.markIndexingPartial({ failedFiles, message })
+    } else {
+      await this.vectorStore.markIndexingIncomplete()
+    }
   }
 
   private emitError(
@@ -98,11 +113,21 @@ export class CodeIndexOrchestrator {
             workspacePath: this.workspacePath,
             filesInBatch: paths.length,
           })
+          if (this._partialFailurePending) return
           if (this.stateManager.state !== "Indexing") {
             this.stateManager.setSystemState("Indexing", "Processing file changes...")
           }
         }),
         this.fileWatcher.onBatchProgressUpdate.on(({ processedInBatch, totalInBatch, currentFile }) => {
+          if (this._partialFailurePending) {
+            if (processedInBatch === totalInBatch) {
+              log.info("file watcher batch completed while partial index pending", {
+                workspacePath: this.workspacePath,
+                totalInBatch,
+              })
+            }
+            return
+          }
           this.stateManager.reportFileQueueProgress(
             processedInBatch,
             totalInBatch,
@@ -122,6 +147,33 @@ export class CodeIndexOrchestrator {
           }
         }),
         this.fileWatcher.onDidFinishBatchProcessing.on((summary: BatchProcessingSummary) => {
+          if (this._partialFailurePending && !(summary.batchError instanceof EmbeddingProblem)) {
+            const failedPaths = new Set(
+              summary.processedFiles
+                .filter((item) => item.status === "error" || item.status === "local_error")
+                .map((item) => item.path),
+            )
+            if (!summary.batchError && failedPaths.size === 0) {
+              this.fileWatcher.setCollecting(true)
+              this.stateManager.setSystemState("Standby", this._partialMessage(Math.max(1, this._partialFailedFiles)))
+              return
+            }
+            log.warn("file watcher batch had failures while partial index pending", {
+              workspacePath: this.workspacePath,
+              failedFiles: failedPaths.size,
+              err: summary.batchError,
+            })
+            if (failedPaths.size > 0) this._partialFailedFiles = failedPaths.size
+            if (summary.batchError) this._partialFailureError = summary.batchError.message
+            void this._markStorePartial(Math.max(1, this._partialFailedFiles), this._partialFailureError)
+              .catch((err) => log.warn("failed to refresh partial metadata after watcher batch", { err }))
+              .then(() => {
+                if (!this._partialFailurePending) return
+                this.fileWatcher.setCollecting(true)
+                this.stateManager.setSystemState("Standby", this._partialMessage(Math.max(1, this._partialFailedFiles)))
+              })
+            return
+          }
           if (!summary.batchError) return
           log.error("batch processing failed", { err: summary.batchError })
           this.overlay?.prepare()
@@ -260,7 +312,8 @@ export class CodeIndexOrchestrator {
         log.info("collection has existing data, running incremental scan")
 
         this.stateManager.setSystemState("Indexing", "Checking for new or modified files...")
-        await this.vectorStore.markIndexingIncomplete()
+        // Narrow incremental scans must not wipe partial incomplete_files metadata while partial is pending.
+        if (!this._partialFailurePending) await this.vectorStore.markIndexingIncomplete()
         await this._runScan(mode, trigger, { resuming: false, fresh: false })
       } else if (resuming) {
         log.info("collection has partial data from an interrupted scan, resuming", {
@@ -307,7 +360,9 @@ export class CodeIndexOrchestrator {
     options: { resuming: boolean; fresh: boolean },
   ): Promise<void> {
     if (this._cancelRequested) {
-      if (mode === "incremental" && !options.resuming) await this.vectorStore.markIndexingComplete()
+      if (mode === "incremental" && !options.resuming && !this._partialFailurePending) {
+        await this.vectorStore.markIndexingComplete()
+      }
       this.stateManager.setSystemState("Standby", "Indexing cancelled.")
       log.info("scan skipped: cancellation was requested", { workspacePath: this.workspacePath, mode })
       return
@@ -334,7 +389,9 @@ export class CodeIndexOrchestrator {
       if (this._cancelRequested) return
       this.stateManager.setSystemState(
         "Indexing",
-        ahead <= 1 ? "Queued, waiting for another folder to finish scanning..." : `Queued, waiting for ${ahead} other folders to finish scanning...`,
+        ahead <= 1
+          ? "Queued, waiting for another folder to finish scanning..."
+          : `Queued, waiting for ${ahead} other folders to finish scanning...`,
       )
     }
     this.vectorStore.beginBulkWrite?.()
@@ -365,7 +422,13 @@ export class CodeIndexOrchestrator {
 
       if (this._cancelRequested || this.scanner.isCancelled) {
         await this.cacheManager.flush?.()
-        if (mode === "incremental" && !options.resuming && result.stats.processed === 0 && batchErrors.length === 0) {
+        if (
+          mode === "incremental" &&
+          !options.resuming &&
+          !this._partialFailurePending &&
+          result.stats.processed === 0 &&
+          batchErrors.length === 0
+        ) {
           await this.vectorStore.markIndexingComplete()
           log.info("preserved unchanged index after cancelled scan", { workspacePath: this.workspacePath })
         }
@@ -410,6 +473,69 @@ export class CodeIndexOrchestrator {
         }
       }
 
+      const failedEmbeddingFiles = result.failedEmbeddingFiles ?? 0
+      if (!this._cancelRequested && failedEmbeddingFiles > 0) {
+        // Partial completion: keep already-embedded rows queryable, keep failed hashes uncached for retry,
+        // never stop watcher (return normally so catch block does not tear down watcher).
+        this._partialFailurePending = true
+        this._partialFailedFiles = failedEmbeddingFiles
+        this._partialFailureError = result.firstEmbeddingError
+        await this.cacheManager.flush?.()
+        bulkEnded = true
+        await this.vectorStore.endBulkWrite?.({ compact: true })
+        await this._markStorePartial(failedEmbeddingFiles, result.firstEmbeddingError)
+        this.fileWatcher.setCollecting(true)
+        this.stateManager.setSystemState("Standby", this._partialMessage(failedEmbeddingFiles))
+        log.warn("workspace scan finished with partial embedding failures", {
+          workspacePath: this.workspacePath,
+          failedEmbeddingFiles,
+        })
+        try {
+          this.emitTelemetry({
+            ...this.getTelemetryMeta(),
+            type: "completed",
+            source: "scan",
+            trigger,
+            mode,
+            filesIndexed: cumulativeFilesIndexed,
+            filesDiscovered: cumulativeFilesFound,
+            totalBlocks: result.totalBlockCount,
+            batchErrors: batchErrors.length,
+          })
+        } catch (telemetryErr) {
+          log.warn("failed to emit partial scan telemetry", { err: telemetryErr })
+        }
+        return
+      }
+
+      const fullCoverage = mode === "full" || options.resuming
+      if (this._partialFailurePending && !fullCoverage) {
+        // Narrow incremental scan finished cleanly, but it did not cover the failed files' retry scope:
+        // keep partial Standby status and on-disk incomplete metadata until a full/resuming scan succeeds.
+        await this.cacheManager.flush?.()
+        bulkEnded = true
+        await this.vectorStore.endBulkWrite?.({ compact: true })
+        const pendingCount = Math.max(1, this._partialFailedFiles)
+        await this._markStorePartial(pendingCount, this._partialFailureError)
+        this.fileWatcher.setCollecting(true)
+        this.stateManager.setSystemState("Standby", this._partialMessage(pendingCount))
+        this.emitTelemetry({
+          ...this.getTelemetryMeta(),
+          type: "completed",
+          source: "scan",
+          trigger,
+          mode,
+          filesIndexed: cumulativeFilesIndexed,
+          filesDiscovered: cumulativeFilesFound,
+          totalBlocks: result.totalBlockCount,
+          batchErrors: batchErrors.length,
+        })
+        return
+      }
+
+      this._partialFailurePending = false
+      this._partialFailedFiles = 0
+      this._partialFailureError = undefined
       this.overlay?.reconcile(this.cacheManager.getAllHashes())
       await this.cacheManager.flush?.()
       bulkEnded = true
@@ -501,6 +627,9 @@ export class CodeIndexOrchestrator {
       }
 
       await this.cacheManager.clearCacheFile()
+      this._partialFailurePending = false
+      this._partialFailedFiles = 0
+      this._partialFailureError = undefined
 
       if (this.stateManager.state !== "Error") {
         this.stateManager.setSystemState("Standby", "Index data cleared successfully.")
@@ -516,5 +645,14 @@ export class CodeIndexOrchestrator {
 
   public get state(): IndexingState {
     return this.stateManager.state
+  }
+
+  /** True while an initial/resumed scan or its setup is running; false once idle Indexed/Standby or cancelled. */
+  public isScanInProgress(): boolean {
+    return this._isProcessing
+  }
+
+  public getVectorStore(): IVectorStore {
+    return this.vectorStore
   }
 }

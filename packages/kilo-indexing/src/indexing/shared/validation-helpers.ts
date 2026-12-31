@@ -47,6 +47,22 @@ export function sanitizeErrorMessage(errorMessage: string): string {
 }
 
 /**
+ * Short error text safe to persist in index metadata: strips URLs, paths, bearer/sk- tokens and caps length.
+ */
+export function sanitizeShortError(message: unknown, maxLength = 300): string {
+  if (message === undefined || message === null) return ""
+  const raw = typeof message === "string" ? message : String(message)
+  let out = sanitizeErrorMessage(raw)
+  out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+  out = out.replace(/\bsk-[A-Za-z0-9_-]{12,}/g, "sk-[REDACTED]")
+  out = out.replace(/\b(sk|gsk|hf)_[A-Za-z0-9_-]{12,}/g, (_match, prefix: string) => `${prefix}_[REDACTED]`)
+  out = out.replace(/\bAIza[A-Za-z0-9_-]{20,}/g, "AIza[REDACTED]")
+  out = out.replace(/\s+/g, " ").trim()
+  const limit = Math.max(0, Math.min(300, maxLength))
+  return out.length > limit ? out.slice(0, limit) : out
+}
+
+/**
  * HTTP error interface for embedder errors
  */
 export interface HttpError extends Error {

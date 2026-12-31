@@ -595,4 +595,119 @@ describe("DirectoryScanner", () => {
       await rm(cacheDir, { recursive: true, force: true })
     }
   })
+
+  test("counts failed embedding files once per file and excludes parse and zero-block files", async () => {
+    const root = await mkdtemp(join(tmpdir(), "scanner-failed-count-"))
+    const cacheDir = await mkdtemp(join(tmpdir(), "scanner-failed-count-cache-"))
+    try {
+      await Bun.write(join(root, "fail.ts"), "fail content\n")
+      await Bun.write(join(root, "ok.ts"), "ok content\n")
+      await Bun.write(join(root, "zero.ts"), "zero content\n")
+      await Bun.write(join(root, "broken.ts"), "broken content\n")
+
+      const cache = new CacheManager(cacheDir, root)
+      await cache.initialize()
+
+      const block = (fp: string, text: string, i: number): CodeBlock => ({
+        file_path: fp,
+        identifier: null,
+        type: "definition.function",
+        start_line: i + 1,
+        end_line: i + 1,
+        content: text,
+        fileHash: "",
+        segmentHash: `${fp}:${i}`,
+      })
+      const parser: ICodeParser = {
+        async parseFile(filePath) {
+          if (filePath.endsWith("fail.ts")) {
+            // 4 blocks with threshold 1 -> four separate failing batches for this file -> must count ONCE.
+            return Array.from({ length: 4 }, (_, i) => block(filePath, `fail-chunk-${i}`, i))
+          }
+          if (filePath.endsWith("broken.ts")) throw new Error("syntax parse failure")
+          if (filePath.endsWith("zero.ts")) return []
+          return [block(filePath, "healthy-chunk", 0)]
+        },
+      }
+
+      let failBatches = 0
+      class TokenFailStore extends Store {
+        override async upsertPoints(points: PointStruct[]): Promise<void> {
+          if (points.some((p) => p.payload.codeChunk.includes("fail-chunk"))) {
+            failBatches++
+            throw new Error("Bearer supersecrettoken999999 embedding service unavailable")
+          }
+          await super.upsertPoints(points)
+        }
+      }
+      const store = new TokenFailStore()
+      const scan = new DirectoryScanner(new Emb(), store, parser, cache, ignore(), 1, 1)
+      const onError = (err: Error) => {
+        expect(err).toBeInstanceOf(Error)
+      }
+      const result = await scan.scanDirectory(root, onError)
+
+      expect(failBatches).toBe(4)
+      expect(result.failedEmbeddingFiles).toBe(1)
+      expect(result.firstEmbeddingError).toBeDefined()
+      expect(result.firstEmbeddingError!.length).toBeLessThanOrEqual(300)
+      expect(result.firstEmbeddingError).not.toContain("supersecrettoken999999")
+
+      const failFile = join(root, "fail.ts")
+      const okFile = join(root, "ok.ts")
+      const zeroFile = join(root, "zero.ts")
+      expect(cache.getHash(failFile)).toBeUndefined()
+      expect(cache.getHash(okFile)).toBeDefined()
+      expect(cache.getHash(zeroFile)).toBeDefined()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+      await rm(cacheDir, { recursive: true, force: true })
+    }
+  })
+
+  test("always upserts with skipDelete:false so missing cache hash never duplicates deterministic IDs", async () => {
+    const root = await mkdtemp(join(tmpdir(), "scanner-idem-root-"))
+    const cacheDir = await mkdtemp(join(tmpdir(), "scanner-idem-cache-"))
+    try {
+      const file = join(root, "a.ts")
+      await Bun.write(file, "export const a = 1\n")
+      const cache = new CacheManager(cacheDir, root)
+      await cache.initialize()
+
+      const rows = new Map<string, PointStruct>()
+      const seenOpts: Array<boolean | undefined> = []
+      let failUpsertOnce = true
+      const store = new Store()
+      store.upsertPoints = async (points: PointStruct[], opts?: { skipDelete?: boolean }) => {
+        seenOpts.push(opts?.skipDelete)
+        if (failUpsertOnce) {
+          failUpsertOnce = false
+          throw new Error("transient upsert failure after table.delete check")
+        }
+        if (opts?.skipDelete !== true) {
+          for (const p of points) rows.delete(p.id)
+        }
+        for (const p of points) rows.set(p.id, p)
+      }
+
+      const scan = new DirectoryScanner(new Emb(), store, new Parser(), cache, ignore(), 1, 3)
+      // Seed existing rows and run scan with NO cache hash (orphan rows already in table).
+      await scan.scanDirectory(root)
+      expect(rows.size).toBe(1)
+      expect(seenOpts.every((v) => v === false)).toBe(true)
+      expect(cache.getHash(file)).toBeDefined()
+
+      // Drop ONLY cache hash (rows stay in vector table), rescan -> still 1 row / 1 distinct id.
+      seenOpts.length = 0
+      cache.deleteHash(file)
+      await cache.flush()
+      await scan.scanDirectory(root)
+      expect(rows.size).toBe(1)
+      expect(seenOpts.length).toBeGreaterThan(0)
+      expect(seenOpts.every((v) => v === false)).toBe(true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+      await rm(cacheDir, { recursive: true, force: true })
+    }
+  })
 })

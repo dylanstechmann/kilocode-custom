@@ -24,6 +24,18 @@ export type ScanDirectoryOptions = {
   onQueued?: (ahead: number) => void
 }
 
+export interface DirectoryScanResult {
+  stats: {
+    processed: number
+    skipped: number
+  }
+  totalBlockCount: number
+  /** Number of distinct files whose embedding/upsert batch failed (entry.failed); excludes read/parse failures and 0-block files. */
+  failedEmbeddingFiles?: number
+  /** Sanitized first batch failure message (<=300 chars, credentials stripped). */
+  firstEmbeddingError?: string
+}
+
 export interface IDirectoryScanner {
   scanDirectory(
     directory: string,
@@ -32,13 +44,7 @@ export interface IDirectoryScanner {
     onFileParsed?: () => void,
     mode?: IndexingTelemetryMode,
     options?: ScanDirectoryOptions,
-  ): Promise<{
-    stats: {
-      processed: number
-      skipped: number
-    }
-    totalBlockCount: number
-  }>
+  ): Promise<DirectoryScanResult>
 
   updateBatchSegmentThreshold(newThreshold: number): void
 }

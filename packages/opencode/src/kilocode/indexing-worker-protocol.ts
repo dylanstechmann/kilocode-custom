@@ -18,6 +18,44 @@ export type InitInput = {
   managed: boolean
 }
 
+export type MaintainInput = {
+  operationId: string
+  dbPath: string
+  unitDir: string
+  cachePath?: string
+  ancestorRoot?: string
+  prune: boolean
+  compact: boolean
+  retentionMs?: number
+  // test-only bounded delay (clamped 0..2000 ms in worker; never expose in HTTP schemas)
+  testDelayMs?: number
+}
+
+export type MaintainResult = {
+  removedFiles: number
+  removedChunks: number
+  beforeBytes: number
+  afterBytes: number
+  reclaimedBytes: number
+  skipped?: "scan_in_progress" | "not_indexed" | "cancelled"
+}
+
+export type CancelMaintainInput = {
+  operationId: string
+}
+
+export type SearchVectorInput = {
+  dbPath: string
+  queryVector: number[]
+  directoryPrefix?: string
+  minScore: number
+  maxResults: number
+  allowPartial?: boolean
+  expectedProfile?: { provider: string; modelId: string; dimension: number }
+}
+
+export type CancelInput = Record<string, never>
+
 export type Request =
   | { type: "request"; id: number; key: string; method: "init"; input: InitInput }
   | {
@@ -29,12 +67,20 @@ export type Request =
     }
   | { type: "request"; id: number; key: string; method: "rescan"; input: undefined }
   | { type: "request"; id: number; key: string; method: "dispose"; input: undefined }
+  | { type: "request"; id: number; key: string; method: "maintain"; input: MaintainInput }
+  | { type: "request"; id: number; key: string; method: "cancelMaintain"; input: CancelMaintainInput }
+  | { type: "request"; id: number; key: string; method: "searchVector"; input: SearchVectorInput }
+  | { type: "request"; id: number; key: string; method: "cancel"; input: {} }
 
 export type Result =
   | { type: "result"; id: number; method: "init"; ok: true; value: IndexingStatus }
   | { type: "result"; id: number; method: "search"; ok: true; value: VectorStoreSearchResult[] }
   | { type: "result"; id: number; method: "rescan"; ok: true; value: IndexingStatus }
   | { type: "result"; id: number; method: "dispose"; ok: true; value: undefined }
+  | { type: "result"; id: number; method: "maintain"; ok: true; value: MaintainResult }
+  | { type: "result"; id: number; method: "cancelMaintain"; ok: true; value: {} }
+  | { type: "result"; id: number; method: "searchVector"; ok: true; value: VectorStoreSearchResult[] }
+  | { type: "result"; id: number; method: "cancel"; ok: true; value: {} }
   | { type: "result"; id: number; method: Request["method"]; ok: false; error: WorkerError }
 
 export type Log = {

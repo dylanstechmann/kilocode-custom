@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "crypto"
 import fs from "fs/promises"
 import path from "path"
-import pLimit from "p-limit"
 import { v5 as uuidv5 } from "uuid"
 import { normalizeFileExtensions, normalizeIncludePaths, type IndexingWatcherMode } from "../../config"
 import { FileIgnore } from "../../file/ignore"
@@ -10,15 +9,22 @@ import { LANCEDB_CLEANUP_RETENTION_MS, QDRANT_CODE_BLOCK_NAMESPACE } from "../co
 import { computeCacheFilename } from "../cache-manager"
 import { getEmbeddingProfileKey, type EmbeddingProfile } from "../embedding-profile"
 import type { EmbedderProvider } from "../interfaces/manager"
+import type { MaintainTablesResult } from "../interfaces/vector-store"
 import { loadIgnore } from "../shared/load-ignore"
 import { loadLanceDB } from "./lancedb-loader"
-import { computeLanceDBName } from "./lancedb-vector-store"
+import { canonicalDbPath, computeLanceDBName, withNativeLock } from "./lancedb-vector-store"
+import { getDirectorySize, measureDirectorySizeBytes } from "./directory-size"
+import { findStaleCacheKeys, findStaleVectorPaths } from "./stale-paths"
+
+export { getDirectorySize, measureDirectorySizeBytes } from "./directory-size"
+export { findStaleCacheKeys, findStaleVectorPaths } from "./stale-paths"
 
 const log = Log.create({ service: "vector-db-manager" })
 const COLLECTIONS_FILE = "collections.json"
+const MAINTENANCE_HISTORY_FILE = "vector-db-maintenance.json"
+const MAX_MAINTENANCE_RECORDS = 512
 const STREAM_WRITE_BATCH_SIZE = 1_000
 const DELETE_PATH_CHUNK_SIZE = 200
-const STAT_CONCURRENCY = 16
 const SAFE_DB_NAME_RE = /^[A-Za-z0-9._-]+$/
 
 export function isSafeDbName(dbName: string): boolean {
@@ -141,6 +147,16 @@ export interface VectorDatabaseInfo {
   sourceIds?: string[]
   /** True when this database belongs to the requested workspacePath (or matches its subfolders). */
   inWorkspace: boolean
+  incompleteFiles?: number
+  lastScanError?: string
+  /** Hash-cache JSON entry count from the profile-matched cache file only. */
+  hashCacheCount?: number
+  /** Bytes on disk not attributable to live table fragments (reclaimable by compaction). */
+  reclaimableBytes?: number
+  lastCompactedAt?: number
+  lastReclaimedBytes?: number
+  /** IDs of matched member databases for a virtual collection. */
+  constituentIds?: string[]
 }
 
 export interface CompactDatabaseResult {
@@ -169,7 +185,7 @@ export interface ExtractSubfolderResult {
 
 export interface AutoSliceSubfolderResult {
   sliced: boolean
-  reason: "sliced" | "target_exists" | "no_source" | "empty_slice"
+  reason: "sliced" | "target_exists" | "no_source" | "empty_slice" | "incomplete_source" | "live_unit"
   sourceId?: string
   sourceName?: string
   sourceComplete?: boolean
@@ -180,6 +196,13 @@ export interface AutoSliceSubfolderResult {
 }
 
 const inFlightAutoSlices = new Map<string, Promise<AutoSliceSubfolderResult>>()
+
+export class AutoSliceTargetInUseError extends Error {
+  constructor(readonly targetDbPath: string) {
+    super("Auto-slice target database is in use by a live unit")
+    this.name = "AutoSliceTargetInUseError"
+  }
+}
 
 export interface MergeSourceDescriptor {
   id: string
@@ -234,42 +257,148 @@ function isValidProvider(value: unknown): value is EmbedderProvider {
   )
 }
 
-export async function getDirectorySize(dir: string): Promise<{ bytes: number; mtimeMs: number }> {
-  let bytes = 0
-  let mtimeMs = 0
-  try {
-    const rootStat = await fs.stat(dir)
-    mtimeMs = rootStat.mtimeMs
-    if (!rootStat.isDirectory()) return { bytes: rootStat.size, mtimeMs }
-  } catch {
-    return { bytes: 0, mtimeMs: 0 }
-  }
+export function maintenanceHistoryPath(cacheDirectory: string): string {
+  return path.join(path.resolve(cacheDirectory), MAINTENANCE_HISTORY_FILE)
+}
 
-  const stack = [dir]
-  while (stack.length > 0) {
-    const current = stack.pop()!
-    let entries
-    try {
-      entries = await fs.readdir(current, { withFileTypes: true })
-    } catch {
-      continue
+export type MaintenanceHistoryEntry = {
+  lastCompactedAt?: number
+  lastPrunedAt?: number
+  lastReclaimedBytes?: number
+  updatedAt: number
+}
+
+export type MaintenanceHistoryPatch = {
+  lastCompactedAt?: number
+  lastPrunedAt?: number
+  lastReclaimedBytes?: number
+}
+
+export type MaintenanceHistoryFile = {
+  version: 1
+  entries: Record<string, MaintenanceHistoryEntry>
+}
+
+const historyReadCache = new Map<string, { stamp: string; data: MaintenanceHistoryFile }>()
+let maintenanceWriteChain: Promise<void> = Promise.resolve()
+
+function emptyMaintenanceHistory(): MaintenanceHistoryFile {
+  return { version: 1, entries: {} }
+}
+
+function finiteOrUndefined(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+async function readMaintenanceHistoryFresh(file: string): Promise<MaintenanceHistoryFile> {
+  try {
+    const raw = await fs.readFile(file, "utf-8")
+    const parsed = JSON.parse(raw)
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.version !== 1 ||
+      !parsed.entries ||
+      typeof parsed.entries !== "object"
+    ) {
+      return emptyMaintenanceHistory()
     }
-    for (const entry of entries) {
-      const full = path.join(current, entry.name)
-      if (entry.isDirectory()) {
-        stack.push(full)
-      } else if (entry.isFile()) {
-        try {
-          const st = await fs.stat(full)
-          bytes += st.size
-          if (st.mtimeMs > mtimeMs) mtimeMs = st.mtimeMs
-        } catch {
-          // ignore concurrent unlink
-        }
+    const entries: Record<string, MaintenanceHistoryEntry> = {}
+    for (const [key, value] of Object.entries(parsed.entries as Record<string, unknown>)) {
+      if (!value || typeof value !== "object") continue
+      const rec = value as Record<string, unknown>
+      entries[path.resolve(key)] = {
+        ...(finiteOrUndefined(rec.lastCompactedAt) !== undefined
+          ? { lastCompactedAt: rec.lastCompactedAt as number }
+          : {}),
+        ...(finiteOrUndefined(rec.lastPrunedAt) !== undefined ? { lastPrunedAt: rec.lastPrunedAt as number } : {}),
+        ...(finiteOrUndefined(rec.lastReclaimedBytes) !== undefined
+          ? { lastReclaimedBytes: Math.max(0, rec.lastReclaimedBytes as number) }
+          : {}),
+        updatedAt: finiteOrUndefined(rec.updatedAt) ?? 0,
       }
     }
+    return { version: 1, entries }
+  } catch {
+    return emptyMaintenanceHistory()
   }
-  return { bytes, mtimeMs }
+}
+
+/**
+ * Reads `vector-db-maintenance.json` from `cacheDirectory` (cached by file stat stamp so unchanged polls never re-parse).
+ */
+export async function readMaintenanceHistory(cacheDirectory: string): Promise<MaintenanceHistoryFile> {
+  const file = maintenanceHistoryPath(cacheDirectory)
+  const stamp = await statStamp(file)
+  if (stamp === "-") {
+    historyReadCache.delete(file)
+    return emptyMaintenanceHistory()
+  }
+  const cached = historyReadCache.get(file)
+  if (cached && cached.stamp === stamp) return cached.data
+  const data = await readMaintenanceHistoryFresh(file)
+  if (historyReadCache.size >= 64) historyReadCache.clear()
+  historyReadCache.set(file, { stamp: await statStamp(file), data })
+  return data
+}
+
+/**
+ * Merges a maintenance timestamp/byte record for `dbPath` into `vector-db-maintenance.json` in `cacheDirectory`.
+ * Serialized per realm on a promise chain and written atomically (tmp+rename), capped at 512 newest `updatedAt` entries.
+ * IO errors are warn-only so maintenance never fails because of history bookkeeping.
+ */
+export async function recordMaintenanceHistory(
+  cacheDirectory: string,
+  dbPath: string,
+  patch: MaintenanceHistoryPatch,
+): Promise<void> {
+  const file = maintenanceHistoryPath(cacheDirectory)
+  const write = async () => {
+    try {
+      const current = await readMaintenanceHistoryFresh(file)
+      const key = path.resolve(dbPath)
+      const prev = current.entries[key] ?? { updatedAt: 0 }
+      const nextEntry: MaintenanceHistoryEntry = { ...prev }
+      const compactedAt = finiteOrUndefined(patch.lastCompactedAt)
+      const prunedAt = finiteOrUndefined(patch.lastPrunedAt)
+      const reclaimed = finiteOrUndefined(patch.lastReclaimedBytes)
+      if (compactedAt !== undefined) nextEntry.lastCompactedAt = compactedAt
+      if (prunedAt !== undefined) nextEntry.lastPrunedAt = prunedAt
+      if (reclaimed !== undefined) nextEntry.lastReclaimedBytes = Math.max(0, reclaimed)
+      nextEntry.updatedAt = Date.now()
+
+      const merged: Record<string, MaintenanceHistoryEntry> = { ...current.entries, [key]: nextEntry }
+      const kept = Object.entries(merged)
+        .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+        .slice(0, MAX_MAINTENANCE_RECORDS)
+      const next: MaintenanceHistoryFile = { version: 1, entries: Object.fromEntries(kept) }
+      await writeAtomicJson(file, next)
+      historyReadCache.set(file, { stamp: await statStamp(file), data: next })
+    } catch (err) {
+      log.warn("failed to record vector DB maintenance history", { file, err })
+    }
+  }
+  const task = maintenanceWriteChain.then(write, write)
+  maintenanceWriteChain = task.then(
+    () => undefined,
+    () => undefined,
+  )
+  return task
+}
+
+function deriveCacheDirectory(resolvedDbPath: string): string {
+  const parent = path.dirname(resolvedDbPath)
+  return path.basename(parent) === "lancedb" ? path.dirname(parent) : parent
+}
+
+function historyInfoFields(history: MaintenanceHistoryFile, dbPath: string | undefined) {
+  if (!dbPath) return {}
+  const rec = history.entries[path.resolve(dbPath)]
+  if (!rec) return {}
+  return {
+    ...(rec.lastCompactedAt !== undefined ? { lastCompactedAt: rec.lastCompactedAt } : {}),
+    ...(rec.lastReclaimedBytes !== undefined ? { lastReclaimedBytes: rec.lastReclaimedBytes } : {}),
+  }
 }
 
 export function collectionsManifestPath(cacheDirectory: string): string {
@@ -359,6 +488,9 @@ async function readLanceMetadataAndCounts(dbPath: string): Promise<{
   complete: boolean
   workspacePath?: string
   chunkCount: number
+  incompleteFiles?: number
+  lastScanError?: string
+  liveTableBytes?: number
 } | null> {
   const lancedb = await loadLanceDB()
   const db = await lancedb.connect(dbPath)
@@ -367,10 +499,12 @@ async function readLanceMetadataAndCounts(dbPath: string): Promise<{
     if (!tables.includes("vector") && !tables.includes("metadata")) return null
 
     const meta: Record<string, string> = {}
+    let metaTable: { stats?: () => Promise<{ totalBytes?: number }> } | undefined
     if (tables.includes("metadata")) {
       try {
-        const metaTable = await db.openTable("metadata")
-        const rows = await metaTable.query().toArray()
+        const opened = await db.openTable("metadata")
+        metaTable = opened as unknown as { stats?: () => Promise<{ totalBytes?: number }> }
+        const rows = await opened.query().toArray()
         for (const row of rows as Array<{ key?: unknown; value?: unknown }>) {
           if (typeof row.key === "string" && row.value !== undefined) {
             meta[row.key] = String(row.value)
@@ -382,14 +516,32 @@ async function readLanceMetadataAndCounts(dbPath: string): Promise<{
     }
 
     let chunkCount = 0
+    let vecTable: { stats?: () => Promise<{ totalBytes?: number }> } | undefined
     if (tables.includes("vector")) {
       try {
-        const vecTable = await db.openTable("vector")
-        chunkCount = await vecTable.countRows()
+        const opened = await db.openTable("vector")
+        vecTable = opened as unknown as { stats?: () => Promise<{ totalBytes?: number }> }
+        chunkCount = await opened.countRows()
       } catch (err) {
         log.warn("failed to count LanceDB vector rows", { dbPath, err })
       }
     }
+
+    const tableBytes = async (table?: {
+      stats?: () => Promise<{ totalBytes?: number }>
+    }): Promise<number | undefined> => {
+      if (!table || typeof table.stats !== "function") return undefined
+      return Promise.resolve()
+        .then(() => table.stats!())
+        .then((stats) => {
+          const total = stats?.totalBytes
+          return typeof total === "number" && Number.isFinite(total) && total >= 0 ? total : undefined
+        })
+        .catch(() => undefined)
+    }
+    const vecBytes = await tableBytes(vecTable)
+    const metaBytes = await tableBytes(metaTable)
+    const liveTableBytes = vecBytes !== undefined && metaBytes !== undefined ? vecBytes + metaBytes : undefined
 
     const provider: EmbedderProvider = isValidProvider(meta.embedding_provider) ? meta.embedding_provider : "openai"
     const modelId = meta.embedding_model_id ?? ""
@@ -397,8 +549,21 @@ async function readLanceMetadataAndCounts(dbPath: string): Promise<{
     const dimension = Number.isFinite(dimRaw) && dimRaw > 0 ? Math.round(dimRaw) : 0
     const complete = meta.indexing_complete === "true"
     const workspacePath = meta.workspace_path?.trim() || undefined
+    const incompleteRaw = Number(meta.incomplete_files ?? "0")
+    const incompleteFiles = Number.isFinite(incompleteRaw) && incompleteRaw > 0 ? Math.floor(incompleteRaw) : undefined
+    const lastScanError = meta.last_scan_error ? meta.last_scan_error : undefined
 
-    return { provider, modelId, dimension, complete, workspacePath, chunkCount }
+    return {
+      provider,
+      modelId,
+      dimension,
+      complete,
+      workspacePath,
+      chunkCount,
+      ...(incompleteFiles !== undefined ? { incompleteFiles } : {}),
+      ...(lastScanError !== undefined ? { lastScanError } : {}),
+      ...(liveTableBytes !== undefined ? { liveTableBytes } : {}),
+    }
   } finally {
     await Promise.resolve(db.close()).catch(() => undefined)
   }
@@ -473,6 +638,7 @@ type CachedDbSnapshot = {
   stamp: string
   meta: Awaited<ReturnType<typeof readLanceMetadataAndCounts>> | null
   sizeInfo: { bytes: number; mtimeMs: number }
+  reclaimableBytes?: number
 }
 
 type CachedCount = {
@@ -480,19 +646,69 @@ type CachedCount = {
   count: number
 }
 
+type CachedHashCount = CachedCount & {
+  dbPath?: string
+}
+
+type CachedVectorFileCount = {
+  stamp: string
+  count: number
+  cachePath?: string
+}
+
 const dbSnapshotCache = new Map<string, CachedDbSnapshot>()
-const fileCountCache = new Map<string, CachedCount>()
+const hashCountCache = new Map<string, CachedHashCount>()
+const vectorFileCountCache = new Map<string, CachedVectorFileCount>()
+const countingVectorFiles = new Map<string, Promise<number>>()
+const dbPathToCachePath = new Map<string, string>()
+const cachePathToDbPath = new Map<string, string>()
 const discoveryInFlight = new Map<string, Promise<VectorDatabaseInfo[]>>()
 
-export function invalidateVectorDatabaseCache(dbPath?: string): void {
-  if (!dbPath) {
+function linkDbCache(dbPath: string, cachePath?: string): void {
+  const db = path.resolve(dbPath)
+  if (!cachePath) return
+  const cp = path.resolve(cachePath)
+  const prevCache = dbPathToCachePath.get(db)
+  if (prevCache && prevCache !== cp) cachePathToDbPath.delete(prevCache)
+  const prevDb = cachePathToDbPath.get(cp)
+  if (prevDb && prevDb !== db) dbPathToCachePath.delete(prevDb)
+  dbPathToCachePath.set(db, cp)
+  cachePathToDbPath.set(cp, db)
+}
+
+export function invalidateVectorDatabaseCache(target?: string): void {
+  if (!target) {
     dbSnapshotCache.clear()
-    fileCountCache.clear()
+    hashCountCache.clear()
+    vectorFileCountCache.clear()
+    dbPathToCachePath.clear()
+    cachePathToDbPath.clear()
     return
   }
-  const resolved = path.resolve(dbPath)
-  dbSnapshotCache.delete(resolved)
-  fileCountCache.delete(resolved)
+  const resolved = path.resolve(target)
+  const keys = new Set<string>([resolved])
+  const linkedCache = dbPathToCachePath.get(resolved)
+  if (linkedCache) keys.add(linkedCache)
+  const linkedDb = cachePathToDbPath.get(resolved)
+  if (linkedDb) keys.add(linkedDb)
+
+  for (const key of keys) {
+    dbSnapshotCache.delete(key)
+    vectorFileCountCache.delete(key)
+    hashCountCache.delete(key)
+  }
+  for (const [key, value] of vectorFileCountCache) {
+    if (value.cachePath && keys.has(value.cachePath)) vectorFileCountCache.delete(key)
+  }
+  for (const [key, value] of hashCountCache) {
+    if (value.dbPath && keys.has(value.dbPath)) hashCountCache.delete(key)
+  }
+  for (const [dbKey, cacheKey] of dbPathToCachePath) {
+    if (keys.has(dbKey) || keys.has(cacheKey)) {
+      dbPathToCachePath.delete(dbKey)
+      cachePathToDbPath.delete(cacheKey)
+    }
+  }
 }
 
 async function statStamp(target: string): Promise<string> {
@@ -515,34 +731,117 @@ async function dbStamp(dbPath: string): Promise<string> {
 async function inspectDbCached(dbPath: string): Promise<{
   meta: Awaited<ReturnType<typeof readLanceMetadataAndCounts>> | null
   sizeInfo: { bytes: number; mtimeMs: number }
+  stamp: string
+  reclaimableBytes?: number
 }> {
   const key = path.resolve(dbPath)
   const stamp = await dbStamp(dbPath)
   const cached = dbSnapshotCache.get(key)
   if (cached && cached.stamp === stamp) {
-    return { meta: cached.meta, sizeInfo: cached.sizeInfo }
+    return {
+      meta: cached.meta,
+      sizeInfo: cached.sizeInfo,
+      stamp: cached.stamp,
+      ...(cached.reclaimableBytes !== undefined ? { reclaimableBytes: cached.reclaimableBytes } : {}),
+    }
   }
   const [meta, sizeInfo] = await Promise.all([
     readLanceMetadataAndCounts(dbPath).catch(() => null),
     getDirectorySize(dbPath),
   ])
-  dbSnapshotCache.set(key, { stamp, meta, sizeInfo })
-  return { meta, sizeInfo }
+  const liveBytes = meta?.liveTableBytes
+  const reclaimableBytes =
+    liveBytes !== undefined && !(liveBytes === 0 && (meta?.chunkCount ?? 0) > 0)
+      ? Math.max(0, sizeInfo.bytes - liveBytes)
+      : undefined
+  dbSnapshotCache.set(key, {
+    stamp,
+    meta,
+    sizeInfo,
+    ...(reclaimableBytes !== undefined ? { reclaimableBytes } : {}),
+  })
+  return {
+    meta,
+    sizeInfo,
+    stamp,
+    ...(reclaimableBytes !== undefined ? { reclaimableBytes } : {}),
+  }
 }
 
-async function countCacheFilesCached(cachePath: string | undefined): Promise<number> {
+async function countHashFilesCached(cachePath: string | undefined, dbPath?: string): Promise<number> {
   if (!cachePath) return 0
   const key = path.resolve(cachePath)
+  if (dbPath) linkDbCache(dbPath, key)
   const stamp = await statStamp(cachePath)
   if (stamp === "-") {
-    fileCountCache.delete(key)
+    hashCountCache.delete(key)
     return 0
   }
-  const cached = fileCountCache.get(key)
+  const cached = hashCountCache.get(key)
   if (cached && cached.stamp === stamp) return cached.count
   const count = await countCacheFiles(cachePath)
-  fileCountCache.set(key, { stamp, count })
+  hashCountCache.set(key, { stamp, count, ...(dbPath ? { dbPath: path.resolve(dbPath) } : {}) })
   return count
+}
+
+async function countDistinctVectorFiles(dbPath: string): Promise<number> {
+  const resolved = canonicalDbPath(dbPath)
+  if (!(await pathExists(path.join(resolved, "vector.lance")))) return 0
+  const lancedb = await loadLanceDB()
+  // Dedicated connection + dedicated table handle pinned via checkoutLatest inside a short lock;
+  // stream OUTSIDE native lock so high-lane search is never blocked by a full filePath scan.
+  const db = await lancedb.connect(resolved, { readConsistencyInterval: 0 })
+  try {
+    const table = await withNativeLock(resolved, "normal", async () => {
+      const opened = await db.openTable("vector")
+      if (typeof opened.checkoutLatest === "function") await opened.checkoutLatest()
+      return opened
+    })
+    const seen = new Set<string>()
+    for await (const batch of table.query().select(["filePath"])) {
+      const rows = batch.toArray() as Array<{ filePath?: unknown }>
+      for (const row of rows) {
+        if (typeof row.filePath === "string" && row.filePath.length > 0) seen.add(row.filePath)
+      }
+    }
+    return seen.size
+  } finally {
+    await Promise.resolve(db.close()).catch(() => undefined)
+  }
+}
+
+async function resolveVectorFileCount(
+  dbPath: string,
+  stamp: string,
+  cachePath: string | undefined,
+  running: boolean,
+  fallbackHashCount: number,
+): Promise<number> {
+  const key = path.resolve(dbPath)
+  linkDbCache(key, cachePath)
+  const cached = vectorFileCountCache.get(key)
+  if (running && cached) return cached.count
+  if (!running && cached && cached.stamp === stamp) return cached.count
+
+  let task = countingVectorFiles.get(key)
+  if (!task) {
+    task = countDistinctVectorFiles(key).finally(() => {
+      if (countingVectorFiles.get(key) === task) countingVectorFiles.delete(key)
+    })
+    countingVectorFiles.set(key, task)
+  }
+  try {
+    const count = await task
+    vectorFileCountCache.set(key, {
+      stamp,
+      count,
+      ...(cachePath ? { cachePath: path.resolve(cachePath) } : {}),
+    })
+    return count
+  } catch (err) {
+    log.warn("failed to count distinct vector filePaths; using hash cache fallback", { dbPath: key, err })
+    return cached?.count ?? fallbackHashCount
+  }
 }
 
 async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -559,17 +858,24 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) 
   return out
 }
 
-export async function discoverVectorDatabases(input: {
+type DiscoveryInput = {
   cacheDirectory: string
   lancedbDirectory: string
   workspacePath: string
   extraKnownPaths?: readonly string[]
-}): Promise<VectorDatabaseInfo[]> {
+  runningUnitPaths?: ReadonlySet<string>
+}
+
+export async function discoverVectorDatabases(input: DiscoveryInput): Promise<VectorDatabaseInfo[]> {
   const extraKey = (input.extraKnownPaths ?? [])
     .map((p) => path.resolve(p))
     .sort()
     .join("\0")
-  const flightKey = `${path.resolve(input.cacheDirectory)}\0${path.resolve(input.lancedbDirectory)}\0${path.resolve(input.workspacePath)}\0${extraKey}`
+  const runningKey = [...(input.runningUnitPaths ?? [])]
+    .map((p) => path.resolve(p))
+    .sort()
+    .join("\0")
+  const flightKey = `${path.resolve(input.cacheDirectory)}\0${path.resolve(input.lancedbDirectory)}\0${path.resolve(input.workspacePath)}\0${extraKey}\0${runningKey}`
   const existing = discoveryInFlight.get(flightKey)
   if (existing) return existing
   const promise = runDiscoverVectorDatabases(input).finally(() => {
@@ -579,13 +885,104 @@ export async function discoverVectorDatabases(input: {
   return promise
 }
 
-async function runDiscoverVectorDatabases(input: {
-  cacheDirectory: string
-  lancedbDirectory: string
-  workspacePath: string
-  extraKnownPaths?: readonly string[]
-}): Promise<VectorDatabaseInfo[]> {
+/**
+ * Expands a virtual collection's constituent `unit`/`physical` rows, recursing into nested virtual rows when present.
+ * Never falls back to root `workspacePath` when `sourceIds` is non-empty. Deduplicates by `dbPath`.
+ */
+export function resolveVirtualUnitMembers(
+  col: VectorDatabaseCollection,
+  units: VectorDatabaseInfo[],
+  visited: Set<string> = new Set(),
+): VectorDatabaseInfo[] {
+  return expandVirtual(col, units, visited).members
+}
+
+function expandVirtual(
+  col: VectorDatabaseCollection,
+  units: VectorDatabaseInfo[],
+  visited: Set<string>,
+): { members: VectorDatabaseInfo[]; complete: boolean } {
+  if (visited.has(col.id)) return { members: [], complete: false }
+  visited.add(col.id)
+  const members = new Map<string, VectorDatabaseInfo>()
+  const add = (u: VectorDatabaseInfo) => {
+    const key = u.dbPath ? path.resolve(u.dbPath) : u.id
+    if (!members.has(key)) members.set(key, u)
+  }
+
+  if (col.sourceIds && col.sourceIds.length > 0) {
+    let allFound = true
+    for (const srcId of [...new Set(col.sourceIds)]) {
+      const matches = units.filter((u) =>
+        srcId.startsWith("unit:") ? u.kind === "unit" && u.id === srcId : u.id === srcId,
+      )
+      if (matches.length === 0) {
+        allFound = false
+        continue
+      }
+      for (const u of matches) {
+        if (u.kind === "virtual") {
+          const subCol: VectorDatabaseCollection = {
+            id: u.id,
+            name: u.name,
+            workspacePath: u.workspacePath,
+            kind: "virtual",
+            includePaths: u.includePaths ?? [],
+            ...(u.sourceIds ? { sourceIds: u.sourceIds } : {}),
+            provider: u.provider,
+            modelId: u.modelId,
+            dimension: u.dimension,
+            createdAt: u.updatedAt,
+            updatedAt: u.updatedAt,
+          }
+          const sub = expandVirtual(subCol, units, visited)
+          if (!sub.complete || sub.members.length === 0) allFound = false
+          for (const m of sub.members) add(m)
+        } else {
+          add(u)
+        }
+      }
+    }
+    visited.delete(col.id)
+    const list = [...members.values()]
+    return {
+      members: list,
+      complete: list.length > 0 && allFound && list.every((m) => m.complete),
+    }
+  }
+
+  const unitDirs =
+    col.includePaths.length === 0
+      ? [path.resolve(col.workspacePath)]
+      : col.includePaths.map((sub) => path.resolve(col.workspacePath, sub))
+  let allFound = unitDirs.length > 0
+  for (const uDir of unitDirs) {
+    const unit = units.find(
+      (u) =>
+        u.kind === "unit" &&
+        path.resolve(u.workspacePath) === uDir &&
+        u.provider === col.provider &&
+        u.modelId === col.modelId &&
+        u.dimension === col.dimension,
+    )
+    if (!unit) {
+      allFound = false
+      continue
+    }
+    add(unit)
+  }
+  visited.delete(col.id)
+  const list = [...members.values()]
+  return {
+    members: list,
+    complete: list.length > 0 && allFound && list.every((m) => m.complete),
+  }
+}
+
+async function runDiscoverVectorDatabases(input: DiscoveryInput): Promise<VectorDatabaseInfo[]> {
   const { cacheDirectory, lancedbDirectory, workspacePath } = input
+  const runningPaths = new Set([...(input.runningUnitPaths ?? [])].map((p) => path.resolve(p)))
+  const history = await readMaintenanceHistory(cacheDirectory)
   const collections = await readCollections(cacheDirectory)
   const physicalByDbName = new Map<string, VectorDatabaseCollection>()
   const extraPaths: string[] = [...(input.extraKnownPaths ?? [])]
@@ -601,7 +998,6 @@ async function runDiscoverVectorDatabases(input: {
 
   const hashLookup = await buildKnownDirectoryLookup(workspacePath, extraPaths)
   const results: VectorDatabaseInfo[] = []
-  const unitsByKey = new Map<string, VectorDatabaseInfo>()
 
   let dirEntries: Array<{ name: string; isDirectory: () => boolean }> = []
   try {
@@ -621,7 +1017,7 @@ async function runDiscoverVectorDatabases(input: {
     ])
     if (!hasVec && !hasMeta) return null
 
-    const { meta, sizeInfo } = await inspectDbCached(dbPath)
+    const { meta, sizeInfo, stamp, reclaimableBytes } = await inspectDbCached(dbPath)
     const provider: EmbedderProvider = meta?.provider ?? "openai"
     const modelId = meta?.modelId ?? ""
     const dimension = meta?.dimension ?? 0
@@ -631,7 +1027,16 @@ async function runDiscoverVectorDatabases(input: {
     if (physicalCol) {
       const cachePath = path.join(cacheDirectory, `merged-cache-${physicalCol.id}.json`)
       const hasCache = await pathExists(cachePath)
-      const fileCount = hasCache ? await countCacheFilesCached(cachePath) : 0
+      const hashCacheCount = hasCache ? await countHashFilesCached(cachePath, dbPath) : undefined
+      const running =
+        runningPaths.has(path.resolve(physicalCol.workspacePath)) || runningPaths.has(path.resolve(dbPath))
+      const fileCount = await resolveVectorFileCount(
+        dbPath,
+        stamp,
+        hasCache ? cachePath : undefined,
+        running,
+        hashCacheCount ?? 0,
+      )
       const inWorkspace = path.resolve(physicalCol.workspacePath) === path.resolve(workspacePath)
       return {
         info: {
@@ -655,6 +1060,11 @@ async function runDiscoverVectorDatabases(input: {
           watcherMode: physicalCol.watcherMode,
           sourceIds: physicalCol.sourceIds,
           inWorkspace,
+          ...(hashCacheCount !== undefined ? { hashCacheCount } : {}),
+          ...(reclaimableBytes !== undefined ? { reclaimableBytes } : {}),
+          ...(meta?.incompleteFiles !== undefined ? { incompleteFiles: meta.incompleteFiles } : {}),
+          ...(meta?.lastScanError !== undefined ? { lastScanError: meta.lastScanError } : {}),
+          ...historyInfoFields(history, dbPath),
         } satisfies VectorDatabaseInfo,
       }
     }
@@ -676,7 +1086,22 @@ async function runDiscoverVectorDatabases(input: {
         : legacyCachePath && (await pathExists(legacyCachePath))
           ? legacyCachePath
           : undefined
-    const fileCount = await countCacheFilesCached(cachePath)
+    // hashCacheCount is strictly from the profile-matched cache JSON (never legacy unprofiled fallback).
+    const hashCacheCount =
+      candidateCachePath && (await pathExists(candidateCachePath))
+        ? await countHashFilesCached(candidateCachePath, dbPath)
+        : undefined
+    const fallbackHashCount = hashCacheCount ?? (await countHashFilesCached(cachePath, dbPath))
+    const running =
+      (resolvedUnitDir ? runningPaths.has(path.resolve(resolvedUnitDir)) : false) ||
+      runningPaths.has(path.resolve(dbPath))
+    const fileCount = await resolveVectorFileCount(
+      dbPath,
+      stamp,
+      candidateCachePath ?? cachePath,
+      running,
+      fallbackHashCount,
+    )
 
     const displayName = resolvedUnitDir
       ? rel.inWorkspace
@@ -705,12 +1130,13 @@ async function runDiscoverVectorDatabases(input: {
       diskBytes: sizeInfo.bytes,
       updatedAt: sizeInfo.mtimeMs,
       inWorkspace: rel.inWorkspace,
+      ...(hashCacheCount !== undefined ? { hashCacheCount } : {}),
+      ...(reclaimableBytes !== undefined ? { reclaimableBytes } : {}),
+      ...(meta?.incompleteFiles !== undefined ? { incompleteFiles: meta.incompleteFiles } : {}),
+      ...(meta?.lastScanError !== undefined ? { lastScanError: meta.lastScanError } : {}),
+      ...historyInfoFields(history, dbPath),
     }
-    return {
-      info,
-      unitKey:
-        resolvedUnitDir && profile ? `${path.resolve(resolvedUnitDir)}\0${getEmbeddingProfileKey(profile)}` : undefined,
-    }
+    return { info }
   })
 
   const liveDbPaths = new Set<string>()
@@ -718,19 +1144,20 @@ async function runDiscoverVectorDatabases(input: {
     if (!item) continue
     if (item.info.dbPath) liveDbPaths.add(path.resolve(item.info.dbPath))
     results.push(item.info)
-    if (item.unitKey) unitsByKey.set(item.unitKey, item.info)
   }
   const resolvedRoot = path.resolve(lancedbDirectory)
   for (const cachedKey of dbSnapshotCache.keys()) {
     if (path.dirname(cachedKey) === resolvedRoot && !liveDbPaths.has(cachedKey)) {
-      dbSnapshotCache.delete(cachedKey)
+      invalidateVectorDatabaseCache(cachedKey)
     }
   }
 
+  const virtualCols: VectorDatabaseCollection[] = []
   for (const col of collections) {
     if (col.kind === "physical") {
       // If a physical collection's on-disk directory was deleted externally, still surface it cleanly.
       if (!results.some((r) => r.id === col.id)) {
+        const missingDbPath = col.dbName ? resolveContainedDbPath(lancedbDirectory, col.dbName) : undefined
         results.push({
           id: col.id,
           name: col.name,
@@ -739,7 +1166,7 @@ async function runDiscoverVectorDatabases(input: {
           includePaths: col.includePaths,
           isWholeWorkspace: col.includePaths.length === 0,
           dbName: col.dbName,
-          dbPath: col.dbName ? resolveContainedDbPath(lancedbDirectory, col.dbName) : undefined,
+          dbPath: missingDbPath,
           provider: col.provider,
           modelId: col.modelId,
           dimension: col.dimension,
@@ -755,36 +1182,44 @@ async function runDiscoverVectorDatabases(input: {
       }
       continue
     }
+    virtualCols.push(col)
+  }
 
-    // Virtual collection: aggregate metrics from constituent unit stores (zero duplicate disk space).
-    const profileKey = getEmbeddingProfileKey({
-      provider: col.provider,
-      modelId: col.modelId,
-      dimension: col.dimension,
-    })
-    const unitDirs =
-      col.includePaths.length === 0
-        ? [path.resolve(col.workspacePath)]
-        : col.includePaths.map((sub) => path.resolve(col.workspacePath, sub))
+  // Virtual collection: aggregate metrics from expanded sourceIds members (or legacy includePaths fallback).
+  const virtualIds = new Set(virtualCols.map((c) => c.id))
+  const pendingVirtual = [...virtualCols]
+  const buildVirtual = (col: VectorDatabaseCollection) => {
+    const { members, complete } = expandVirtual(col, results, new Set())
     let chunkCount = 0
     let fileCount = 0
     let diskBytes = 0
-    let allComplete = unitDirs.length > 0
     let latestUpdate = col.updatedAt
-    for (const uDir of unitDirs) {
-      const unit = unitsByKey.get(`${uDir}\0${profileKey}`)
-      if (!unit) {
-        allComplete = false
-        continue
+    let reclaimableSum = 0
+    let hasReclaimable = false
+    let incompleteSum = 0
+    let reclaimedSum = 0
+    let hasReclaimed = false
+    let lastCompactedAt: number | undefined
+    for (const m of members) {
+      chunkCount += m.chunkCount
+      fileCount += m.fileCount
+      diskBytes += m.diskBytes
+      if (m.reclaimableBytes !== undefined) {
+        reclaimableSum += m.reclaimableBytes
+        hasReclaimable = true
       }
-      chunkCount += unit.chunkCount
-      fileCount += unit.fileCount
-      diskBytes += unit.diskBytes
-      if (!unit.complete) allComplete = false
-      if (unit.updatedAt > latestUpdate) latestUpdate = unit.updatedAt
+      if (m.incompleteFiles !== undefined) incompleteSum += m.incompleteFiles
+      if (m.lastReclaimedBytes !== undefined) {
+        reclaimedSum += m.lastReclaimedBytes
+        hasReclaimed = true
+      }
+      if (m.lastCompactedAt !== undefined) {
+        lastCompactedAt =
+          lastCompactedAt === undefined ? m.lastCompactedAt : Math.max(lastCompactedAt, m.lastCompactedAt)
+      }
+      if (m.updatedAt > latestUpdate) latestUpdate = m.updatedAt
     }
-
-    results.push({
+    return {
       id: col.id,
       name: col.name,
       kind: "virtual",
@@ -794,7 +1229,7 @@ async function runDiscoverVectorDatabases(input: {
       provider: col.provider,
       modelId: col.modelId,
       dimension: col.dimension,
-      complete: allComplete,
+      complete,
       chunkCount,
       fileCount,
       diskBytes,
@@ -802,7 +1237,27 @@ async function runDiscoverVectorDatabases(input: {
       watcherMode: col.watcherMode,
       sourceIds: col.sourceIds,
       inWorkspace: path.resolve(col.workspacePath) === path.resolve(workspacePath),
-    })
+      constituentIds: members.map((m) => m.id),
+      ...(hasReclaimable ? { reclaimableBytes: reclaimableSum } : {}),
+      ...(incompleteSum > 0 ? { incompleteFiles: incompleteSum } : {}),
+      ...(hasReclaimed ? { lastReclaimedBytes: reclaimedSum } : {}),
+      ...(lastCompactedAt !== undefined ? { lastCompactedAt } : {}),
+    } satisfies VectorDatabaseInfo
+  }
+
+  for (let pass = 0; pass <= virtualCols.length && pendingVirtual.length > 0; pass += 1) {
+    for (let i = pendingVirtual.length - 1; i >= 0; i -= 1) {
+      const col = pendingVirtual[i]!
+      const dependsOnPendingVirtual = (col.sourceIds ?? []).some(
+        (id) => virtualIds.has(id) && pendingVirtual.some((p) => p.id === id),
+      )
+      if (dependsOnPendingVirtual) continue
+      results.push(buildVirtual(col))
+      pendingVirtual.splice(i, 1)
+    }
+  }
+  for (const col of pendingVirtual.splice(0)) {
+    results.push(buildVirtual(col))
   }
 
   return results.sort((a, b) => {
@@ -818,26 +1273,40 @@ async function runDiscoverVectorDatabases(input: {
 export async function compactVectorDatabase(
   dbPath: string,
   retentionMs = LANCEDB_CLEANUP_RETENTION_MS,
+  cacheDirectory?: string,
 ): Promise<CompactDatabaseResult> {
-  const before = (await getDirectorySize(dbPath)).bytes
-  if (!(await pathExists(dbPath))) {
+  const resolvedDb = path.resolve(dbPath)
+  const before = (await getDirectorySize(resolvedDb)).bytes
+  if (!(await pathExists(resolvedDb))) {
     return { beforeBytes: 0, afterBytes: 0, reclaimedBytes: 0 }
   }
   const lancedb = await loadLanceDB()
-  const db = await lancedb.connect(dbPath)
-  try {
-    const tables = await db.tableNames()
-    const cutoff = new Date(Date.now() - Math.max(0, retentionMs))
-    for (const tableName of ["vector", "metadata"]) {
-      if (!tables.includes(tableName)) continue
-      const table = await db.openTable(tableName)
-      await table.optimize({ cleanupOlderThan: cutoff, deleteUnverified: false })
+  // Raw LanceDB calls only inside withNativeLock (never LancedBVectorStore methods -> no nested native).
+  await withNativeLock(resolvedDb, "normal", async () => {
+    const db = await lancedb.connect(resolvedDb)
+    try {
+      const tables = await db.tableNames()
+      const cutoff = new Date(Date.now() - Math.max(0, retentionMs))
+      const openTables: Array<{ optimize: (opts: unknown) => Promise<unknown> }> = []
+      for (const tableName of ["vector", "metadata"]) {
+        if (!tables.includes(tableName)) continue
+        const table = await db.openTable(tableName)
+        if (typeof table.checkoutLatest === "function") await table.checkoutLatest()
+        openTables.push(table)
+      }
+      for (const table of openTables) {
+        await table.optimize({ cleanupOlderThan: cutoff, deleteUnverified: false })
+      }
+    } finally {
+      await Promise.resolve(db.close()).catch(() => undefined)
     }
-  } finally {
-    await Promise.resolve(db.close()).catch(() => undefined)
-  }
-  const after = (await getDirectorySize(dbPath)).bytes
-  invalidateVectorDatabaseCache(dbPath)
+  })
+  const after = (await getDirectorySize(resolvedDb)).bytes
+  invalidateVectorDatabaseCache(resolvedDb)
+  await recordMaintenanceHistory(cacheDirectory ?? deriveCacheDirectory(resolvedDb), resolvedDb, {
+    lastCompactedAt: Date.now(),
+    lastReclaimedBytes: Math.max(0, before - after),
+  })
   return {
     beforeBytes: before,
     afterBytes: after,
@@ -851,25 +1320,56 @@ export async function pruneVectorDatabase(input: {
   unitDir: string
   ancestorRoot?: string
   retentionMs?: number
+  cacheDirectory?: string
 }): Promise<PruneDatabaseResult> {
-  const { dbPath, cachePath, unitDir, ancestorRoot, retentionMs = LANCEDB_CLEANUP_RETENTION_MS } = input
-  const before = (await getDirectorySize(dbPath)).bytes
-  if (!(await pathExists(dbPath))) {
+  const { cachePath, unitDir, ancestorRoot, retentionMs = LANCEDB_CLEANUP_RETENTION_MS } = input
+  const resolvedDb = path.resolve(input.dbPath)
+  const before = (await getDirectorySize(resolvedDb)).bytes
+  if (!(await pathExists(resolvedDb))) {
     return { removedFiles: 0, removedChunks: 0, beforeBytes: 0, afterBytes: 0, reclaimedBytes: 0 }
   }
 
-  const ignore = await loadIgnore(unitDir, ancestorRoot)
   const lancedb = await loadLanceDB()
-  const db = await lancedb.connect(dbPath)
-  const statLimiter = pLimit(STAT_CONCURRENCY)
+  const db = await lancedb.connect(resolvedDb)
   let removedFiles = 0
   let removedChunks = 0
+  let cache: Record<string, unknown> | undefined
+  let dirty = false
+  const flushCache = async () => {
+    if (!cache || !cachePath || !dirty) return
+    try {
+      await writeAtomicJson(cachePath, cache)
+      dirty = false
+      invalidateVectorDatabaseCache(cachePath)
+    } catch (err) {
+      log.warn("failed to persist hash cache after vector prune", { cachePath, err })
+    }
+  }
 
   try {
-    const tables = await db.tableNames()
-    if (tables.includes("vector")) {
-      const table = await db.openTable("vector")
-      const totalBefore = await table.countRows()
+    const openedTables = await withNativeLock(resolvedDb, "normal", async () => {
+      const tables = await db.tableNames()
+      const table: any = tables.includes("vector") ? await db.openTable("vector") : undefined
+      const metaTable: any = tables.includes("metadata") ? await db.openTable("metadata") : undefined
+      if (table && typeof table.checkoutLatest === "function") await table.checkoutLatest()
+      if (metaTable && typeof metaTable.checkoutLatest === "function") await metaTable.checkoutLatest()
+      return { table, metaTable }
+    })
+    const table = openedTables.table
+    const metaTable = openedTables.metaTable
+    if (table) {
+      if (cachePath && (await pathExists(cachePath))) {
+        try {
+          const parsed = JSON.parse(await fs.readFile(cachePath, "utf-8"))
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            cache = parsed as Record<string, unknown>
+          }
+        } catch (err) {
+          log.warn("failed to read hash cache JSON before prune", { cachePath, err })
+        }
+      }
+
+      const totalBefore = await withNativeLock<number>(resolvedDb, "normal", () => table.countRows().then(Number))
       const fileSet = new Set<string>()
       for await (const batch of table.query().select(["filePath"])) {
         const rows = batch.toArray() as Array<{ filePath?: unknown }>
@@ -880,79 +1380,236 @@ export async function pruneVectorDatabase(input: {
         }
       }
 
-      const stalePaths: string[] = []
-      await Promise.all(
-        [...fileSet].map((relRaw) =>
-          statLimiter(async () => {
-            const posixRel = toPosix(relRaw).replace(/^\.\//, "")
-            if (FileIgnore.match(posixRel) || ignore.ignores(posixRel)) {
-              stalePaths.push(relRaw)
-              return
-            }
-            const absPath = path.resolve(unitDir, posixRel)
-            const exists = await pathExists(absPath)
-            if (!exists) {
-              stalePaths.push(relRaw)
-            }
-          }),
-        ),
-      )
-
-      removedFiles = stalePaths.length
+      // FS stat + ignore checks run outside any native lock.
+      const stalePaths = await findStaleVectorPaths(fileSet, { unitDir, ancestorRoot })
       for (let i = 0; i < stalePaths.length; i += DELETE_PATH_CHUNK_SIZE) {
         const chunk = stalePaths.slice(i, i + DELETE_PATH_CHUNK_SIZE)
         const escaped = chunk.map((fp) => `'${escapeSql(fp)}'`).join(", ")
-        await table.delete(`\`filePath\` IN (${escaped})`)
-      }
-
-      const totalAfter = await table.countRows()
-      removedChunks = Math.max(0, totalBefore - totalAfter)
-
-      const cutoff = new Date(Date.now() - Math.max(0, retentionMs))
-      await table.optimize({ cleanupOlderThan: cutoff, deleteUnverified: false })
-      if (tables.includes("metadata")) {
-        const metaTable = await db.openTable("metadata")
-        await metaTable.optimize({ cleanupOlderThan: cutoff, deleteUnverified: false })
-      }
-
-      if (cachePath && (await pathExists(cachePath))) {
-        try {
-          const raw = await fs.readFile(cachePath, "utf-8")
-          const cache = JSON.parse(raw) as Record<string, string>
-          let changed = false
-          await Promise.all(
-            Object.keys(cache).map((key) =>
-              statLimiter(async () => {
-                const rel = toPosix(path.relative(unitDir, key))
-                const outside = rel.startsWith("../") || path.isAbsolute(rel)
-                if (outside || FileIgnore.match(rel) || ignore.ignores(rel) || !(await pathExists(key))) {
-                  delete cache[key]
-                  changed = true
-                }
-              }),
-            ),
-          )
-          if (changed) {
-            await writeAtomicJson(cachePath, cache)
+        // Rows deleted first; cache keys removed and persisted only after delete succeeds.
+        await withNativeLock(resolvedDb, "normal", () => table.delete(`\`filePath\` IN (${escaped})`))
+        removedFiles += chunk.length
+        if (cache) {
+          for (const rel of chunk) {
+            delete cache[path.resolve(unitDir, rel)]
           }
-        } catch (err) {
-          log.warn("failed to prune hash cache JSON", { cachePath, err })
+          dirty = true
+          await flushCache()
         }
       }
+
+      // Also clean cache-only stale entries (missing/ignored/outside unit files without vector rows).
+      if (cache) {
+        const staleKeys = await findStaleCacheKeys(cache, { unitDir, ancestorRoot })
+        if (staleKeys.length > 0) {
+          for (const key of staleKeys) delete cache[key]
+          dirty = true
+        }
+        await flushCache()
+      }
+
+      const cutoff = new Date(Date.now() - Math.max(0, retentionMs))
+      const totalAfter = await withNativeLock<number>(resolvedDb, "normal", () => table.countRows().then(Number))
+      removedChunks = Math.max(0, totalBefore - totalAfter)
+      await withNativeLock(resolvedDb, "low", async () => {
+        await table.optimize({ cleanupOlderThan: cutoff, deleteUnverified: false })
+        if (metaTable) await metaTable.optimize({ cleanupOlderThan: cutoff, deleteUnverified: false })
+      })
+      invalidateVectorDatabaseCache(resolvedDb)
+      if (cachePath) invalidateVectorDatabaseCache(cachePath)
     }
   } finally {
+    await flushCache()
     await Promise.resolve(db.close()).catch(() => undefined)
   }
 
-  const after = (await getDirectorySize(dbPath)).bytes
-  invalidateVectorDatabaseCache(dbPath)
+  const after = (await getDirectorySize(resolvedDb)).bytes
+  const reclaimedBytes = Math.max(0, before - after)
+  const historyDir =
+    input.cacheDirectory ?? (cachePath ? path.dirname(path.resolve(cachePath)) : deriveCacheDirectory(resolvedDb))
+  await recordMaintenanceHistory(historyDir, resolvedDb, {
+    lastPrunedAt: Date.now(),
+    lastReclaimedBytes: reclaimedBytes,
+  })
+  invalidateVectorDatabaseCache(resolvedDb)
   if (cachePath) invalidateVectorDatabaseCache(cachePath)
   return {
     removedFiles,
     removedChunks,
     beforeBytes: before,
     afterBytes: after,
-    reclaimedBytes: Math.max(0, before - after),
+    reclaimedBytes,
+  }
+}
+
+/**
+ * Non-live on-disk maintenance used by the worker when no live manager owns `dbPath` in this realm.
+ * Prechecks `vector.lance` and `metadata.lance` so it NEVER creates directories or tables.
+ * Never calls open(), initialize(), mkdir, markIndexing* methods, or dropTable; never touches `indexing_complete`.
+ */
+export async function maintainOfflineVectorDatabase(input: {
+  dbPath: string
+  unitDir: string
+  ancestorRoot?: string
+  cachePath?: string
+  prune: boolean
+  compact: boolean
+  retentionMs?: number
+  isCancelled?: () => boolean
+}): Promise<MaintainTablesResult> {
+  const resolvedDb = path.resolve(input.dbPath)
+  if (
+    !(await pathExists(resolvedDb)) ||
+    !(await pathExists(path.join(resolvedDb, "vector.lance"))) ||
+    !(await pathExists(path.join(resolvedDb, "metadata.lance")))
+  ) {
+    return {
+      removedFiles: 0,
+      removedChunks: 0,
+      beforeBytes: 0,
+      afterBytes: 0,
+      reclaimedBytes: 0,
+      skipped: "not_indexed",
+    }
+  }
+
+  const beforeBytes = (await getDirectorySize(resolvedDb)).bytes
+  const lancedb = await loadLanceDB()
+  const db = await lancedb.connect(resolvedDb, { readConsistencyInterval: 0 })
+  let removedFiles = 0
+  let removedChunks = 0
+  let cancelled = input.isCancelled?.() === true
+  const unitDir = path.resolve(input.unitDir)
+  const cachePath = input.cachePath
+  let workingCache: Record<string, unknown> | undefined
+  let dirty = false
+  let cacheLoaded = false
+  if (cachePath && (await pathExists(cachePath))) {
+    try {
+      const parsed = JSON.parse(await fs.readFile(cachePath, "utf-8"))
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        workingCache = parsed as Record<string, unknown>
+        cacheLoaded = true
+      }
+    } catch (err) {
+      log.warn("failed to read offline hash cache before maintenance", { cachePath, err })
+    }
+  }
+  const persistCache = async () => {
+    if (!cacheLoaded || !workingCache || !cachePath || !dirty) return
+    try {
+      await writeAtomicJson(cachePath, workingCache)
+      dirty = false
+      invalidateVectorDatabaseCache(cachePath)
+    } catch (err) {
+      log.warn("failed to persist offline hash cache after vector prune", { cachePath, err })
+    }
+  }
+
+  try {
+    const { vectorTable, metaTable } = await withNativeLock(resolvedDb, "normal", async () => {
+      const tables = await db.tableNames()
+      const vectorTable = tables.includes("vector") ? await db.openTable("vector") : undefined
+      const metaTable = tables.includes("metadata") ? await db.openTable("metadata") : undefined
+      if (vectorTable && typeof vectorTable.checkoutLatest === "function") await vectorTable.checkoutLatest()
+      if (metaTable && typeof metaTable.checkoutLatest === "function") await metaTable.checkoutLatest()
+      return { vectorTable, metaTable }
+    })
+
+    if (input.prune && vectorTable && !cancelled) {
+      const fileSet = new Set<string>()
+      // Stream pinned snapshot OUTSIDE native lock.
+      for await (const batch of vectorTable.query().select(["filePath"])) {
+        const rows = batch.toArray() as Array<{ filePath?: unknown }>
+        for (const row of rows) {
+          if (typeof row.filePath === "string" && row.filePath.length > 0) fileSet.add(row.filePath)
+        }
+      }
+      const stalePaths = await findStaleVectorPaths(fileSet, {
+        unitDir,
+        ancestorRoot: input.ancestorRoot,
+      })
+      const totalBefore = await withNativeLock<number>(resolvedDb, "normal", async () =>
+        Number(await vectorTable.countRows()),
+      )
+      for (let i = 0; i < stalePaths.length; i += DELETE_PATH_CHUNK_SIZE) {
+        if (input.isCancelled?.()) {
+          cancelled = true
+          break
+        }
+        const chunk = stalePaths.slice(i, i + DELETE_PATH_CHUNK_SIZE)
+        const escaped = chunk.map((fp) => `'${escapeSql(fp)}'`).join(", ")
+        // Rows deleted first inside lock; cache keys removed & atomically persisted ONLY AFTER delete succeeds.
+        // On cancel we break before the next chunk, so every already-deleted chunk is already persisted.
+        await withNativeLock(resolvedDb, "normal", () => vectorTable.delete(`\`filePath\` IN (${escaped})`))
+        removedFiles += chunk.length
+        if (workingCache && cacheLoaded && cachePath) {
+          for (const rel of chunk) {
+            delete workingCache[path.resolve(unitDir, rel)]
+          }
+          dirty = true
+          await persistCache()
+        }
+      }
+      const totalAfter = await withNativeLock<number>(resolvedDb, "normal", async () =>
+        Number(await vectorTable.countRows()),
+      )
+      removedChunks = Math.max(0, totalBefore - totalAfter)
+
+      // Non-cancelled tail: also clean cache-only stale keys (files with no vector rows).
+      if (!cancelled && !input.isCancelled?.() && workingCache && cacheLoaded && cachePath) {
+        const staleKeys = await findStaleCacheKeys(workingCache, {
+          unitDir,
+          ancestorRoot: input.ancestorRoot,
+        })
+        if (staleKeys.length > 0) {
+          for (const key of staleKeys) delete workingCache[key]
+          dirty = true
+        }
+        await persistCache()
+      }
+      if (input.isCancelled?.()) cancelled = true
+      invalidateVectorDatabaseCache(resolvedDb)
+    }
+
+    if (input.compact && !cancelled && !input.isCancelled?.()) {
+      const cutoff = new Date(Date.now() - Math.max(0, input.retentionMs ?? LANCEDB_CLEANUP_RETENTION_MS))
+      if (vectorTable) {
+        await withNativeLock(resolvedDb, "low", () =>
+          vectorTable.optimize({
+            cleanupOlderThan: cutoff,
+            deleteUnverified: false,
+          }),
+        )
+      }
+      if (metaTable && !input.isCancelled?.()) {
+        await withNativeLock(resolvedDb, "low", () =>
+          metaTable.optimize({
+            cleanupOlderThan: cutoff,
+            deleteUnverified: false,
+          }),
+        )
+      } else if (input.isCancelled?.()) {
+        cancelled = true
+      }
+      invalidateVectorDatabaseCache(resolvedDb)
+    }
+    if (input.isCancelled?.()) cancelled = true
+  } finally {
+    // Never lose cache cleanup for chunks whose vector rows were already deleted, even on throw/cancel.
+    await persistCache()
+    invalidateVectorDatabaseCache(resolvedDb)
+    if (cachePath) invalidateVectorDatabaseCache(cachePath)
+    await Promise.resolve(db.close()).catch(() => undefined)
+  }
+
+  const afterBytes = (await getDirectorySize(resolvedDb)).bytes
+  return {
+    removedFiles,
+    removedChunks,
+    beforeBytes,
+    afterBytes,
+    reclaimedBytes: Math.max(0, beforeBytes - afterBytes),
+    ...(cancelled ? { skipped: "cancelled" as const } : {}),
   }
 }
 
@@ -990,6 +1647,11 @@ export async function extractSubfolderDatabase(input: {
   skipIfEmpty?: boolean
   /** Optional root directory for `ignore` ancestor checks (defaults to `workspacePath`). */
   ancestorRoot?: string
+  /** Sync predicate returning true when a live unit manages `targetUnitDir` (guards TOCTOU target replacement). */
+  isTargetInUse?: (
+    targetUnitDir: string,
+    profile?: { provider?: string; modelId?: string; dimension?: number },
+  ) => boolean
 }): Promise<ExtractSubfolderResult> {
   const {
     sourceDbPath,
@@ -1170,14 +1832,6 @@ export async function extractSubfolderDatabase(input: {
     }
   }
 
-  // Atomically replace targetDbPath with the fully written staging directory.
-  if (await pathExists(targetDbPath)) {
-    await fs.rm(targetDbPath, { recursive: true, force: true })
-  }
-  await fs.rename(stagingDbPath, targetDbPath)
-  invalidateVectorDatabaseCache(targetDbPath)
-  invalidateVectorDatabaseCache(targetCachePath)
-
   // Extract matching file hashes into the unit store's cache file so incremental scans skip unchanged files.
   const extractedCache: Record<string, string> = {}
   let hadSourceCache = false
@@ -1210,7 +1864,65 @@ export async function extractSubfolderDatabase(input: {
     }
   }
 
-  await writeAtomicJson(targetCachePath, extractedCache)
+  // Replace targetDbPath via backup rename -> staging rename -> target cache write.
+  // Keep the .old-slice backup until BOTH the target DB and target cache JSON are in place; on any failure
+  // roll back the target DB so a new complete DB can never be paired with a stale/missing cache JSON.
+  // Serialized on targetDbPath's native lane (only filesystem/sync callbacks inside -> never nested native).
+  await withNativeLock(canonicalDbPath(targetDbPath), "normal", async () => {
+    const backupDbPath = path.join(
+      targetLancedbDirectory,
+      `.old-slice-${targetDbName}-${process.pid}-${randomUUID()}.tmp`,
+    )
+    let backedUp = false
+    let swapped = false
+    try {
+      if (input.isTargetInUse?.(unitDir, profile)) {
+        throw new AutoSliceTargetInUseError(targetDbPath)
+      }
+      if (await pathExists(targetDbPath)) {
+        await fs.rename(targetDbPath, backupDbPath)
+        backedUp = true
+      }
+      await fs.rename(stagingDbPath, targetDbPath)
+      swapped = true
+      await writeAtomicJson(targetCachePath, extractedCache)
+    } catch (err) {
+      await fs.rm(stagingDbPath, { recursive: true, force: true }).catch(() => undefined)
+      if (backedUp) {
+        try {
+          if (swapped) await fs.rm(targetDbPath, { recursive: true, force: true })
+          await fs.rename(backupDbPath, targetDbPath)
+          backedUp = false
+        } catch (restoreErr) {
+          log.error("failed to restore previous slice target after swap/cache failure; backup preserved", {
+            targetDbPath,
+            backupDbPath,
+            restoreErr,
+          })
+          throw new Error(
+            `Auto-slice failed (${err instanceof Error ? err.message : String(err)}) and restoring previous target failed; previous DB preserved at ${backupDbPath}: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+            { cause: err },
+          )
+        }
+      } else if (swapped) {
+        await fs.rm(targetDbPath, { recursive: true, force: true }).catch((rmErr) => {
+          log.warn("failed to remove newly sliced target after cache write failure", { targetDbPath, rmErr })
+        })
+      }
+      invalidateVectorDatabaseCache(targetDbPath)
+      invalidateVectorDatabaseCache(targetCachePath)
+      throw err
+    }
+
+    // Only delete backup after confirmed target DB + target cache success.
+    if (backedUp) {
+      await fs.rm(backupDbPath, { recursive: true, force: true }).catch((err) => {
+        log.warn("failed to remove previous slice target backup", { backupDbPath, err })
+      })
+    }
+    invalidateVectorDatabaseCache(targetDbPath)
+    invalidateVectorDatabaseCache(targetCachePath)
+  })
 
   const diskBytes = (await getDirectorySize(targetDbPath)).bytes
   return {
@@ -1263,6 +1975,10 @@ export async function tryAutoSliceSubfolderDatabase(input: {
   lancedbDirectory: string
   profile: EmbeddingProfile
   fileExtensions?: readonly string[]
+  isTargetInUse?: (
+    targetUnitDir: string,
+    profile?: { provider?: string; modelId?: string; dimension?: number },
+  ) => boolean
 }): Promise<AutoSliceSubfolderResult> {
   const normalizedSub = normalizeIncludePaths([input.subfolder])?.[0]
   if (!normalizedSub) {
@@ -1285,6 +2001,18 @@ export async function tryAutoSliceSubfolderDatabase(input: {
   if (existingTask) return existingTask
 
   const task = (async (): Promise<AutoSliceSubfolderResult> => {
+    const liveReturn = (): AutoSliceSubfolderResult => ({
+      sliced: false,
+      reason: "live_unit",
+      extractedFiles: 0,
+      extractedChunks: 0,
+      skippedIgnoredFiles: 0,
+      diskBytes: 0,
+    })
+    const isTargetLive = () => input.isTargetInUse?.(unitDir, input.profile) ?? false
+
+    if (isTargetLive()) return liveReturn()
+
     // 1. Do not overwrite an existing populated or complete target subfolder DB.
     if (await pathExists(path.join(targetDbPath, "vector.lance"))) {
       const targetMeta = await readLanceMetadataAndCounts(targetDbPath).catch(() => null)
@@ -1356,35 +2084,51 @@ export async function tryAutoSliceSubfolderDatabase(input: {
       })
     }
 
-    // 3. Pick the first matching, populated source DB and slice locally.
+    // 3. Pick the first matching, populated, COMPLETE source DB and slice locally.
+    let sawIncompleteSource = false
     for (const candidate of candidates) {
       if (!(await pathExists(path.join(candidate.dbPath, "vector.lance")))) continue
       const meta = await readLanceMetadataAndCounts(candidate.dbPath).catch(() => null)
       if (!meta || meta.chunkCount <= 0) continue
       if (!matchesEmbeddingProfile(meta, input.profile)) continue
+      if (meta.complete !== true) {
+        sawIncompleteSource = true
+        continue
+      }
 
-      const extracted = await extractSubfolderDatabase({
-        sourceDbPath: candidate.dbPath,
-        sourceCachePath: candidate.cachePath,
-        workspacePath: candidate.sourceBaseDir,
-        subfolder: candidate.relativeSlice,
-        targetCacheDirectory: input.cacheDirectory,
-        targetLancedbDirectory: input.lancedbDirectory,
-        profile: input.profile,
-        applyIgnore: true,
-        markComplete: meta.complete,
-        fileExtensions: input.fileExtensions,
-        skipIfEmpty: !meta.complete,
-        ancestorRoot: workspaceRoot,
-      })
+      if (isTargetLive()) return liveReturn()
 
-      if (extracted.extractedChunks === 0 && !meta.complete) {
+      let extracted: ExtractSubfolderResult
+      try {
+        extracted = await extractSubfolderDatabase({
+          sourceDbPath: candidate.dbPath,
+          sourceCachePath: candidate.cachePath,
+          workspacePath: candidate.sourceBaseDir,
+          subfolder: candidate.relativeSlice,
+          targetCacheDirectory: input.cacheDirectory,
+          targetLancedbDirectory: input.lancedbDirectory,
+          profile: input.profile,
+          applyIgnore: true,
+          markComplete: true,
+          fileExtensions: input.fileExtensions,
+          skipIfEmpty: true,
+          ancestorRoot: workspaceRoot,
+          isTargetInUse: input.isTargetInUse,
+        })
+      } catch (err) {
+        if (err instanceof AutoSliceTargetInUseError || (err as Error)?.name === "AutoSliceTargetInUseError") {
+          return liveReturn()
+        }
+        throw err
+      }
+
+      if (extracted.extractedChunks === 0) {
         return {
           sliced: false,
           reason: "empty_slice",
           sourceId: candidate.id,
           sourceName: candidate.name,
-          sourceComplete: false,
+          sourceComplete: true,
           extractedFiles: 0,
           extractedChunks: 0,
           skippedIgnoredFiles: extracted.skippedIgnoredFiles,
@@ -1395,7 +2139,7 @@ export async function tryAutoSliceSubfolderDatabase(input: {
       log.info("auto-sliced subfolder vector database from existing index", {
         subfolder: normalizedSub,
         sourceId: candidate.id,
-        sourceComplete: meta.complete,
+        sourceComplete: true,
         extractedFiles: extracted.extractedFiles,
         extractedChunks: extracted.extractedChunks,
       })
@@ -1405,11 +2149,22 @@ export async function tryAutoSliceSubfolderDatabase(input: {
         reason: "sliced",
         sourceId: candidate.id,
         sourceName: candidate.name,
-        sourceComplete: meta.complete,
+        sourceComplete: true,
         extractedFiles: extracted.extractedFiles,
         extractedChunks: extracted.extractedChunks,
         skippedIgnoredFiles: extracted.skippedIgnoredFiles,
         diskBytes: extracted.diskBytes,
+      }
+    }
+
+    if (sawIncompleteSource) {
+      return {
+        sliced: false,
+        reason: "incomplete_source",
+        extractedFiles: 0,
+        extractedChunks: 0,
+        skippedIgnoredFiles: 0,
+        diskBytes: 0,
       }
     }
 

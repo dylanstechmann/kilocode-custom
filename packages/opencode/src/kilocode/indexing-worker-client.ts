@@ -5,7 +5,7 @@ import type {
 } from "@kilocode/kilo-indexing/engine"
 import type { IndexingStatus } from "@kilocode/kilo-indexing/status"
 import { zeroID } from "@opencode-ai/core/kilocode/zero-id"
-import { withTimeout } from "@/util/timeout"
+import path from "node:path"
 import {
   decodeError,
   encodeError,
@@ -15,10 +15,16 @@ import {
   type EmbeddingResponse,
   type Event,
   type Log,
+  type MaintainInput,
+  type MaintainResult,
   type Message,
   type Request,
   type Result,
+  type SearchVectorInput,
 } from "./indexing-worker-protocol"
+
+export type { MaintainInput, MaintainResult, SearchVectorInput } from "./indexing-worker-protocol"
+export type SearchVectorHit = VectorStoreSearchResult
 import type { IndexingWarning } from "./indexing-warning"
 
 declare global {
@@ -63,10 +69,15 @@ export namespace IndexingWorker {
     | Omit<Extract<Request, { method: "search" }>, "id">
     | Omit<Extract<Request, { method: "rescan" }>, "id">
     | Omit<Extract<Request, { method: "dispose" }>, "id">
+    | Omit<Extract<Request, { method: "maintain" }>, "id">
+    | Omit<Extract<Request, { method: "cancelMaintain" }>, "id">
+    | Omit<Extract<Request, { method: "searchVector" }>, "id">
+    | Omit<Extract<Request, { method: "cancel" }>, "id">
 
   type Channel = {
     task: Worker
     pending: Map<number, { resolve(message: Result): void; reject(err: unknown): void }>
+    maintaining: Set<number>
     hosts: Map<string, Host>
     id: number
     stopped: boolean
@@ -75,6 +86,7 @@ export namespace IndexingWorker {
 
   const pool = new Map<string, Host>()
   let shared: Channel | undefined
+  let disposeTimeout = 30_000
 
   const stale = "Indexing configuration is no longer current."
 
@@ -90,6 +102,7 @@ export namespace IndexingWorker {
       state.stopped = true
       for (const item of state.pending.values()) item.reject(err)
       state.pending.clear()
+      state.maintaining.clear()
       for (const host of state.hosts.values()) host.fail(err)
       state.hosts.clear()
       pool.clear()
@@ -99,6 +112,7 @@ export namespace IndexingWorker {
     const state: Channel = {
       task: new Worker(file, { ref: false }),
       pending: new Map(),
+      maintaining: new Set(),
       hosts: new Map(),
       id: 0,
       stopped: false,
@@ -153,23 +167,66 @@ export namespace IndexingWorker {
     return state
   }
 
-  const call = <T>(state: Channel, request: Outgoing, read: (message: Result) => T) => {
+  type CallOptions = {
+    signal?: AbortSignal
+    trackSet?: Set<number>
+  }
+
+  const call = <T>(state: Channel, request: Outgoing, read: (message: Result) => T, opts?: CallOptions): Promise<T> => {
     if (state.stopped) return Promise.reject(new Error("Indexing worker is unavailable."))
+    const signal = opts?.signal
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("Indexing worker request aborted."))
     const id = state.id++
     const message: Request = { ...request, id }
-    return new Promise<T>((resolve, reject) => {
-      state.pending.set(id, {
-        resolve(result) {
-          try {
-            resolve(read(result))
-          } catch (err) {
-            reject(err)
-          }
-        },
-        reject,
-      })
-      state.task.postMessage(message)
+    const deferred = Promise.withResolvers<T>()
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort)
+      opts?.trackSet?.delete(id)
+    }
+    const onAbort = () => {
+      if (!state.pending.delete(id)) return
+      cleanup()
+      deferred.reject(signal?.reason ?? new Error("Indexing worker request aborted."))
+    }
+    opts?.trackSet?.add(id)
+    signal?.addEventListener("abort", onAbort, { once: true })
+    state.pending.set(id, {
+      resolve(result) {
+        cleanup()
+        try {
+          deferred.resolve(read(result))
+        } catch (err) {
+          deferred.reject(err)
+        }
+      },
+      reject(err) {
+        cleanup()
+        deferred.reject(err)
+      },
     })
+    if (signal?.aborted) {
+      onAbort()
+      return deferred.promise
+    }
+    state.task.postMessage(message)
+    return deferred.promise
+  }
+
+  const cancelMaintainBestEffort = (operationId: string): Promise<void> => {
+    const state = channel()
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(new Error("cancelMaintain timed out")), 5_000)
+    return call(
+      state,
+      { type: "request", key: `cancelMaintain:${operationId}`, method: "cancelMaintain", input: { operationId } },
+      (message) => {
+        if (message.ok && message.method === "cancelMaintain") return
+        throw new Error("Unexpected cancelMaintain response.")
+      },
+      { signal: ac.signal },
+    )
+      .then(() => undefined)
+      .finally(() => clearTimeout(timer))
   }
 
   const worker = (directory: string, root: string, hooks: Hooks, explicitKey?: string): Host => {
@@ -264,22 +321,41 @@ export namespace IndexingWorker {
         lifetime.abort()
         if (state.hosts.get(key) === host) state.hosts.delete(key)
         if (pool.get(key) === host) pool.delete(key)
+        const ac = new AbortController()
+        const timeoutMs = disposeTimeout
+        const timer = setTimeout(() => {
+          ac.abort(new Error("Indexing worker reset timed out"))
+        }, timeoutMs)
         try {
-          await withTimeout(
-            call(state, { type: "request", key, method: "dispose", input: undefined }, (message) => {
+          await call(
+            state,
+            { type: "request", key, method: "dispose", input: undefined },
+            (message) => {
               if (message.ok && message.method === "dispose") return message.value
               throw new Error("Unexpected indexing worker dispose response.")
-            }),
-            30_000,
-            "Indexing worker reset timed out",
+            },
+            { signal: ac.signal },
           )
         } catch (err) {
-          // Tear down a wedged shared worker on timeout so future indexing boots a healthy worker.
-          if (err instanceof Error && err.message.includes("timed out")) {
-            state.teardown(err)
+          const message = err instanceof Error ? err.message : String(err)
+          if (ac.signal.aborted || message.includes("timed out")) {
+            // Detach only this unit's pending dispose; tear down the shared worker only when nothing else uses it.
+            try {
+              callbacks.log({
+                level: "warn",
+                message: `Indexing worker dispose timed out after ${timeoutMs}ms for ${key}; detaching only this unit.`,
+              })
+            } catch (logErr) {
+              console.error("Failed to log indexing dispose timeout warning", logErr)
+            }
+            if (state.hosts.size === 0 && state.pending.size === 0 && state.maintaining.size === 0) {
+              state.teardown(err)
+            }
+            return
           }
           callbacks.failure(err)
         } finally {
+          clearTimeout(timer)
           if (state.hosts.get(key) === host) state.hosts.delete(key)
           if (pool.get(key) === host) pool.delete(key)
         }
@@ -307,4 +383,89 @@ export namespace IndexingWorker {
   export function override(next?: Factory) {
     factory = next
   }
+
+  export function setDisposeTimeoutForTests(ms?: number) {
+    disposeTimeout = ms && ms > 0 ? ms : 30_000
+  }
+
+  export async function maintainVector(input: MaintainInput, opts?: { timeoutMs?: number }): Promise<MaintainResult> {
+    const state = channel()
+    const timeoutMs = opts?.timeoutMs ?? 120_000
+    const ac = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      ac.abort(new Error(`Indexing maintain timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    try {
+      return await call(
+        state,
+        { type: "request", key: `maintain:${path.resolve(input.dbPath)}`, method: "maintain", input },
+        (message) => {
+          if (message.ok && message.method === "maintain") return message.value
+          throw new Error("Unexpected indexing worker maintain response.")
+        },
+        { signal: ac.signal, trackSet: state.maintaining },
+      )
+    } catch (err) {
+      if (timedOut) {
+        // Best-effort cancelMaintain for timed-out operation; never tear down the shared worker.
+        await cancelMaintainBestEffort(input.operationId).catch(() => undefined)
+      }
+      throw err
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  export async function searchVector(
+    input: SearchVectorInput,
+    opts?: { timeoutMs?: number },
+  ): Promise<SearchVectorHit[]> {
+    const state = channel()
+    const timeoutMs = opts?.timeoutMs ?? 10_000
+    const ac = new AbortController()
+    const timer = setTimeout(
+      () => ac.abort(new Error(`Indexing searchVector timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    )
+    try {
+      return await call(
+        state,
+        { type: "request", key: `searchVector:${path.resolve(input.dbPath)}`, method: "searchVector", input },
+        (message) => {
+          if (message.ok && message.method === "searchVector") return message.value
+          throw new Error("Unexpected indexing worker searchVector response.")
+        },
+        { signal: ac.signal },
+      )
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  export async function cancelUnit(key: string, opts?: { timeoutMs?: number }): Promise<void> {
+    const state = channel()
+    const timeoutMs = opts?.timeoutMs ?? 5_000
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(new Error(`Indexing cancelUnit timed out after ${timeoutMs}ms`)), timeoutMs)
+    try {
+      await call(
+        state,
+        { type: "request", key, method: "cancel", input: {} },
+        (message) => {
+          if (message.ok && message.method === "cancel") return
+          throw new Error("Unexpected indexing worker cancel response.")
+        },
+        { signal: ac.signal },
+      )
+    } finally {
+      clearTimeout(timer)
+    }
+  }
 }
+
+export const maintainVector = IndexingWorker.maintainVector
+export const searchVector = IndexingWorker.searchVector
+export const cancelUnit = IndexingWorker.cancelUnit
+export const setDisposeTimeoutForTests = IndexingWorker.setDisposeTimeoutForTests

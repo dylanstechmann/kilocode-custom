@@ -5,6 +5,8 @@ import type {
   EndBulkWriteOptions,
   IndexingStoreState,
   IVectorStore,
+  MaintainTablesOptions,
+  MaintainTablesResult,
   UpsertPointsOptions,
 } from "../interfaces/vector-store"
 import type { Payload, VectorStoreSearchResult } from "../interfaces"
@@ -18,27 +20,116 @@ import {
 import fs from "fs"
 import { Log } from "../../util/log"
 import { getEmbeddingProfileKey, type EmbeddingProfile } from "../embedding-profile"
+import { sanitizeShortError } from "../shared/validation-helpers"
 import { loadLanceDB } from "./lancedb-loader"
+import { getDirectorySize } from "./directory-size"
+import { findStaleVectorPaths } from "./stale-paths"
 
 const log = Log.create({ service: "lancedb-store" })
 
-// Serializes native LanceDB work per database directory. Queues are keyed by
-// dbPath so concurrent workspaces index in parallel, while operations on the
-// same database (upserts, deletes, compactions, connects) stay serialized.
-const nativeQueues = new Map<string, Promise<void>>()
+export type LanceNativeLane = "high" | "normal" | "low"
 
-function native<T>(key: string, run: () => Promise<T>): Promise<T> {
-  const task = (nativeQueues.get(key) ?? Promise.resolve()).then(run)
-  const tail = task.then(
-    () => undefined,
-    () => undefined,
-  )
-  nativeQueues.set(key, tail)
-  // Drop the entry once it settles so workspaces touched long ago do not leak.
-  void tail.finally(() => {
-    if (nativeQueues.get(key) === tail) nativeQueues.delete(key)
-  })
-  return task
+/**
+ * Canonical path for lock keys, LRU keys, and live-store matching so symlink aliases never split locks.
+ * Falls back to fs.realpathSync and then path.resolve when the target does not exist yet.
+ */
+export function canonicalDbPath(p: string): string {
+  const resolved = path.resolve(p)
+  try {
+    return fs.realpathSync.native(resolved)
+  } catch {
+    try {
+      return fs.realpathSync(resolved)
+    } catch {
+      return resolved
+    }
+  }
+}
+
+type NativeJob<T = unknown> = {
+  run: () => Promise<T>
+  resolve: (value: T) => void
+  reject: (err: unknown) => void
+}
+
+type NativeLaneQueue = {
+  high: Array<NativeJob<any>>
+  normal: Array<NativeJob<any>>
+  low: Array<NativeJob<any>>
+  running: boolean
+  normalStreak: number
+}
+
+// Serializes native LanceDB work per database directory across three priority lanes.
+// One drain loop per key runs a single callback at a time and picks the next lane
+// only after the previous callback settles (never preempts a running native commit).
+const nativeQueues = new Map<string, NativeLaneQueue>()
+
+function nextNativeJob(state: NativeLaneQueue): NativeJob | undefined {
+  if (state.high.length > 0) {
+    state.normalStreak = 0
+    return state.high.shift()
+  }
+  if (state.low.length > 0 && state.normalStreak >= 10) {
+    state.normalStreak = 0
+    return state.low.shift()
+  }
+  if (state.normal.length > 0) {
+    state.normalStreak += 1
+    return state.normal.shift()
+  }
+  if (state.low.length > 0) {
+    state.normalStreak = 0
+    return state.low.shift()
+  }
+  return undefined
+}
+
+async function drainNative(key: string, state: NativeLaneQueue): Promise<void> {
+  for (;;) {
+    const job = nextNativeJob(state)
+    if (!job) {
+      // Mark idle and drop the map entry synchronously before returning so a new
+      // enqueue always starts a fresh drain and never overlaps this one.
+      state.running = false
+      if (nativeQueues.get(key) === state) nativeQueues.delete(key)
+      return
+    }
+    try {
+      const value = await job.run()
+      job.resolve(value)
+    } catch (err) {
+      job.reject(err)
+    }
+  }
+}
+
+function native<T>(rawKey: string, run: () => Promise<T>, lane: LanceNativeLane = "normal"): Promise<T> {
+  const key = canonicalDbPath(rawKey)
+  let state = nativeQueues.get(key)
+  if (!state) {
+    state = { high: [], normal: [], low: [], running: false, normalStreak: 0 }
+    nativeQueues.set(key, state)
+  }
+  const target = state
+  const deferred = Promise.withResolvers<T>()
+  target[lane].push({ run, resolve: deferred.resolve, reject: deferred.reject })
+  if (!target.running) {
+    target.running = true
+    void drainNative(key, target)
+  }
+  return deferred.promise
+}
+
+/**
+ * Runs `run` on the per-key native lane queue (`"high"` search, `"normal"` writes, `"low"` maintenance).
+ *
+ * NON-REENTRANT: callbacks must ONLY call raw LanceDB APIs. They must never call `withNativeLock`,
+ * `native`, or `LanceDBVectorStore` methods (`search`, `maintainTables`, `optimizeTable`, `initialize`, etc.)
+ * that themselves acquire the lock for the same key — doing so deadlocks permanently.
+ */
+export function withNativeLock<T>(key: string, lane: LanceNativeLane, run: () => Promise<T>): Promise<T> {
+  return native(key, run, lane)
 }
 
 function corrupt(error: unknown): boolean {
@@ -55,6 +146,258 @@ const KEY = {
   model: "embedding_model_id",
   dimension: "embedding_dimension",
   workspace: "workspace_path",
+  incompleteFiles: "incomplete_files",
+  lastScanError: "last_scan_error",
+}
+
+function escapeSqlString(value: string): string {
+  return value.replace(/'/g, "''")
+}
+
+function escapeSqlLikePattern(pattern: string): string {
+  let escaped = escapeSqlString(pattern)
+  escaped = escaped.replace(/\\/g, "\\\\")
+  escaped = escaped.replace(/%/g, "\\%").replace(/_/g, "\\_")
+  return escaped
+}
+
+/**
+ * Non-locking raw LanceDB vector query + row mapping. Callers must hold the native lock if serialization is needed.
+ * Never adds `.select()` so returned row fields match `LanceDBVectorStore.search` on both real tables and mocks.
+ */
+async function runLanceVectorQuery(
+  table: Table,
+  queryVector: number[],
+  directoryPrefix: string | undefined,
+  minScore: number,
+  maxResults: number,
+): Promise<VectorStoreSearchResult[]> {
+  // Build filter condition with directory boundary matching so `proj` does not match `proj-2/foo.ts`.
+  let filter = ""
+  if (directoryPrefix) {
+    const trimmed = directoryPrefix.replace(/^(?:\.[\\/])+/, "").replace(/[\\/]+$/, "")
+    if (trimmed && trimmed !== ".") {
+      const escapedExact = escapeSqlString(trimmed)
+      const escapedLike = escapeSqlLikePattern(trimmed)
+      filter = `(\`filePath\` = '${escapedExact}' OR \`filePath\` LIKE '${escapedLike}/%' OR \`filePath\` LIKE '${escapedLike}\\\\%')`
+    }
+  }
+
+  let searchQuery = (await table.search(queryVector)) as VectorQuery
+  if (filter !== "") {
+    searchQuery = searchQuery.where(filter)
+  }
+  searchQuery = searchQuery
+    .distanceType("cosine")
+    .distanceRange(0, 1 - minScore)
+    .limit(maxResults)
+
+  const list = await searchQuery.toArray()
+  return list.map((result: any) => ({
+    id: result.id,
+    score: 1 - result._distance, // Convert distance to similarity score
+    payload: {
+      filePath: result.filePath,
+      fileHash: result.fileHash,
+      codeChunk: result.codeChunk,
+      startLine: result.startLine,
+      endLine: result.endLine,
+    } as Payload,
+  }))
+}
+
+export type ReadOnlySearchOptions = {
+  dbPath: string
+  queryVector: number[]
+  directoryPrefix?: string
+  minScore: number
+  maxResults: number
+  allowPartial?: boolean
+  expectedProfile?: { provider: string; modelId: string; dimension: number }
+}
+
+type ReadOnlyHandle = {
+  db: Connection
+  vectorTable: Table
+  metadataTable: Table
+  dbPath: string
+}
+
+const READ_ONLY_LRU_MAX = 8
+const readOnlyLru = new Map<string, ReadOnlyHandle>()
+
+class RetryReadOnlyHandleError extends Error {
+  constructor(readonly handle: ReadOnlyHandle) {
+    super("Stale read-only LanceDB handle; retry with fresh connection")
+    this.name = "RetryReadOnlyHandleError"
+  }
+}
+
+async function closeReadOnlyHandle(entry: ReadOnlyHandle): Promise<void> {
+  await Promise.resolve(entry.db.close()).catch((err) => {
+    log.warn("failed to close evicted read-only LanceDB handle", { dbPath: entry.dbPath, err })
+  })
+}
+
+function evictReadOnlyHandle(entry: ReadOnlyHandle): void {
+  if (readOnlyLru.get(entry.dbPath) === entry) readOnlyLru.delete(entry.dbPath)
+}
+
+/**
+ * Side-effect-free vector search against a LanceDB store on disk for worker-thread federation.
+ * Never creates directories/tables, never marks metadata, never resets/deletes corrupt stores.
+ * Keeps a bounded LRU (8) of standalone open connections in this realm, separate from live store handles.
+ */
+export async function searchLanceDbStoreReadOnly(opts: ReadOnlySearchOptions): Promise<VectorStoreSearchResult[]> {
+  const dbPath = canonicalDbPath(opts.dbPath)
+  if (
+    !fs.existsSync(dbPath) ||
+    !fs.existsSync(path.join(dbPath, "vector.lance")) ||
+    !fs.existsSync(path.join(dbPath, "metadata.lance"))
+  ) {
+    return []
+  }
+  if (!Array.isArray(opts.queryVector) || opts.queryVector.length === 0) return []
+  if (opts.expectedProfile && opts.queryVector.length !== opts.expectedProfile.dimension) return []
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const evictedOverflow: ReadOnlyHandle[] = []
+    const toCloseAfter: ReadOnlyHandle[] = []
+    const closedHandles = new Set<ReadOnlyHandle>()
+    let current: ReadOnlyHandle | undefined
+    const closeOnce = async (entry: ReadOnlyHandle) => {
+      if (closedHandles.has(entry)) return
+      closedHandles.add(entry)
+      await withNativeLock(entry.dbPath, "normal", () => closeReadOnlyHandle(entry)).catch(() => undefined)
+    }
+
+    try {
+      const results = await withNativeLock(dbPath, "high", async () => {
+        let entry = readOnlyLru.get(dbPath)
+        let openedHere = false
+
+        if (!entry) {
+          const lancedb = await loadLanceDB()
+          const db = await lancedb.connect(dbPath, { readConsistencyInterval: 0 })
+          try {
+            const vectorTable = await db.openTable("vector")
+            const metadataTable = await db.openTable("metadata")
+            entry = { db, vectorTable, metadataTable, dbPath }
+          } catch (openErr) {
+            await Promise.resolve(db.close()).catch(() => undefined)
+            throw openErr
+          }
+          openedHere = true
+          readOnlyLru.set(dbPath, entry)
+          // Enforce LRU cap by insertion order (oldest keys first); close handles outside this lock.
+          while (readOnlyLru.size > READ_ONLY_LRU_MAX) {
+            const oldestKey = readOnlyLru.keys().next().value as string | undefined
+            if (oldestKey === undefined) break
+            const victim = readOnlyLru.get(oldestKey)
+            readOnlyLru.delete(oldestKey)
+            if (victim) evictedOverflow.push(victim)
+          }
+        } else {
+          // Refresh recency on cache hit.
+          readOnlyLru.delete(dbPath)
+          readOnlyLru.set(dbPath, entry)
+        }
+
+        current = entry
+
+        try {
+          if (typeof entry.vectorTable.checkoutLatest === "function") await entry.vectorTable.checkoutLatest()
+          if (typeof entry.metadataTable.checkoutLatest === "function") {
+            await entry.metadataTable.checkoutLatest()
+          }
+        } catch (checkoutErr) {
+          evictReadOnlyHandle(entry)
+          if (!openedHere && attempt === 0) {
+            throw new RetryReadOnlyHandleError(entry)
+          }
+          toCloseAfter.push(entry)
+          throw checkoutErr
+        }
+
+        const metaMap: Record<string, string> = {}
+        try {
+          const rows = (await entry.metadataTable.query().toArray()) as Array<{ key?: unknown; value?: unknown }>
+          for (const row of rows) {
+            if (typeof row.key === "string" && row.value !== undefined) {
+              metaMap[row.key] = String(row.value)
+            }
+          }
+        } catch (metaErr) {
+          log.warn("read-only metadata read failed; skipping store", {
+            dbPath,
+            error: metaErr instanceof Error ? metaErr.message : String(metaErr),
+          })
+          evictReadOnlyHandle(entry)
+          toCloseAfter.push(entry)
+          return [] as VectorStoreSearchResult[]
+        }
+
+        let metaOk = metaMap[KEY.schema] === SCHEMA && (opts.allowPartial === true || metaMap[KEY.complete] === "true")
+        if (metaOk && opts.expectedProfile) {
+          const expected = opts.expectedProfile
+          metaOk =
+            metaMap[KEY.provider] === expected.provider &&
+            metaMap[KEY.model] === expected.modelId &&
+            Number(metaMap[KEY.dimension] || metaMap[KEY.size]) === expected.dimension &&
+            opts.queryVector.length === expected.dimension
+        }
+        if (!metaOk) {
+          evictReadOnlyHandle(entry)
+          toCloseAfter.push(entry)
+          return [] as VectorStoreSearchResult[]
+        }
+
+        return await runLanceVectorQuery(
+          entry.vectorTable,
+          opts.queryVector,
+          opts.directoryPrefix,
+          opts.minScore,
+          opts.maxResults,
+        )
+      })
+
+      // Close evicted/invalid standalone handles outside the main high lock, each under its own lock.
+      for (const old of evictedOverflow) {
+        await closeOnce(old)
+      }
+      for (const old of toCloseAfter) {
+        await closeOnce(old)
+      }
+      return results
+    } catch (err) {
+      // Drain any handles collected before the error outside the failed lock.
+      for (const old of evictedOverflow) {
+        await closeOnce(old)
+      }
+      for (const old of toCloseAfter) {
+        await closeOnce(old)
+      }
+
+      if (err instanceof RetryReadOnlyHandleError && attempt === 0) {
+        // Close stale handle outside lock under its own normal lock, then reopen fresh on next iteration.
+        await closeOnce(err.handle)
+        continue
+      }
+
+      if (current) {
+        // Only touch our standalone LRU handle; never close live LancedBVectorStore manager handles.
+        evictReadOnlyHandle(current)
+        await closeOnce(current)
+      }
+      log.warn("read-only LanceDB vector search skipped store after error", {
+        dbPath,
+        error: err instanceof Error ? err.message : String(err),
+      })
+      return []
+    }
+  }
+
+  return []
 }
 
 export function computeLanceDBName(workspacePath: string, profile?: EmbeddingProfile): string {
@@ -102,8 +445,12 @@ export class LanceDBVectorStore implements IVectorStore {
         dimension: vectorSize,
       } as EmbeddingProfile)
     const dbName = dbNameOverride ?? computeLanceDBName(workspacePath, profile)
-    // Set up database path
-    this.dbPath = path.join(dbDirectory, dbName)
+    // Set up database path (normalized so native lock keys match path.resolve(dbPath) callers)
+    this.dbPath = path.resolve(dbDirectory, dbName)
+  }
+
+  get databasePath(): string {
+    return canonicalDbPath(this.dbPath)
   }
 
   /**
@@ -214,6 +561,14 @@ export class LanceDBVectorStore implements IVectorStore {
       {
         key: KEY.complete,
         value: "false",
+      },
+      {
+        key: KEY.incompleteFiles,
+        value: "0",
+      },
+      {
+        key: KEY.lastScanError,
+        value: "",
       },
     ]
   }
@@ -529,7 +884,7 @@ export class LanceDBVectorStore implements IVectorStore {
   // Temporary till lancedb implements parameter support
   // https://github.com/lance-format/lance/issues/2160
   private escapeSqlString(value: string): string {
-    return value.replace(/'/g, "''")
+    return escapeSqlString(value)
   }
 
   private isValidId(id: string): boolean {
@@ -538,11 +893,7 @@ export class LanceDBVectorStore implements IVectorStore {
   }
 
   private escapeSqlLikePattern(pattern: string): string {
-    let escaped = this.escapeSqlString(pattern)
-    escaped = escaped.replace(/\\/g, "\\\\")
-    escaped = escaped.replace(/%/g, "\\%").replace(/_/g, "\\_")
-
-    return escaped
+    return escapeSqlLikePattern(pattern)
   }
 
   private isPayloadValid(payload: Record<string, unknown> | null | undefined): payload is Payload {
@@ -569,43 +920,12 @@ export class LanceDBVectorStore implements IVectorStore {
       const actualMinScore = minScore ?? DEFAULT_SEARCH_MIN_SCORE
       const actualMaxResults = maxResults ?? DEFAULT_MAX_SEARCH_RESULTS
 
-      // Build filter condition with directory boundary matching so `proj` does not match `proj-2/foo.ts`.
-      let filter = ""
-      if (directoryPrefix) {
-        const trimmed = directoryPrefix.replace(/^(?:\.[\\/])+/, "").replace(/[\\/]+$/, "")
-        if (trimmed && trimmed !== ".") {
-          const escapedExact = this.escapeSqlString(trimmed)
-          const escapedLike = this.escapeSqlLikePattern(trimmed)
-          filter = `(\`filePath\` = '${escapedExact}' OR \`filePath\` LIKE '${escapedLike}/%' OR \`filePath\` LIKE '${escapedLike}\\\\%')`
-        }
-      }
-
-      const list = await native(this.dbPath, async () => {
-        // Perform vector search with distance range filtering
-        let searchQuery = (await table.search(queryVector)) as VectorQuery
-        if (filter !== "") {
-          searchQuery = searchQuery.where(filter)
-        }
-        searchQuery = searchQuery
-          .distanceType("cosine")
-          .distanceRange(0, 1 - actualMinScore)
-          .limit(actualMaxResults)
-
-        return searchQuery.toArray()
-      })
-      const results = list.map((result: any) => ({
-        id: result.id,
-        score: 1 - result._distance, // Convert distance to similarity score
-        payload: {
-          filePath: result.filePath,
-          fileHash: result.fileHash,
-          codeChunk: result.codeChunk,
-          startLine: result.startLine,
-          endLine: result.endLine,
-        } as Payload,
-      }))
-
-      return results
+      // High lane: interactive search overtakes pending normal writes and low compactions (never preempts running commits).
+      return await native(
+        this.dbPath,
+        () => runLanceVectorQuery(table, queryVector, directoryPrefix, actualMinScore, actualMaxResults),
+        "high",
+      )
     } catch (error) {
       if (corrupt(error)) {
         await this.resetCorruptStore("search", error)
@@ -806,14 +1126,17 @@ export class LanceDBVectorStore implements IVectorStore {
     try {
       const table = await this.getTable()
 
-      await native(this.dbPath, () =>
-        table.optimize({
-          // Keep recent versions so concurrent readers/writers never reference a
-          // manifest that was just pruned. A zero-length window (new Date()) makes
-          // every subsequent commit run an auto-cleanup that races other processes.
-          cleanupOlderThan: new Date(Date.now() - LANCEDB_CLEANUP_RETENTION_MS),
-          deleteUnverified: false,
-        }),
+      await native(
+        this.dbPath,
+        () =>
+          table.optimize({
+            // Keep recent versions so concurrent readers/writers never reference a
+            // manifest that was just pruned. A zero-length window (new Date()) makes
+            // every subsequent commit run an auto-cleanup that races other processes.
+            cleanupOlderThan: new Date(Date.now() - LANCEDB_CLEANUP_RETENTION_MS),
+            deleteUnverified: false,
+          }),
+        "low",
       )
     } catch (error) {
       if (corrupt(error)) {
@@ -924,13 +1247,25 @@ export class LanceDBVectorStore implements IVectorStore {
     ]
   }
 
+  private _lifecycleMetadataEntries(
+    complete: "true" | "false",
+    incompleteFiles = "0",
+    lastScanError = "",
+  ): Array<{ key: string; value: unknown }> {
+    return [
+      ...this._profileMetadataEntries(complete),
+      { key: KEY.incompleteFiles, value: incompleteFiles },
+      { key: KEY.lastScanError, value: lastScanError },
+    ]
+  }
+
   /**
    * Marks the indexing process as complete by storing metadata
    * Should be called after a successful full workspace scan or incremental scan
    */
   async markIndexingComplete(): Promise<void> {
     try {
-      await this._writeMetadataBatch(this._profileMetadataEntries("true"))
+      await this._writeMetadataBatch(this._lifecycleMetadataEntries("true", "0", ""))
       log.info("Marked indexing as complete")
     } catch (error) {
       log.error("Failed to mark indexing as complete", { error })
@@ -944,11 +1279,152 @@ export class LanceDBVectorStore implements IVectorStore {
    */
   async markIndexingIncomplete(): Promise<void> {
     try {
-      await this._writeMetadataBatch(this._profileMetadataEntries("false"))
+      await this._writeMetadataBatch(this._lifecycleMetadataEntries("false", "0", ""))
       log.info("Marked indexing as incomplete (in progress)")
     } catch (error) {
       log.error("Failed to mark indexing as incomplete", { error })
       throw error
+    }
+  }
+
+  /**
+   * Records that the index is queryable but some files failed to embed, preserving profile metadata
+   * and leaving failed file hashes uncached so the next scan retries them.
+   */
+  async markIndexingPartial(opts: { failedFiles: number; message?: string }): Promise<void> {
+    try {
+      const count = Number.isFinite(opts.failedFiles) ? Math.max(1, Math.floor(opts.failedFiles)) : 1
+      const lastError = sanitizeShortError(opts.message)
+      await this._writeMetadataBatch(this._lifecycleMetadataEntries("false", String(count), lastError))
+      log.info("Marked indexing as partial (some embedding batches failed)", { failedFiles: count })
+    } catch (error) {
+      log.error("Failed to mark indexing as partial", { error })
+      throw error
+    }
+  }
+
+  /**
+   * Prunes stale/deleted/ignored file vectors and/or compacts table fragments on a live open store.
+   * Never calls open()/initialize()/markIndexing*()/close() and never modifies `indexing_complete`.
+   */
+  async maintainTables(opts: MaintainTablesOptions): Promise<MaintainTablesResult> {
+    const db = await this.getDb()
+    const vectorTable = await this.getTable()
+    const metadataTable = await withNativeLock(this.dbPath, "normal", async () => {
+      const names = await db.tableNames()
+      return names.includes(this.metadataTableName) ? db.openTable(this.metadataTableName) : undefined
+    }).catch((err) => {
+      log.warn("failed to open metadata table handle for maintenance", { dbPath: this.dbPath, err })
+      return undefined
+    })
+
+    const beforeBytes = (await getDirectorySize(this.dbPath)).bytes
+    let removedFiles = 0
+    let removedChunks = 0
+    const cancelled = () => opts.isCancelled?.() === true
+
+    // Advance cached table handles once up front and pin a dedicated stream snapshot so
+    // concurrent live writes/checkoutLatest on this.table never move the prune cursor.
+    let streamTable: Table | undefined
+    await withNativeLock(this.dbPath, "normal", async () => {
+      if (typeof vectorTable.checkoutLatest === "function") await vectorTable.checkoutLatest()
+      if (metadataTable && typeof metadataTable.checkoutLatest === "function") await metadataTable.checkoutLatest()
+      if (opts.prune) {
+        try {
+          streamTable = await db.openTable(this.vectorTableName)
+          if (typeof streamTable.checkoutLatest === "function") await streamTable.checkoutLatest()
+        } catch (err) {
+          log.warn("failed to open dedicated stream handle for prune; using live table snapshot", {
+            dbPath: this.dbPath,
+            err,
+          })
+          streamTable = vectorTable
+        }
+      }
+    })
+
+    if (opts.prune) {
+      const fileSet = new Set<string>()
+      const sourceTable = streamTable ?? vectorTable
+      // Stream pinned MVCC snapshot OUTSIDE native lock so high-lane search is never blocked.
+      for await (const batch of sourceTable.query().select(["filePath"])) {
+        const rows = batch.toArray() as Array<{ filePath?: unknown }>
+        for (const row of rows) {
+          if (typeof row.filePath === "string" && row.filePath.length > 0) {
+            fileSet.add(row.filePath)
+          }
+        }
+      }
+
+      // FS stat + ignore checks run OUTSIDE any native lock.
+      const stalePaths = await findStaleVectorPaths(fileSet, {
+        unitDir: opts.unitDir,
+        ancestorRoot: opts.ancestorRoot,
+      })
+
+      const totalBefore = await withNativeLock(this.dbPath, "normal", () => vectorTable.countRows())
+      const chunkSize = 200
+      let pendingFlush = false
+      try {
+        for (let i = 0; i < stalePaths.length; i += chunkSize) {
+          if (cancelled()) break
+          const chunk = stalePaths.slice(i, i + chunkSize)
+          const escaped = chunk.map((fp) => `'${escapeSqlString(fp)}'`).join(", ")
+          // Rows deleted FIRST inside lock; only after delete succeeds drop cache keys and persist them.
+          // If delete fails, cache keys for this chunk are untouched -> rows and cache stay consistent.
+          await withNativeLock(this.dbPath, "normal", () => vectorTable.delete(`\`filePath\` IN (${escaped})`))
+          removedFiles += chunk.length
+          if (opts.syncCacheKey) {
+            for (const rel of chunk) {
+              opts.syncCacheKey(path.resolve(opts.unitDir, rel))
+            }
+            pendingFlush = true
+          }
+          if (opts.flushCache) {
+            try {
+              await opts.flushCache()
+              pendingFlush = false
+            } catch (err) {
+              log.warn("failed to flush hash cache after pruning chunk; will retry", { dbPath: this.dbPath, err })
+            }
+          }
+        }
+      } finally {
+        if (pendingFlush && opts.flushCache) {
+          await opts.flushCache().catch((err) => log.warn("failed to flush hash cache in maintenance finally", { err }))
+          pendingFlush = false
+        }
+      }
+      const totalAfter = await withNativeLock(this.dbPath, "normal", () => vectorTable.countRows())
+      removedChunks = Math.max(0, totalBefore - totalAfter)
+    }
+
+    if (opts.compact && !cancelled()) {
+      const cutoff = new Date(Date.now() - Math.max(0, opts.retentionMs ?? LANCEDB_CLEANUP_RETENTION_MS))
+      await withNativeLock(this.dbPath, "low", () =>
+        vectorTable.optimize({
+          cleanupOlderThan: cutoff,
+          deleteUnverified: false,
+        }),
+      )
+      if (metadataTable && !cancelled()) {
+        await withNativeLock(this.dbPath, "low", () =>
+          metadataTable.optimize({
+            cleanupOlderThan: cutoff,
+            deleteUnverified: false,
+          }),
+        )
+      }
+    }
+
+    const afterBytes = (await getDirectorySize(this.dbPath)).bytes
+    return {
+      removedFiles,
+      removedChunks,
+      beforeBytes,
+      afterBytes,
+      reclaimedBytes: Math.max(0, beforeBytes - afterBytes),
+      ...(cancelled() ? { skipped: "cancelled" as const } : {}),
     }
   }
 }

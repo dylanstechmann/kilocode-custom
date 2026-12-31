@@ -1,11 +1,19 @@
 export { CodeIndexManager } from "./manager"
 export { CodeIndexConfigManager, type IndexingConfigInput } from "./config-manager"
 export { CodeIndexStateManager, type IndexingState } from "./state-manager"
-export { CodeIndexSearchService } from "./search-service"
+export { CodeIndexSearchService, isAllowedSearchFile } from "./search-service"
 export { CodeIndexOrchestrator } from "./orchestrator"
 export { CodeIndexServiceFactory } from "./service-factory"
 export { CacheManager, computeCacheFilename } from "./cache-manager"
-export { LanceDBVectorStore, computeLanceDBName } from "./vector-store/lancedb-vector-store"
+export {
+  LanceDBVectorStore,
+  canonicalDbPath,
+  computeLanceDBName,
+  withNativeLock,
+  searchLanceDbStoreReadOnly,
+  type LanceNativeLane,
+  type ReadOnlySearchOptions,
+} from "./vector-store/lancedb-vector-store"
 export {
   collectionsManifestPath,
   compactVectorDatabase,
@@ -13,16 +21,26 @@ export {
   discoverVectorDatabases,
   extractSubfolderDatabase,
   getDirectorySize,
+  measureDirectorySizeBytes,
+  maintainOfflineVectorDatabase,
   mergeVectorDatabases,
   pruneVectorDatabase,
   readCollections,
+  readMaintenanceHistory,
+  recordMaintenanceHistory,
+  maintenanceHistoryPath,
   removeCollection,
+  resolveVirtualUnitMembers,
   tryAutoSliceSubfolderDatabase,
   upsertCollection,
   writeCollections,
+  AutoSliceTargetInUseError,
   type AutoSliceSubfolderResult,
   type CompactDatabaseResult,
   type ExtractSubfolderResult,
+  type MaintenanceHistoryEntry,
+  type MaintenanceHistoryFile,
+  type MaintenanceHistoryPatch,
   type MergeDatabaseResult,
   type MergeSourceDescriptor,
   type PruneDatabaseResult,
@@ -30,6 +48,8 @@ export {
   type VectorDatabaseInfo,
   type VectorDatabaseKind,
 } from "./vector-store/database-manager"
+export { findStaleCacheKeys, findStaleVectorPaths } from "./vector-store/stale-paths"
+export { sanitizeShortError } from "./shared/validation-helpers"
 export { resolveEmbeddingProfile, getEmbeddingProfileKey, type EmbeddingProfile } from "./embedding-profile"
 export { isTransientFsError, withFsRetry } from "./shared/fs-retry"
 export { Emitter, type Disposable } from "./runtime"
@@ -50,13 +70,21 @@ export { KILO_INDEXING_FEATURE } from "./embedders/kilo"
 
 export type { IEmbedder, EmbeddingResponse, EmbedderInfo, AvailableEmbedders } from "./interfaces/embedder"
 
-export type { IVectorStore, VectorStoreSearchResult, PointStruct, Payload } from "./interfaces/vector-store"
+export type {
+  IVectorStore,
+  VectorStoreSearchResult,
+  PointStruct,
+  Payload,
+  MaintainTablesOptions,
+  MaintainTablesResult,
+} from "./interfaces/vector-store"
 
 export type {
   ICodeParser,
   IDirectoryScanner,
   IFileWatcher,
   CodeBlock,
+  DirectoryScanResult,
   FileProcessingResult,
   BatchProcessingSummary,
 } from "./interfaces/file-processor"

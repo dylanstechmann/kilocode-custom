@@ -63,12 +63,7 @@ const mockLanceDBModule = {
 
 const mockLoadLanceDB = mock().mockResolvedValue(mockLanceDBModule)
 
-mock.module("@lancedb/lancedb", () => mockLanceDBModule)
-mock.module("../../../../src/indexing/vector-store/lancedb-loader", () => ({
-  loadLanceDB: mockLoadLanceDB,
-}))
-
-// Import module under test AFTER mock.module
+import * as lanceLoader from "../../../../src/indexing/vector-store/lancedb-loader"
 import { LanceDBVectorStore } from "../../../../src/indexing/vector-store/lancedb-vector-store"
 
 const workspacePath = path.join("mock", "workspace")
@@ -148,6 +143,7 @@ function resetAllMocks() {
 describe("LocalVectorStore", () => {
   beforeEach(() => {
     resetAllMocks()
+    spyOn(lanceLoader, "loadLanceDB").mockImplementation((...args) => mockLoadLanceDB(...args) as any)
     store = new LanceDBVectorStore(workspacePath, vectorSize, dbDirectory)
     // Patch LanceDB module directly for loadLanceDBModule
     // @ts-ignore
@@ -161,6 +157,7 @@ describe("LocalVectorStore", () => {
 
   afterEach(async () => {
     await store["closeConnect"]()
+    mock.restore()
   })
 
   describe("constructor", () => {
@@ -936,9 +933,9 @@ describe("LocalVectorStore", () => {
     })
 
     test("skipDelete still rejects invalid UUID point ids", async () => {
-      await expect(
-        store.upsertPoints([{ ...point(), id: "not-a-uuid" }], { skipDelete: true }),
-      ).rejects.toThrow("Invalid point id format")
+      await expect(store.upsertPoints([{ ...point(), id: "not-a-uuid" }], { skipDelete: true })).rejects.toThrow(
+        "Invalid point id format",
+      )
       expect(mockTable.add).not.toHaveBeenCalled()
     })
 

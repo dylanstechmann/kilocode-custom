@@ -14,6 +14,7 @@ import type {
   VectorStoreSearchResult,
 } from "../../../src/indexing/interfaces"
 import { Emitter } from "../../../src/indexing/runtime"
+import { normalizeIndexingStatus } from "../../../src/status"
 
 class Store {
   public clearCount = 0
@@ -453,6 +454,296 @@ describe("CodeIndexOrchestrator telemetry", () => {
     expect(store.bulkBegins).toBe(1)
     expect(store.bulkEnds).toEqual([true])
     expect(store.completeCount).toBe(1)
+    expect(orchestrator.state).toBe("Indexed")
+  })
+
+  test("marks partial and keeps watcher collecting on incremental embedding failures without throwing", async () => {
+    const partialCalls: Array<{ failedFiles: number; message?: string }> = []
+    const collecting: boolean[] = []
+    const store = new Store(true) as Store & IVectorStore
+    store.markIndexingPartial = async (opts: { failedFiles: number; message?: string }) => {
+      partialCalls.push(opts)
+    }
+    const endBulkCalls: Array<boolean | undefined> = []
+    store.endBulkWrite = async (opts?: { compact?: boolean }) => {
+      endBulkCalls.push(opts?.compact)
+    }
+    const watcher = new Watcher()
+    const origCollecting = watcher.setCollecting.bind(watcher)
+    watcher.setCollecting = (value: boolean) => {
+      collecting.push(value)
+      origCollecting(value)
+    }
+    const scanner = {
+      isCancelled: false,
+      async scanDirectory(
+        _dir: string,
+        onError?: (err: Error) => void,
+        onFilesIndexed?: (n: number) => void,
+        onFileParsed?: () => void,
+      ) {
+        onFileParsed?.()
+        onFileParsed?.()
+        onError?.(new Error("embed batch failed"))
+        onFilesIndexed?.(1)
+        return {
+          stats: { processed: 2, skipped: 0 },
+          totalBlockCount: 3,
+          failedEmbeddingFiles: 2,
+          firstEmbeddingError: "embed batch failed",
+        }
+      },
+      cancel() {},
+      updateBatchSegmentThreshold() {},
+    }
+    const stateManager = new CodeIndexStateManager()
+    const orchestrator = new CodeIndexOrchestrator(
+      createConfig(),
+      stateManager,
+      "/tmp/ws",
+      { async clearCacheFile() {}, async flush() {} } as unknown as CacheManager,
+      store,
+      scanner as unknown as DirectoryScanner,
+      watcher as unknown as IFileWatcher,
+    )
+
+    await orchestrator.startIndexing("manual")
+
+    expect(partialCalls).toEqual([{ failedFiles: 2, message: "embed batch failed" }])
+    expect(store.completeCount).toBe(0)
+    expect(store.incompleteCount).toBe(1) // pre-scan incomplete marker only; markIndexingPartial used instead
+    expect(endBulkCalls).toEqual([true])
+    expect(collecting.at(-1)).toBe(true)
+    expect(orchestrator.state).toBe("Standby")
+    expect(stateManager.getCurrentStatus().message).toContain("Incomplete: 2 file(s)")
+    expect(orchestrator.isScanInProgress()).toBe(false)
+    expect(orchestrator.getVectorStore()).toBe(store)
+  })
+
+  test("marks partial on full scan when failure rate is at or below 10%", async () => {
+    const partialCalls: Array<{ failedFiles: number; message?: string }> = []
+    const store = new Store(false) as Store & IVectorStore
+    store.markIndexingPartial = async (opts: { failedFiles: number; message?: string }) => {
+      partialCalls.push(opts)
+    }
+    const scanner = {
+      isCancelled: false,
+      async scanDirectory(
+        _dir: string,
+        onError?: (err: Error) => void,
+        onFilesIndexed?: (n: number) => void,
+        onFileParsed?: () => void,
+      ) {
+        for (let i = 0; i < 30; i++) onFileParsed?.()
+        onError?.(new Error("two files failed"))
+        onFilesIndexed?.(28)
+        return {
+          stats: { processed: 30, skipped: 0 },
+          totalBlockCount: 40,
+          failedEmbeddingFiles: 2,
+          firstEmbeddingError: "two files failed",
+        }
+      },
+      cancel() {},
+      updateBatchSegmentThreshold() {},
+    }
+    const orchestrator = new CodeIndexOrchestrator(
+      createConfig(),
+      new CodeIndexStateManager(),
+      "/tmp/ws",
+      { async clearCacheFile() {}, async flush() {} } as unknown as CacheManager,
+      store,
+      scanner as unknown as DirectoryScanner,
+      new Watcher() as unknown as IFileWatcher,
+    )
+
+    await orchestrator.startIndexing("manual")
+    expect(partialCalls).toHaveLength(1)
+    expect(partialCalls[0]?.failedFiles).toBe(2)
+    expect(store.completeCount).toBe(0)
+    expect(orchestrator.state).toBe("Standby")
+  })
+
+  test("falls back to markIndexingIncomplete when store lacks markIndexingPartial", async () => {
+    const store = new Store(true)
+    const scanner = {
+      isCancelled: false,
+      async scanDirectory(
+        _dir: string,
+        onError?: (err: Error) => void,
+        onFilesIndexed?: (n: number) => void,
+        onFileParsed?: () => void,
+      ) {
+        onFileParsed?.()
+        onError?.(new Error("one failed"))
+        onFilesIndexed?.(0)
+        return {
+          stats: { processed: 1, skipped: 0 },
+          totalBlockCount: 2,
+          failedEmbeddingFiles: 1,
+          firstEmbeddingError: "one failed",
+        }
+      },
+      cancel() {},
+      updateBatchSegmentThreshold() {},
+    }
+    const orchestrator = new CodeIndexOrchestrator(
+      createConfig(),
+      new CodeIndexStateManager(),
+      "/tmp/ws",
+      { async clearCacheFile() {}, async flush() {} } as unknown as CacheManager,
+      store as unknown as IVectorStore,
+      scanner as unknown as DirectoryScanner,
+      new Watcher() as unknown as IFileWatcher,
+    )
+
+    await orchestrator.startIndexing("manual")
+    expect(store.incompleteCount).toBe(2) // pre-scan marker + partial fallback markIndexingIncomplete
+    expect(store.completeCount).toBe(0)
+    expect(orchestrator.state).toBe("Standby")
+  })
+
+  test("keeps normal completion when failedEmbeddingFiles is zero", async () => {
+    const store = new Store(true)
+    let partial = 0
+    store.markIndexingPartial = async () => {
+      partial++
+    }
+    const scanner = {
+      isCancelled: false,
+      async scanDirectory() {
+        return { stats: { processed: 2, skipped: 0 }, totalBlockCount: 4, failedEmbeddingFiles: 0 }
+      },
+      cancel() {},
+      updateBatchSegmentThreshold() {},
+    }
+    const orchestrator = new CodeIndexOrchestrator(
+      createConfig(),
+      new CodeIndexStateManager(),
+      "/tmp/ws",
+      { async clearCacheFile() {}, async flush() {} } as unknown as CacheManager,
+      store as unknown as IVectorStore,
+      scanner as unknown as DirectoryScanner,
+      new Watcher() as unknown as IFileWatcher,
+    )
+    await orchestrator.startIndexing("manual")
+    expect(partial).toBe(0)
+    expect(store.completeCount).toBe(1)
+    expect(orchestrator.state).toBe("Indexed")
+  })
+
+  test("keeps partial Standby and incomplete metadata across watcher batches and narrow scans until full rescan heals", async () => {
+    const partialCalls: Array<{ failedFiles: number; message?: string }> = []
+    const collecting: boolean[] = []
+    let storeState: "partial" | "complete" = "complete"
+    let failEmbeds = true
+
+    const store = new Store(true) as Store & IVectorStore
+    store.getIndexingState = async () => storeState
+    store.markIndexingPartial = async (opts: { failedFiles: number; message?: string }) => {
+      partialCalls.push(opts)
+    }
+    store.endBulkWrite = async () => {}
+
+    const watcher = new Watcher()
+    let isCollecting = false
+    watcher.setCollecting = (value: boolean) => {
+      isCollecting = value
+      collecting.push(value)
+    }
+
+    const scanner = {
+      isCancelled: false,
+      async scanDirectory(
+        _dir: string,
+        onError?: (err: Error) => void,
+        onFilesIndexed?: (n: number) => void,
+        onFileParsed?: () => void,
+      ) {
+        onFileParsed?.()
+        onFileParsed?.()
+        if (failEmbeds) {
+          onError?.(new Error("embed batch failed"))
+          onFilesIndexed?.(1)
+          return { stats: { processed: 2, skipped: 0 }, totalBlockCount: 3, failedEmbeddingFiles: 1 }
+        }
+        onFilesIndexed?.(2)
+        return { stats: { processed: 2, skipped: 0 }, totalBlockCount: 3, failedEmbeddingFiles: 0 }
+      },
+      cancel() {},
+      updateBatchSegmentThreshold() {},
+    }
+    const stateManager = new CodeIndexStateManager()
+    const orchestrator = new CodeIndexOrchestrator(
+      createConfig(),
+      stateManager,
+      "/tmp/ws",
+      { async clearCacheFile() {}, async flush() {}, getAllHashes: () => ({}) } as unknown as CacheManager,
+      store,
+      scanner as unknown as DirectoryScanner,
+      watcher as unknown as IFileWatcher,
+    )
+    const normalized = () =>
+      normalizeIndexingStatus({
+        isFeatureEnabled: true,
+        isFeatureConfigured: true,
+        getCurrentStatus: () => stateManager.getCurrentStatus(),
+      })
+
+    await orchestrator.startIndexing("manual")
+    expect(orchestrator.state).toBe("Standby")
+    expect(stateManager.getCurrentStatus().message).toContain("Incomplete: 1 file(s)")
+    expect(isCollecting).toBe(true)
+    expect(store.completeCount).toBe(0)
+
+    // Unrelated healthy watcher batch must NOT flip status to Indexing/Indexed/Complete.
+    watcher.onDidStartBatchProcessing.fire(["/tmp/ws/other.ts"])
+    watcher.onBatchProgressUpdate.fire({ processedInBatch: 0, totalInBatch: 1, currentFile: "/tmp/ws/other.ts" })
+    expect(orchestrator.state).toBe("Standby")
+    expect(stateManager.getCurrentStatus().message).toContain("Incomplete:")
+    watcher.onBatchProgressUpdate.fire({ processedInBatch: 1, totalInBatch: 1, currentFile: "/tmp/ws/other.ts" })
+    watcher.onDidFinishBatchProcessing.fire({
+      processedFiles: [{ path: "/tmp/ws/other.ts", status: "success" }],
+    })
+    watcher.onBatchProgressUpdate.fire({ processedInBatch: 1, totalInBatch: 1 })
+    watcher.onBatchProgressUpdate.fire({ processedInBatch: 0, totalInBatch: 0 })
+    expect(orchestrator.state).toBe("Standby")
+    expect(stateManager.getCurrentStatus().message).toContain("Incomplete: 1 file(s)")
+    expect(normalized().state).toBe("Standby")
+    expect(store.completeCount).toBe(0)
+    expect(isCollecting).toBe(true)
+
+    // Watcher batch with non-fatal failures refreshes partial metadata and stays Standby Incomplete.
+    watcher.onDidFinishBatchProcessing.fire({
+      processedFiles: [{ path: "/tmp/ws/b.ts", status: "error", error: new Error("rate limited") }],
+      batchError: new Error("rate limited"),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(orchestrator.state).toBe("Standby")
+    expect(stateManager.getCurrentStatus().message).toContain("Incomplete:")
+    expect(partialCalls.at(-1)?.message).toBe("rate limited")
+    expect(store.completeCount).toBe(0)
+    expect(isCollecting).toBe(true)
+
+    // Narrow incremental _runScan while partial pending: never calls markIndexingComplete or heals metadata.
+    storeState = "complete"
+    await orchestrator.startIndexing("manual")
+    expect(store.completeCount).toBe(0)
+    expect(orchestrator.state).toBe("Standby")
+    expect(stateManager.getCurrentStatus().message).toContain("Incomplete:")
+    expect(store.incompleteCount).toBe(1) // only the initial resuming pre-scan marker, not narrow incremental
+
+    // Explicit rescan on partial store takes full/resuming path and heals once failedEmbeddingFiles === 0.
+    storeState = "partial"
+    failEmbeds = false
+    await orchestrator.startIndexing("manual")
+    expect(store.completeCount).toBe(1)
+    expect(orchestrator.state).toBe("Indexed")
+    expect(normalized().state).toBe("Complete")
+
+    // Flag cleared: subsequent watcher batches resume normal Indexed bookkeeping.
+    watcher.onDidStartBatchProcessing.fire(["/tmp/ws/c.ts"])
+    watcher.onBatchProgressUpdate.fire({ processedInBatch: 1, totalInBatch: 1 })
     expect(orchestrator.state).toBe("Indexed")
   })
 })
