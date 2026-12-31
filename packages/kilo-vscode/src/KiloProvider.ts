@@ -223,6 +223,7 @@ import type { KiloProviderOptions } from "./kilo-provider/options"
 import { watchRestore } from "./kilo-provider/prompt-focus"
 import type { ProjectRef, SessionRef, WorktreeRef } from "./agent-manager/project/route"
 import { indexingConsentStore, registeredProjects } from "./indexing-consent"
+import { readVectorDbCache, writeVectorDbCache } from "./kilo-provider/vector-db-cache"
 import { fetchKiloEmbeddingModelCatalog } from "@kilocode/kilo-gateway"
 import { fetchImageModels } from "./image-generation/models"
 import { fetchSpeechToTextModels } from "./speech-to-text/catalog"
@@ -725,6 +726,8 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
   private activeDraftIndexing = new Map<string, SessionIndexingOverride>()
   private vectorDbRequestSeq = 0
   private vectorDbPollInFlight: Promise<void> | null = null
+  private vectorDbCacheSeeded = false
+  private vectorDbHasFresh = false
   private lastVectorDbMeta: { workspacePath: string; lancedbDirectory: string } = {
     workspacePath: "",
     lancedbDirectory: "",
@@ -1138,6 +1141,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     _token: vscode.CancellationToken,
   ) {
     this.isWebviewReady = false
+    this.vectorDbRequestSeq += 1
+    this.vectorDbPollInFlight = null
+    this.vectorDbCacheSeeded = false
+    this.vectorDbHasFresh = false
     this.view = webviewView
     this.panel = undefined
     this.webview = webviewView.webview
@@ -1173,6 +1180,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
   public resolveWebviewPanel(panel: vscode.WebviewPanel): void {
     // WebviewPanel can be restored/reloaded; ensure we don't treat it as ready prematurely.
     this.isWebviewReady = false
+    this.vectorDbRequestSeq += 1
+    this.vectorDbPollInFlight = null
+    this.vectorDbCacheSeeded = false
+    this.vectorDbHasFresh = false
     this.panel = panel
     this.view = undefined
     this.webview = panel.webview
@@ -3423,9 +3434,23 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     if (!config) return null
     const dir = this.getWorkspaceDirectory(this.currentSession?.id)
     if (!dir) return null
-    const root = this.extensionContext ? (await indexingConsentStore(this.extensionContext).project(dir)).root : dir
+    const root = path.resolve(
+      this.extensionContext ? (await indexingConsentStore(this.extensionContext).project(dir)).root : dir,
+    )
     const auth = Buffer.from(`kilo:${config.password}`).toString("base64")
     return { baseUrl: config.baseUrl, auth, root }
+  }
+
+  private async resolveVectorDbCacheRoot(): Promise<string | null> {
+    const dir = this.getWorkspaceDirectory(this.currentSession?.id)
+    if (!dir) return null
+    try {
+      const root = this.extensionContext ? (await indexingConsentStore(this.extensionContext).project(dir)).root : dir
+      return path.resolve(root)
+    } catch (error) {
+      console.warn("[Kilo New] KiloProvider: Failed to resolve Globe cache root:", getErrorMessage(error))
+      return null
+    }
   }
 
   private postVectorDatabaseMutationResult(
@@ -3439,6 +3464,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       return sum + (typeof rec?.diskBytes === "number" && Number.isFinite(rec.diskBytes) ? rec.diskBytes : 0)
     }, 0)
     this.vectorDbRequestSeq += 1
+    this.vectorDbHasFresh = true
     this.postMessage({
       type: "vectorDatabasesLoaded",
       workspacePath: this.lastVectorDbMeta.workspacePath || root,
@@ -3447,6 +3473,12 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       databases: result.databases,
       ...(result.ok ? { message: result.message } : { error: result.message }),
     })
+    if (result.ok && this.extensionContext) {
+      void writeVectorDbCache(this.extensionContext.globalState, root, {
+        lancedbDirectory: this.lastVectorDbMeta.lancedbDirectory,
+        databases: result.databases,
+      })
+    }
     return true
   }
 
@@ -3465,14 +3497,35 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     if (!notice && this.vectorDbPollInFlight) {
       return this.vectorDbPollInFlight
     }
+    const seq = ++this.vectorDbRequestSeq
     const run = (async () => {
-      const target = await this.resolveVectorDbRoot()
-      if (!target) {
-        this.postVectorDatabaseNotConnected(notice?.error ?? "Server is not connected yet.")
-        return
+      const pendingTarget = this.resolveVectorDbRoot().then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
+      if (!notice && !this.vectorDbCacheSeeded && !this.vectorDbHasFresh && this.extensionContext) {
+        this.vectorDbCacheSeeded = true
+        const cacheRoot = await this.resolveVectorDbCacheRoot()
+        const cached = cacheRoot ? readVectorDbCache(this.extensionContext.globalState, cacheRoot) : null
+        if (cached && seq === this.vectorDbRequestSeq && !this.vectorDbHasFresh) {
+          this.postMessage({
+            type: "vectorDatabasesLoaded",
+            ...cached,
+            cached: true,
+          })
+        }
       }
-      const seq = ++this.vectorDbRequestSeq
+      let root = this.lastVectorDbMeta.workspacePath
       try {
+        const outcome = await pendingTarget
+        if (!outcome.ok) throw outcome.error
+        const target = outcome.value
+        if (seq !== this.vectorDbRequestSeq) return
+        if (!target) {
+          this.postVectorDatabaseNotConnected(notice?.error ?? "Server is not connected yet.")
+          return
+        }
+        root = target.root
         const res = await fetch(`${target.baseUrl}/indexing/databases`, {
           method: "GET",
           headers: {
@@ -3489,6 +3542,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           databases: unknown[]
         }
         if (seq !== this.vectorDbRequestSeq) return
+        this.vectorDbHasFresh = true
         this.lastVectorDbMeta = {
           workspacePath: data.workspacePath || target.root,
           lancedbDirectory: data.lancedbDirectory || "",
@@ -3502,13 +3556,19 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           ...(notice?.message ? { message: notice.message } : {}),
           ...(notice?.error ? { error: notice.error } : {}),
         })
+        if (this.extensionContext) {
+          await writeVectorDbCache(this.extensionContext.globalState, target.root, {
+            lancedbDirectory: data.lancedbDirectory,
+            databases: data.databases,
+          })
+        }
       } catch (error) {
         if (seq !== this.vectorDbRequestSeq) return
         const msg = getErrorMessage(error) || "Failed to load vector databases"
         console.error("[Kilo New] KiloProvider: Failed to load vector databases:", error)
         this.postMessage({
           type: "vectorDatabasesLoaded",
-          workspacePath: target.root,
+          workspacePath: root || this.lastVectorDbMeta.workspacePath,
           lancedbDirectory: this.lastVectorDbMeta.lancedbDirectory,
           totalDiskBytes: 0,
           databases: [],
@@ -3518,10 +3578,11 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     })()
 
     if (!notice) {
-      this.vectorDbPollInFlight = run.finally(() => {
-        if (this.vectorDbPollInFlight === run) this.vectorDbPollInFlight = null
+      const tracked = run.finally(() => {
+        if (this.vectorDbPollInFlight === tracked) this.vectorDbPollInFlight = null
       })
-      return this.vectorDbPollInFlight
+      this.vectorDbPollInFlight = tracked
+      return tracked
     }
     return run
   }

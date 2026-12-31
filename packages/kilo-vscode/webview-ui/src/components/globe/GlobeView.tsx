@@ -22,7 +22,7 @@ import { useVSCode } from "../../context/vscode"
 import { useServer } from "../../context/server"
 import { useSession } from "../../context/session"
 import { useTabConfig } from "../../context/tab-config"
-import { formatIndexingLabel, indexingTone, useIndexing } from "../../context/indexing"
+import { useIndexing } from "../../context/indexing"
 import { COMPOSER } from "../../context/session-model-store"
 import { compactIndexingOverride } from "../../context/tab-config-utils"
 import type { ExtensionMessage, IndexingProvider, IndexingWatcherMode, VectorDatabaseEntry } from "../../types/messages"
@@ -31,6 +31,7 @@ import {
   buildOverrideForDatabase,
   findAutoSlicePreview,
   formatDiskBytes,
+  globeStatusPresentation,
   isDatabaseActiveForTab,
   validateMergeSelection,
 } from "./globe-helpers"
@@ -57,6 +58,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
   const indexing = useIndexing()
 
   const [loading, setLoading] = createSignal(true)
+  const [hasFreshData, setHasFreshData] = createSignal(false)
   const [busyId, setBusyId] = createSignal<string | null>(null)
   const [databases, setDatabases] = createSignal<VectorDatabaseEntry[]>([])
   const [totalDiskBytes, setTotalDiskBytes] = createSignal(0)
@@ -145,7 +147,16 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     const unsubscribe = vscode.onMessage((msg: ExtensionMessage) => {
       if (msg.type !== "vectorDatabasesLoaded") return
       setLoading(false)
+      if (msg.cached) {
+        if (!msg.error || msg.databases.length > 0) {
+          setDatabases(msg.databases)
+          setTotalDiskBytes(msg.totalDiskBytes)
+        }
+        if (msg.lancedbDirectory) setLancedbDirectory(msg.lancedbDirectory)
+        return
+      }
       setBusyId(null)
+      if (!msg.error) setHasFreshData(true)
       if (!msg.error || msg.databases.length > 0) {
         setDatabases(msg.databases)
         setTotalDiskBytes(msg.totalDiskBytes)
@@ -196,7 +207,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
       server.isConnected,
       (connected, prev) => {
         if (!connected || prev !== false) return
-        if (databases().length === 0 && !busyId()) {
+        if ((!hasFreshData() || databases().length === 0) && !busyId()) {
           vscode.postMessage({ type: "requestVectorDatabases" })
         }
       },
@@ -772,8 +783,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                 {(db) => {
                   const active = () => isDatabaseActiveForTab(db, currentTabOverride())
                   const busy = () => busyId() === db.id
-                  const tone = () => indexingTone(db.status)
-                  const label = () => formatIndexingLabel(db.status)
+                  const badge = () => globeStatusPresentation(db)
                   const clearConfirming = () => confirmKey() === `${db.id}:clear`
                   const deleteConfirming = () => confirmKey() === `${db.id}:delete`
 
@@ -787,7 +797,17 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                             <span class="globe-badge globe-badge--active">Active in this tab</span>
                           </Show>
                         </div>
-                        <span class={`indexing-status-badge indexing-status-badge--${tone()}`}>{label()}</span>
+                        <div class="globe-card-status">
+                          <span
+                            class={`indexing-status-badge indexing-status-badge--${badge().tone}`}
+                            title={badge().title}
+                          >
+                            {badge().label}
+                          </span>
+                          <Show when={badge().detail}>
+                            {(detail) => <span class="globe-status-detail">{detail()}</span>}
+                          </Show>
+                        </div>
                       </div>
 
                       <div class="globe-scopes">

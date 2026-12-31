@@ -1,7 +1,9 @@
 import { describe, expect, it, spyOn } from "bun:test"
+import * as path from "node:path"
 import type { Config } from "@kilocode/sdk/v2/client"
 import { indexingConsentStore, type IndexingProject } from "../../src/indexing-consent"
 import { fetchSnapshot } from "../../src/kilo-provider/config-snapshot"
+import { VECTOR_DB_CACHE_KEY, writeVectorDbCache } from "../../src/kilo-provider/vector-db-cache"
 
 // vscode mock is provided by the shared preload (tests/setup/vscode-mock.ts)
 const { KiloProvider } = await import("../../src/KiloProvider")
@@ -847,7 +849,12 @@ describe("KiloProvider indexing refresh", () => {
             headers: { "Content-Type": "application/json" },
           })
         }
-        return Response.json({ workspacePath: "/repo", lancedbDirectory: "/tmp/lance", totalDiskBytes: 0, databases: [] })
+        return Response.json({
+          workspacePath: "/repo",
+          lancedbDirectory: "/tmp/lance",
+          totalDiskBytes: 0,
+          databases: [],
+        })
       }) as typeof fetch
 
       try {
@@ -933,6 +940,604 @@ describe("KiloProvider indexing refresh", () => {
       } finally {
         globalThis.fetch = original
       }
+    })
+
+    describe("Globe cold-load cache and poll lifecycle", () => {
+      type Loaded = {
+        cached?: boolean
+        error?: string
+        totalDiskBytes?: number
+        databases: Array<Record<string, unknown> & { status: Record<string, unknown> }>
+      }
+
+      const loaded = (messages: Array<Record<string, unknown>>): Loaded[] =>
+        messages.filter((m) => m.type === "vectorDatabasesLoaded").map((m) => m as unknown as Loaded)
+
+      const dbRow = (extra: Record<string, unknown> = {}) => ({
+        id: "db-a",
+        name: "alpha",
+        kind: "unit",
+        workspacePath: "/repo",
+        includePaths: ["pkg-a"],
+        provider: "openai-compatible",
+        modelId: "qwen-embed",
+        dimension: 1024,
+        diskBytes: 2048,
+        chunkCount: 120,
+        fileCount: 12,
+        complete: true,
+        running: false,
+        status: {
+          state: "Complete",
+          message: "Indexed (120 chunks)",
+          processedFiles: 12,
+          totalFiles: 12,
+          percent: 100,
+        },
+        ...extra,
+      })
+
+      const body = (databases: unknown[], root = "/repo") =>
+        Response.json({
+          workspacePath: root,
+          lancedbDirectory: "/tmp/lance-test",
+          totalDiskBytes: databases.length * 2048,
+          databases,
+        })
+
+      function cacheFixture(root = "/repo", mem: Map<string, unknown> = new Map()) {
+        const globalState = {
+          get: <T>(key: string) => mem.get(key) as T | undefined,
+          update: async (key: string, value: unknown) => {
+            if (value === undefined) mem.delete(key)
+            else mem.set(key, value)
+          },
+        }
+        const context = { globalState }
+        const store = indexingConsentStore(context as never)
+        store.project = async () => ({ id: "prj-test", root: path.resolve(root), label: "Project" })
+        const client = {
+          kilo: { profile: async () => ({ data: null }) },
+          config: { warnings: async () => ({ data: [] }) },
+        }
+        const state = { connected: true }
+        const service = {
+          getClient: () => client,
+          getServerConfig: () => (state.connected ? { baseUrl: "http://127.0.0.1:9999", password: "secret" } : null),
+          getServerInfo: () => null,
+          getConnectionError: () => null,
+          resolveEventSessionId: () => undefined,
+        }
+        const provider = new KiloProvider({} as never, service as never, context as never)
+        const internal = provider as unknown as Internals & { vectorDbPollInFlight: Promise<void> | null }
+        const messages: Array<Record<string, unknown>> = []
+        provider.postMessage = (message) => void messages.push(message as Record<string, unknown>)
+        provider.setSessionDirectory("ses_globe_cache", root)
+        internal.currentSession = { id: "ses_globe_cache" }
+        const globe = internal as unknown as GlobeInternals
+        return {
+          internal,
+          globalState,
+          state,
+          messages,
+          mem,
+          globe,
+          load: (notice?: { message?: string; error?: string }) => globe.handleRequestVectorDatabases(notice),
+        }
+      }
+
+      it("clears vectorDbPollInFlight after success and error and refetches on sequential non-overlapping requests", async () => {
+        const f = cacheFixture()
+        const original = globalThis.fetch
+        const logSpy = spyOn(console, "error").mockImplementation(() => {})
+        let calls = 0
+
+        globalThis.fetch = (async () => {
+          calls += 1
+          if (calls === 3) throw new Error("boom-network")
+          return body([dbRow({ id: `row-${calls}`, chunkCount: calls * 10 })])
+        }) as typeof fetch
+
+        try {
+          await f.load()
+          expect(f.internal.vectorDbPollInFlight).toBeNull()
+          expect(calls).toBe(1)
+
+          await f.load()
+          expect(f.internal.vectorDbPollInFlight).toBeNull()
+          expect(calls).toBe(2)
+          expect(loaded(f.messages).map((m) => m.databases.at(0)?.id)).toEqual(["row-1", "row-2"])
+
+          await f.load()
+          expect(f.internal.vectorDbPollInFlight).toBeNull()
+          expect(loaded(f.messages)).toHaveLength(3)
+          expect(loaded(f.messages).at(-1)?.error).toBe("boom-network")
+
+          await f.load()
+          expect(f.internal.vectorDbPollInFlight).toBeNull()
+          expect(calls).toBe(4)
+          expect(loaded(f.messages).at(-1)?.databases.at(0)?.id).toBe("row-4")
+          expect(loaded(f.messages).every((m) => !m.cached)).toBe(true)
+        } finally {
+          logSpy.mockRestore()
+          globalThis.fetch = original
+        }
+      })
+
+      it("recovers from disconnected/null first request on connected second request and seeds cache only once", async () => {
+        const f = cacheFixture("/repo")
+        await writeVectorDbCache(f.globalState, "/repo", {
+          lancedbDirectory: "/tmp/lance-test",
+          databases: [dbRow({ id: "cached-77", chunkCount: 77 })],
+        })
+        const original = globalThis.fetch
+        let gets = 0
+        globalThis.fetch = (async () => {
+          gets += 1
+          return body([dbRow({ id: "fresh-88", chunkCount: 88 })])
+        }) as typeof fetch
+
+        try {
+          f.state.connected = false
+          await f.load()
+          expect(f.internal.vectorDbPollInFlight).toBeNull()
+          const first = loaded(f.messages)
+          expect(first).toHaveLength(2)
+          expect(first.at(0)).toMatchObject({ cached: true, databases: [{ id: "cached-77" }] })
+          expect(first.at(1)?.error).toBe("Server is not connected yet.")
+          expect(gets).toBe(0)
+
+          f.state.connected = true
+          await f.load()
+          expect(f.internal.vectorDbPollInFlight).toBeNull()
+          expect(gets).toBe(1)
+          const all = loaded(f.messages)
+          expect(all).toHaveLength(3)
+          expect(all.at(-1)).toMatchObject({ databases: [{ id: "fresh-88" }] })
+          expect(all.filter((m) => m.cached)).toHaveLength(1)
+        } finally {
+          globalThis.fetch = original
+        }
+      })
+
+      it("catches root-resolution rejection, posts an error, clears in-flight state, and succeeds later", async () => {
+        const f = cacheFixture()
+        const original = globalThis.fetch
+        const logSpy = spyOn(console, "error").mockImplementation(() => {})
+        f.globe.resolveVectorDbRoot = async () => {
+          throw new Error("git root resolution failed")
+        }
+        globalThis.fetch = (async () => body([dbRow({ id: "after-root-error" })])) as typeof fetch
+
+        try {
+          await expect(f.load()).resolves.toBeUndefined()
+          expect(f.internal.vectorDbPollInFlight).toBeNull()
+          expect(loaded(f.messages)).toHaveLength(1)
+          expect(loaded(f.messages).at(0)?.error).toBe("git root resolution failed")
+
+          f.globe.resolveVectorDbRoot = async () => ({
+            baseUrl: "http://127.0.0.1:9999",
+            auth: "dGVzdA==",
+            root: "/repo",
+          })
+          await f.load()
+          expect(f.internal.vectorDbPollInFlight).toBeNull()
+          expect(loaded(f.messages).at(-1)?.databases.at(0)?.id).toBe("after-root-error")
+          expect(loaded(f.messages).at(-1)?.error).toBeUndefined()
+        } finally {
+          logSpy.mockRestore()
+          globalThis.fetch = original
+        }
+      })
+
+      it("prevents delayed root resolution or late root rejection from clobbering newer responses or mutations", async () => {
+        const original = globalThis.fetch
+        const logSpy = spyOn(console, "error").mockImplementation(() => {})
+        try {
+          // Older root resolves after newer request response
+          const older = cacheFixture("/repo-old")
+          const slow = Promise.withResolvers<{ baseUrl: string; auth: string; root: string }>()
+          const fast = Promise.withResolvers<{ baseUrl: string; auth: string; root: string }>()
+          const roots = [() => slow.promise, () => fast.promise]
+          older.globe.resolveVectorDbRoot = async () => {
+            const next = roots.shift()
+            if (next) return next()
+            return { baseUrl: "http://127.0.0.1:9999", auth: "dGVzdA==", root: "/repo" }
+          }
+          let gets = 0
+          globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+            gets += 1
+            const headers = (init?.headers ?? {}) as Record<string, string>
+            const dir = decodeURIComponent(headers["x-kilo-directory"] ?? "")
+            return body([dbRow({ id: `from-${dir}`, workspacePath: dir })], dir)
+          }) as typeof fetch
+
+          const first = older.load()
+          const second = older.load({ message: "manual refresh" })
+          fast.resolve({ baseUrl: "http://127.0.0.1:9999", auth: "dGVzdA==", root: "/repo-new" })
+          await second
+          slow.resolve({ baseUrl: "http://127.0.0.1:9999", auth: "dGVzdA==", root: "/repo-old" })
+          await first
+          expect(gets).toBe(1)
+          expect(loaded(older.messages).map((m) => m.databases.at(0)?.id)).toEqual(["from-/repo-new"])
+          expect(older.internal.vectorDbPollInFlight).toBeNull()
+
+          // Older root rejects after newer mutation succeeds
+          const nextFixture = cacheFixture("/repo")
+          const late = Promise.withResolvers<{ baseUrl: string; auth: string; root: string }>()
+          let rootCalls = 0
+          nextFixture.globe.resolveVectorDbRoot = async () => {
+            rootCalls += 1
+            if (rootCalls === 1) return late.promise
+            return { baseUrl: "http://127.0.0.1:9999", auth: "dGVzdA==", root: "/repo" }
+          }
+          const posts: string[] = []
+          globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+            const method = init?.method ?? "GET"
+            posts.push(method)
+            if (method === "POST") {
+              return Response.json({ ok: true, message: "Done", databases: [dbRow({ id: "from-mutation" })] })
+            }
+            return body([dbRow({ id: "from-stale-get" })])
+          }) as typeof fetch
+
+          const pendingGet = nextFixture.load()
+          await nextFixture.globe.handleCreateVectorDatabase({ includePaths: ["pkg-a"] })
+          late.reject(new Error("late root rejection"))
+          await expect(pendingGet).resolves.toBeUndefined()
+          expect(nextFixture.internal.vectorDbPollInFlight).toBeNull()
+          expect(posts).toEqual(["POST"])
+          const msgs = loaded(nextFixture.messages)
+          expect(msgs).toHaveLength(1)
+          expect(msgs.at(0)?.databases.at(0)?.id).toBe("from-mutation")
+          expect(msgs.at(0)?.error).toBeUndefined()
+        } finally {
+          logSpy.mockRestore()
+          globalThis.fetch = original
+        }
+      })
+
+      it("posts sanitized cached data before a delayed fresh GET resolves and lets fresh success overwrite cache", async () => {
+        const seed = cacheFixture("/repo")
+        const original = globalThis.fetch
+        const live = dbRow({
+          id: "live-partial",
+          chunkCount: 1200,
+          fileCount: 50,
+          complete: false,
+          running: true,
+          status: { state: "In Progress", message: "Indexing files", processedFiles: 20, totalFiles: 50, percent: 40 },
+          codeChunk: "SECRET_CODE_CHUNK",
+          vector: [0.1, 0.2],
+          apiKey: "SECRET_KEY_DO_NOT_STORE",
+        })
+        globalThis.fetch = (async () =>
+          body([
+            live,
+            dbRow({ id: "partial-db", complete: false, chunkCount: 55, fileCount: 6 }),
+            dbRow({ id: "virtual-db", kind: "virtual", diskBytes: 99999 }),
+          ])) as typeof fetch
+
+        try {
+          await seed.load()
+          expect(loaded(seed.messages).at(0)?.databases.at(0)?.running).toBe(true)
+          const storedRaw = JSON.stringify(seed.mem.get(VECTOR_DB_CACHE_KEY))
+          expect(storedRaw).not.toContain("SECRET_CODE_CHUNK")
+          expect(storedRaw).not.toContain("SECRET_KEY_DO_NOT_STORE")
+          expect(storedRaw).not.toContain("In Progress")
+          expect(storedRaw).not.toContain("apiKey")
+
+          const reloaded = cacheFixture("/repo", seed.mem)
+          const fresh = Promise.withResolvers<Response>()
+          globalThis.fetch = (async () => fresh.promise) as typeof fetch
+          const pending = reloaded.load()
+          await new Promise((r) => setTimeout(r, 0))
+
+          const early = loaded(reloaded.messages)
+          expect(early).toHaveLength(1)
+          expect(early.at(0)?.cached).toBe(true)
+          expect(early.at(0)?.totalDiskBytes).toBe(2 * 2048)
+          const rows = early.at(0)?.databases ?? []
+          const liveCached = rows.find((r) => r.id === "live-partial")
+          expect(liveCached?.running).toBe(false)
+          expect(liveCached?.status).toMatchObject({
+            state: "Standby",
+            message: `Partial index (${(1200).toLocaleString()} chunks, resumable)`,
+          })
+          const partialCached = rows.find((r) => r.id === "partial-db")
+          expect(partialCached?.status).toMatchObject({
+            state: "Standby",
+            message: "Partial index (55 chunks, resumable)",
+          })
+          expect(JSON.stringify(early.at(0))).not.toContain("codeChunk")
+          expect(JSON.stringify(early.at(0))).not.toContain("apiKey")
+
+          fresh.resolve(body([dbRow({ id: "authoritative-fresh", chunkCount: 333, complete: true })]))
+          await pending
+          const all = loaded(reloaded.messages)
+          expect(all).toHaveLength(2)
+          expect(all.at(-1)?.cached).toBeUndefined()
+          expect(all.at(-1)?.databases.at(0)).toMatchObject({ id: "authoritative-fresh", chunkCount: 333 })
+          const afterWrite = JSON.stringify(reloaded.mem.get(VECTOR_DB_CACHE_KEY))
+          expect(afterWrite).toContain("authoritative-fresh")
+          expect(afterWrite).not.toContain("live-partial")
+        } finally {
+          globalThis.fetch = original
+        }
+      })
+
+      it("derives non-live Complete, Standby, and Disabled statuses on read even from tampered stored statuses", async () => {
+        const root = path.resolve("/repo")
+        const mem = new Map<string, unknown>([
+          [
+            VECTOR_DB_CACHE_KEY,
+            {
+              version: 1,
+              roots: {
+                [root]: {
+                  root,
+                  savedAt: Date.now(),
+                  lancedbDirectory: "/tmp/lance",
+                  databases: [
+                    dbRow({ id: "c", complete: true, chunkCount: 42, fileCount: 5, running: true }),
+                    dbRow({ id: "p", complete: false, chunkCount: 9, fileCount: 3, running: true }),
+                    dbRow({ id: "z", complete: false, chunkCount: 0, fileCount: 0, running: true }),
+                    dbRow({
+                      id: "e",
+                      complete: false,
+                      chunkCount: 5,
+                      fileCount: 2,
+                      running: false,
+                      status: { state: "Error", message: "old error", processedFiles: 0, totalFiles: 2, percent: 0 },
+                    }),
+                  ],
+                },
+              },
+            },
+          ],
+        ])
+        const f = cacheFixture("/repo", mem)
+        const original = globalThis.fetch
+        const fresh = Promise.withResolvers<Response>()
+        globalThis.fetch = (async () => fresh.promise) as typeof fetch
+        try {
+          const pending = f.load()
+          await new Promise((r) => setTimeout(r, 0))
+          const msg = loaded(f.messages).at(0)
+          expect(msg?.cached).toBe(true)
+          const byId = (id: string) => msg?.databases.find((d) => d.id === id)
+          expect(byId("c")).toMatchObject({
+            running: false,
+            status: {
+              state: "Complete",
+              message: "Indexed (42 chunks)",
+              processedFiles: 5,
+              totalFiles: 5,
+              percent: 100,
+            },
+          })
+          expect(byId("p")).toMatchObject({
+            running: false,
+            status: {
+              state: "Standby",
+              message: "Partial index (9 chunks, resumable)",
+              processedFiles: 3,
+              totalFiles: 3,
+              percent: 0,
+            },
+          })
+          expect(byId("z")).toMatchObject({
+            running: false,
+            status: { state: "Disabled", message: "Not indexed yet.", processedFiles: 0, totalFiles: 0, percent: 0 },
+          })
+          expect(byId("e")?.running).toBe(false)
+          expect(byId("e")?.status.state).toBe("Standby")
+          fresh.resolve(body([]))
+          await pending
+        } finally {
+          globalThis.fetch = original
+        }
+      })
+
+      it("keeps cache root-keyed and tolerates corrupt/old cache values and storage get/update failures", async () => {
+        const shared = new Map<string, unknown>()
+        const original = globalThis.fetch
+        const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
+        try {
+          const a = cacheFixture("/repo-a", shared)
+          globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+            const headers = (init?.headers ?? {}) as Record<string, string>
+            const dir = decodeURIComponent(headers["x-kilo-directory"] ?? "")
+            return body([dbRow({ id: `db-for-${dir}`, workspacePath: dir })], dir)
+          }) as typeof fetch
+          await a.load()
+
+          const b = cacheFixture("/repo-b", shared)
+          b.messages.length = 0
+          await b.load()
+          expect(loaded(b.messages).every((m) => !m.cached)).toBe(true)
+
+          const bReload = cacheFixture("/repo-b", shared)
+          bReload.globe.resolveVectorDbRoot = async () => ({
+            baseUrl: "http://127.0.0.1:9999",
+            auth: "dGVzdA==",
+            root: "/repo-b",
+          })
+          await bReload.load()
+          const bCached = loaded(bReload.messages).filter((m) => m.cached)
+          expect(bCached).toHaveLength(1)
+          expect(bCached.at(0)?.databases.map((d) => d.id)).toEqual(["db-for-/repo-b"])
+
+          const corruptValues: unknown[] = [
+            null,
+            "string-garbage",
+            42,
+            [],
+            {},
+            { version: 2, roots: {} },
+            { version: 1, roots: null },
+            { version: 1, roots: { [path.resolve("/repo-a")]: "bad" } },
+            {
+              version: 1,
+              roots: {
+                [path.resolve("/repo-a")]: {
+                  root: path.resolve("/repo-b"),
+                  savedAt: Date.now(),
+                  lancedbDirectory: "/tmp",
+                  databases: [dbRow()],
+                },
+              },
+            },
+            {
+              version: 1,
+              roots: {
+                [path.resolve("/repo-a")]: {
+                  root: path.resolve("/repo-a"),
+                  savedAt: Date.now(),
+                  lancedbDirectory: "/tmp",
+                  databases: [{ garbage: true }],
+                },
+              },
+            },
+          ]
+          for (const value of corruptValues) {
+            shared.set(VECTOR_DB_CACHE_KEY, value)
+            const c = cacheFixture("/repo-a", shared)
+            await c.load()
+            expect(loaded(c.messages).some((m) => m.cached)).toBe(false)
+            expect(loaded(c.messages).at(-1)?.error).toBeUndefined()
+          }
+
+          const throwingGet = cacheFixture("/repo-a", new Map())
+          throwingGet.globalState.get = () => {
+            throw new Error("state read failed")
+          }
+          throwingGet.globalState.update = async () => {
+            throw new Error("state write failed")
+          }
+          await throwingGet.load()
+          expect(loaded(throwingGet.messages)).toHaveLength(1)
+          expect(loaded(throwingGet.messages).at(0)?.error).toBeUndefined()
+
+          const rejectingUpdate = cacheFixture("/repo-a", new Map())
+          rejectingUpdate.globalState.update = async () => {
+            throw new Error("state write failed")
+          }
+          await rejectingUpdate.load()
+          expect(loaded(rejectingUpdate.messages)).toHaveLength(1)
+          expect(loaded(rejectingUpdate.messages).at(0)?.error).toBeUndefined()
+        } finally {
+          warnSpy.mockRestore()
+          globalThis.fetch = original
+        }
+      })
+
+      it("does not overwrite cache on fresh failure and does not replay stale cache on later requests", async () => {
+        const seed = cacheFixture("/repo")
+        await writeVectorDbCache(seed.globalState, "/repo", {
+          lancedbDirectory: "/tmp/lance-test",
+          databases: [dbRow({ id: "cached-good", chunkCount: 100 })],
+        })
+        const before = JSON.stringify(seed.mem.get(VECTOR_DB_CACHE_KEY))
+        const f = cacheFixture("/repo", seed.mem)
+        const original = globalThis.fetch
+        const logSpy = spyOn(console, "error").mockImplementation(() => {})
+        let mode: "fail" | "ok" = "fail"
+        globalThis.fetch = (async () => {
+          if (mode === "fail") {
+            return new Response(JSON.stringify({ message: "Backend unavailable" }), {
+              status: 500,
+              headers: { "Content-Type": "application/json" },
+            })
+          }
+          return body([dbRow({ id: "fresh-after-error", chunkCount: 150 })])
+        }) as typeof fetch
+
+        try {
+          await f.load()
+          expect(loaded(f.messages)).toHaveLength(2)
+          expect(loaded(f.messages).at(0)?.cached).toBe(true)
+          expect(loaded(f.messages).at(1)?.error).toBe("Backend unavailable")
+          expect(JSON.stringify(f.mem.get(VECTOR_DB_CACHE_KEY))).toBe(before)
+
+          mode = "ok"
+          await f.load()
+          expect(f.internal.vectorDbPollInFlight).toBeNull()
+          const all = loaded(f.messages)
+          expect(all).toHaveLength(3)
+          expect(all.filter((m) => m.cached)).toHaveLength(1)
+          expect(all.at(-1)?.databases.at(0)?.id).toBe("fresh-after-error")
+          expect(JSON.stringify(f.mem.get(VECTOR_DB_CACHE_KEY))).toContain("fresh-after-error")
+        } finally {
+          logSpy.mockRestore()
+          globalThis.fetch = original
+        }
+      })
+
+      it("persists successful mutation listings to cache (respecting result.ok) and seeds them on offline reload", async () => {
+        const f = cacheFixture("/repo")
+        await writeVectorDbCache(f.globalState, "/repo", {
+          lancedbDirectory: "/tmp/lance-test",
+          databases: [dbRow({ id: "before-mutation", chunkCount: 100 })],
+        })
+        const original = globalThis.fetch
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          if ((init?.method ?? "GET") === "POST" && url.endsWith("/indexing/databases")) {
+            return Response.json({
+              ok: true,
+              message: "Created",
+              databases: [dbRow({ id: "after-create", chunkCount: 333, running: true })],
+            })
+          }
+          return Response.json({
+            ok: false,
+            message: "Delete refused",
+            databases: [dbRow({ id: "from-failed-action" })],
+          })
+        }) as typeof fetch
+
+        try {
+          await f.globe.handleCreateVectorDatabase({ includePaths: ["pkg-a"] })
+          const afterCreate = JSON.stringify(f.mem.get(VECTOR_DB_CACHE_KEY))
+          expect(afterCreate).toContain("after-create")
+          expect(afterCreate).not.toContain("before-mutation")
+          expect(afterCreate).not.toContain('"running":true')
+
+          await f.globe.handleVectorDatabaseAction("after-create", "delete")
+          const afterFailedAction = JSON.stringify(f.mem.get(VECTOR_DB_CACHE_KEY))
+          expect(afterFailedAction).toContain("after-create")
+          expect(afterFailedAction).not.toContain("from-failed-action")
+
+          // Simulate window reload while the server is still disconnected
+          const reloaded = cacheFixture("/repo", f.mem)
+          reloaded.state.connected = false
+          await reloaded.load()
+          const msgs = loaded(reloaded.messages)
+          expect(msgs).toHaveLength(2)
+          expect(msgs.at(0)?.cached).toBe(true)
+          expect(msgs.at(0)?.databases.at(0)).toMatchObject({ id: "after-create", running: false })
+          expect(msgs.at(1)?.error).toBe("Server is not connected yet.")
+          expect(JSON.stringify(reloaded.mem.get(VECTOR_DB_CACHE_KEY))).toBe(afterFailedAction)
+        } finally {
+          globalThis.fetch = original
+        }
+      })
+
+      it("caps persisted cache to 16 roots", async () => {
+        const mem = new Map<string, unknown>()
+        const fixture = cacheFixture("/repo-0", mem)
+        for (let i = 0; i < 20; i++) {
+          await writeVectorDbCache(fixture.globalState, `/repo-${i}`, {
+            lancedbDirectory: "/tmp/lance",
+            databases: [dbRow()],
+          })
+        }
+        const stored = mem.get(VECTOR_DB_CACHE_KEY) as { version: number; roots: Record<string, unknown> }
+        expect(stored.version).toBe(1)
+        expect(Object.keys(stored.roots)).toHaveLength(16)
+        expect(Object.keys(stored.roots)).toContain(path.resolve("/repo-19"))
+      })
     })
   })
 })

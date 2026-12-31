@@ -91,14 +91,28 @@
 }
 
 .globe-banner--error {
-  background: var(--vscode-inputValidation-errorBackground, color-mix(in srgb, var(--vscode-errorForeground, #c72e0f) 14%, transparent));
-  border: 1px solid var(--vscode-inputValidation-errorBorder, color-mix(in srgb, var(--vscode-errorForeground, #c72e0f) 45%, transparent));
+  background: var(
+    --vscode-inputValidation-errorBackground,
+    color-mix(in srgb, var(--vscode-errorForeground, #c72e0f) 14%, transparent)
+  );
+  border: 1px solid
+    var(
+      --vscode-inputValidation-errorBorder,
+      color-mix(in srgb, var(--vscode-errorForeground, #c72e0f) 45%, transparent)
+    );
   color: var(--vscode-errorForeground, #b5200d);
 }
 
 .globe-banner--warning {
-  background: var(--vscode-inputValidation-warningBackground, color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 14%, transparent));
-  border: 1px solid var(--vscode-inputValidation-warningBorder, color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 45%, transparent));
+  background: var(
+    --vscode-inputValidation-warningBackground,
+    color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 14%, transparent)
+  );
+  border: 1px solid
+    var(
+      --vscode-inputValidation-warningBorder,
+      color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 45%, transparent)
+    );
   color: var(--text-base, var(--vscode-foreground));
 }
 
@@ -228,6 +242,7 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 
 .globe-card {
@@ -238,6 +253,7 @@
   border-radius: 8px;
   border: 1px solid var(--border-weak-base, var(--vscode-panel-border));
   background: var(--surface-base, var(--vscode-sideBar-background));
+  min-width: 0;
 }
 
 .globe-card--active {
@@ -250,6 +266,74 @@
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.globe-card-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.globe-card .indexing-status-badge {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: var(--kilo-font-size-11);
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: var(--surface-raised-base, var(--vscode-badge-background));
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+}
+
+.globe-card .indexing-status-badge--warning {
+  background: var(
+    --vscode-inputValidation-warningBackground,
+    color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 14%, transparent)
+  );
+  border-color: var(
+    --vscode-inputValidation-warningBorder,
+    color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 45%, transparent)
+  );
+  color: var(--text-base, var(--vscode-foreground));
+}
+
+.globe-card .indexing-status-badge--success {
+  color: var(--vscode-testing-iconPassed, var(--vscode-charts-green, var(--text-base, var(--vscode-foreground))));
+}
+
+.globe-card .indexing-status-badge--error {
+  background: var(--vscode-inputValidation-errorBackground, transparent);
+  color: var(--vscode-errorForeground, #b5200d);
+}
+
+.globe-status-detail {
+  max-width: 100%;
+  font-size: var(--kilo-font-size-11);
+  line-height: 1.35;
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+  text-align: right;
+}
+
+@media (max-width: 480px) {
+  .globe-card-status {
+    align-items: flex-start;
+  }
+
+  .globe-status-detail {
+    text-align: left;
+  }
 }
 
 .globe-card-title-row {
@@ -261,6 +345,7 @@
 }
 
 .globe-card-name {
+  min-width: 0;
   font-size: var(--kilo-font-size-13);
   font-weight: 600;
   word-break: break-word;
@@ -346,9 +431,14 @@ body.vscode-high-contrast-light .globe-btn-danger {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
 }
 
 .globe-scope-pill {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-size: var(--kilo-font-size-11);
   padding: 2px 6px;
   border-radius: 4px;

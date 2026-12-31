@@ -1,5 +1,17 @@
 import { normalizeIncludePaths } from "@kilocode/kilo-indexing/config"
+import { formatIndexingLabel, indexingTone } from "../../context/indexing-utils"
 import type { SessionIndexingOverride, VectorDatabaseEntry } from "../../types/messages"
+
+export function globeStatusPresentation(
+  db: Pick<VectorDatabaseEntry, "running" | "complete" | "chunkCount" | "status">,
+): { label: string; tone: "muted" | "warning" | "success" | "error"; detail?: string; title?: string } {
+  if (!db.running && !db.complete && db.chunkCount > 0) {
+    const detail = db.status.message.trim() || `Partial index (${db.chunkCount.toLocaleString()} chunks, resumable)`
+    return { label: "IDX Partial", tone: "warning", detail, title: detail }
+  }
+  const title = db.status.message.trim() || undefined
+  return { label: formatIndexingLabel(db.status), tone: indexingTone(db.status), title }
+}
 
 export function formatDiskBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B"
@@ -70,7 +82,8 @@ export function validateMergeSelection(
   if (mode === "virtual" && selected.some((item) => item.kind === "physical")) {
     return {
       ok: false,
-      reason: "Virtual merges can only combine live folder databases or virtual collections. Switch to Physical Snapshot Copy to merge snapshots.",
+      reason:
+        "Virtual merges can only combine live folder databases or virtual collections. Switch to Physical Snapshot Copy to merge snapshots.",
     }
   }
   return { ok: true }
@@ -105,9 +118,7 @@ export function findAutoSlicePreview(input: {
     return true
   }
 
-  const populatedUnits = input.databases.filter(
-    (db) => db.kind === "unit" && db.chunkCount > 0 && matchesProfile(db),
-  )
+  const populatedUnits = input.databases.filter((db) => db.kind === "unit" && db.chunkCount > 0 && matchesProfile(db))
   const populatedWholeSources = input.databases.filter(
     (db) => db.kind !== "virtual" && db.includePaths.length === 0 && db.chunkCount > 0 && matchesProfile(db),
   )

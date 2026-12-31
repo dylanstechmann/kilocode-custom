@@ -609,6 +609,7 @@ export interface VectorDatabasesLoadedMessage {
   databases: VectorDatabaseEntry[]
   message?: string
   error?: string
+  cached?: boolean
 }
 
 export interface IndexingSettingsLoadedMessage {
