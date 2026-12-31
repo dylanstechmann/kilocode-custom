@@ -388,15 +388,25 @@ export namespace IndexingWorker {
     disposeTimeout = ms && ms > 0 ? ms : 30_000
   }
 
-  export async function maintainVector(input: MaintainInput, opts?: { timeoutMs?: number }): Promise<MaintainResult> {
+  export async function maintainVector(
+    input: MaintainInput,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<MaintainResult> {
     const state = channel()
     const timeoutMs = opts?.timeoutMs ?? 120_000
     const ac = new AbortController()
     let timedOut = false
+    let externalAborted = false
     const timer = setTimeout(() => {
       timedOut = true
       ac.abort(new Error(`Indexing maintain timed out after ${timeoutMs}ms`))
     }, timeoutMs)
+    const onOuterAbort = () => {
+      externalAborted = true
+      ac.abort(opts?.signal?.reason ?? new Error("Indexing maintain aborted."))
+    }
+    if (opts?.signal?.aborted) onOuterAbort()
+    else opts?.signal?.addEventListener("abort", onOuterAbort, { once: true })
     try {
       return await call(
         state,
@@ -408,19 +418,20 @@ export namespace IndexingWorker {
         { signal: ac.signal, trackSet: state.maintaining },
       )
     } catch (err) {
-      if (timedOut) {
-        // Best-effort cancelMaintain for timed-out operation; never tear down the shared worker.
+      if (timedOut || externalAborted) {
+        // Best-effort cancelMaintain for timed-out or externally aborted operation; never tear down the shared worker.
         await cancelMaintainBestEffort(input.operationId).catch(() => undefined)
       }
       throw err
     } finally {
       clearTimeout(timer)
+      opts?.signal?.removeEventListener("abort", onOuterAbort)
     }
   }
 
   export async function searchVector(
     input: SearchVectorInput,
-    opts?: { timeoutMs?: number },
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<SearchVectorHit[]> {
     const state = channel()
     const timeoutMs = opts?.timeoutMs ?? 10_000
@@ -429,6 +440,11 @@ export namespace IndexingWorker {
       () => ac.abort(new Error(`Indexing searchVector timed out after ${timeoutMs}ms`)),
       timeoutMs,
     )
+    const onOuterAbort = () => {
+      ac.abort(opts?.signal?.reason ?? new Error("Indexing searchVector aborted."))
+    }
+    if (opts?.signal?.aborted) onOuterAbort()
+    else opts?.signal?.addEventListener("abort", onOuterAbort, { once: true })
     try {
       return await call(
         state,
@@ -441,6 +457,7 @@ export namespace IndexingWorker {
       )
     } finally {
       clearTimeout(timer)
+      opts?.signal?.removeEventListener("abort", onOuterAbort)
     }
   }
 

@@ -1,5 +1,5 @@
 import z from "zod"
-import { createHash } from "crypto"
+import { createHash, randomUUID } from "crypto"
 import path from "path"
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs"
 import fs from "node:fs/promises"
@@ -11,14 +11,21 @@ import {
   KILO_INDEXING_FEATURE,
   LanceDBVectorStore,
   compactVectorDatabase,
+  computeCacheFilename,
+  computeLanceDBName,
   deleteVectorDatabaseFiles,
   discoverVectorDatabases,
+  invalidateVectorDatabaseCache,
   isTransientFsError,
+  measureDirectorySizeBytes,
   mergeVectorDatabases,
   pruneVectorDatabase,
   readCollections,
+  recordMaintenanceHistory,
   removeCollection,
   resolveEmbeddingProfile,
+  resolveVirtualUnitMembers,
+  sanitizeShortError,
   tryAutoSliceSubfolderDatabase,
   upsertCollection,
   type EmbedderProvider,
@@ -61,6 +68,8 @@ import { WorkspaceContext } from "@/control-plane/workspace-context"
 import { Event as IndexingEvent, Warning as IndexingWarningEvent } from "./indexing-event"
 import { indexingWarningKey, type IndexingWarning } from "./indexing-warning"
 import { IndexingWorker } from "./indexing-worker-client"
+import type { MaintainInput, MaintainResult } from "./indexing-worker-protocol"
+import { buildFleetTarget, createIndexingFleet, enumerateFleetTargets, type FleetBridge } from "./indexing-fleet"
 import { LanceDBRuntime } from "./lancedb"
 import { indexingWithKiloDefault, type KiloIndexingAuth } from "./indexing-auth"
 import { primaryWorktree } from "./primary-worktree"
@@ -403,6 +412,15 @@ export namespace KiloIndexing {
     dimension: number
   }
 
+  export type FleetAction = import("./indexing-fleet").FleetAction
+  export type FleetJobState = import("./indexing-fleet").FleetJobState
+  export type FleetTrigger = import("./indexing-fleet").FleetTrigger
+  export type FleetJobSnapshot = import("./indexing-fleet").FleetJobSnapshot
+  export type MaintenanceItemSnapshot = import("./indexing-fleet").MaintenanceItemSnapshot
+  export type MaintenanceQueueSnapshot = import("./indexing-fleet").MaintenanceQueueSnapshot
+  export type FleetProfile = import("./indexing-fleet").FleetProfile
+  export type FleetTarget = import("./indexing-fleet").FleetTarget
+
   async function pathExists(filePath: string): Promise<boolean> {
     try {
       await fs.access(filePath)
@@ -462,6 +480,9 @@ export namespace KiloIndexing {
     entry?: Entry
     slicing?: Promise<unknown>
     disposed?: boolean
+    fleetLeases?: Set<string>
+    fleetListeners?: Set<() => void>
+    retireWhenIdle?: boolean
     controller: AbortController
     retryTimer?: ReturnType<typeof setTimeout>
     managed?: {
@@ -744,6 +765,166 @@ export namespace KiloIndexing {
     })
   }
 
+  type StorageScopeInput = {
+    unitDir: string
+    ancestorRoot?: string
+    baseline?: string
+    consented: boolean
+    hasPlugin: boolean
+    managed: boolean
+    resolved: IndexingConfigInput
+  }
+
+  function unitStorageKey(input: StorageScopeInput): string {
+    const storageIdentity = computeStorageIdentity({
+      unitDir: input.unitDir,
+      ancestorRoot: input.ancestorRoot,
+      disabledEnv: false,
+      platform: process.env["KILO_PLATFORM"] ?? "",
+      consented: input.consented,
+      hasPlugin: input.hasPlugin,
+      baseline: input.baseline,
+      resolved: input.resolved,
+      managed: input.managed,
+    })
+    // Key strictly by a hashed storage identity (never raw auth JSON, and never by isDefaultScope or watcherMode)
+    // so two tabs targeting the same on-disk LanceDB store share one serialized worker without leaking credentials.
+    const storageHash = createHash("sha256").update(storageIdentity).digest("hex").slice(0, 16)
+    return zeroID(input.unitDir, path.join(Global.Path.state, "indexing"), storageHash)
+  }
+
+  function unitFingerprintFor(
+    spec: { unitDir: string; ancestorRoot?: string; baseline?: string },
+    effective: { consented: boolean; hasPlugin: boolean; managed: boolean },
+    effectiveResolved: IndexingConfigInput,
+  ): string {
+    return computeFingerprint({
+      unitDir: spec.unitDir,
+      ancestorRoot: spec.ancestorRoot,
+      disabledEnv: false,
+      platform: process.env["KILO_PLATFORM"] ?? "",
+      consented: effective.consented,
+      hasPlugin: effective.hasPlugin,
+      baseline: spec.baseline,
+      resolved: effectiveResolved,
+      managed: effective.managed,
+    })
+  }
+
+  const profileKeyOf = (p: { provider?: string; modelId?: string; dimension?: number }) =>
+    `${p.provider ?? ""}\0${p.modelId ?? ""}\0${p.dimension ?? 0}`
+
+  const STOP_REASON_TTL_MS = 24 * 60 * 60_000
+  const STOP_REASON_MAX = 500
+  const PARTIAL_DEFAULT_REASON = "Partial index incomplete — resumable"
+  const stopReasons = new Map<string, { reason: string; at: number }>()
+
+  function pruneStopReasons(now = Date.now()) {
+    for (const [k, entry] of stopReasons) {
+      if (now - entry.at > STOP_REASON_TTL_MS) stopReasons.delete(k)
+    }
+    if (stopReasons.size <= STOP_REASON_MAX) return
+    const ordered = [...stopReasons.entries()].sort((a, b) => a[1].at - b[1].at)
+    for (const pair of ordered.slice(0, stopReasons.size - STOP_REASON_MAX)) stopReasons.delete(pair[0])
+  }
+
+  function setStopReason(
+    unitDir: string,
+    profile: { provider: string; modelId?: string; dimension?: number } | undefined,
+    reason: unknown,
+  ) {
+    if (!profile) return
+    const raw = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : ""
+    const text =
+      sanitizeShortError(raw, 300)
+        .replace(/[\u0000-\u001F\u007F]/g, " ")
+        .trim() || raw.slice(0, 300).trim()
+    if (!text) return
+    const now = Date.now()
+    pruneStopReasons(now)
+    stopReasons.set(`${path.resolve(unitDir)}\0${profileKeyOf(profile)}`, { reason: text, at: now })
+    pruneStopReasons(now)
+  }
+
+  function lookupStopReason(
+    unitDir: string,
+    profile?: { provider: string; modelId?: string; dimension?: number },
+  ): string | undefined {
+    pruneStopReasons()
+    if (!profile) return undefined
+    return stopReasons.get(`${path.resolve(unitDir)}\0${profileKeyOf(profile)}`)?.reason
+  }
+
+  function notifyFleetListeners(hit: Cache) {
+    for (const listener of Array.from(hit.fleetListeners ?? [])) {
+      try {
+        listener()
+      } catch (err) {
+        log.warn("fleet unit listener failed", { err })
+      }
+    }
+  }
+
+  function setCacheStatus(box: { status: Status }, hit: Cache, next: Status) {
+    box.status = next
+    notifyFleetListeners(hit)
+    if (hit.retireWhenIdle && next.state !== "In Progress") {
+      queueMicrotask(() => {
+        void maybeRetireFleetUnit(hit, "Cancelled fleet indexing")
+      })
+    }
+  }
+
+  function isLiveUnitDirInUse(
+    targetUnitDir: string,
+    opts?: {
+      excludeKey?: string
+      profile?: { provider?: string; modelId?: string; dimension?: number }
+    },
+  ): boolean {
+    const target = path.resolve(targetUnitDir)
+    for (const u of units.values()) {
+      if (u.disposed) continue
+      if (opts?.excludeKey && u.key === opts.excludeKey) continue
+      if (u.entry?.current().state === "Disabled") continue
+      if (path.resolve(u.unitDir) !== target) continue
+      const p = opts?.profile
+      if (p?.provider && u.profile) {
+        if (u.profile.provider !== p.provider) continue
+        if (p.modelId && u.profile.modelId && u.profile.modelId !== p.modelId) continue
+        if (p.dimension && u.profile.dimension && u.profile.dimension !== p.dimension) continue
+      }
+      return true
+    }
+    return false
+  }
+
+  function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    const gate = Promise.withResolvers<T>()
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort)
+      gate.reject(signal.reason ?? new Error("Indexing operation aborted."))
+    }
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        gate.resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort)
+        gate.reject(err)
+      },
+    )
+    signal.addEventListener("abort", onAbort, { once: true })
+    if (signal.aborted) onAbort()
+    return gate.promise
+  }
+
+  function unrefTimer<T extends { unref?: () => void }>(timer: T): T {
+    timer.unref?.()
+    return timer
+  }
+
   async function resolveEffectiveConfig(
     instance: InstanceContext,
     sessionOverride: SessionIndexingOverride | null = null,
@@ -907,7 +1088,7 @@ export namespace KiloIndexing {
 
   function aggregateStatuses(statuses: Status[], folderCount: number): Status {
     if (statuses.length === 0) return disabledIndexingStatus()
-    if (statuses.length === 1) return statuses[0]!
+    if (statuses.length === 1 && folderCount <= 1) return statuses[0]!
 
     const processedFiles = statuses.reduce((sum, s) => sum + s.processedFiles, 0)
     const totalFiles = statuses.reduce((sum, s) => sum + s.totalFiles, 0)
@@ -1054,6 +1235,11 @@ export namespace KiloIndexing {
     )
     hit.fingerprint = effective.fingerprint
     const { baseline, project, consented, hasPlugin, resolved, managed } = effective
+    const bootProfile = hit.profile ?? {
+      provider: resolved.embedderProvider,
+      modelId: resolved.modelId ?? "",
+      dimension: resolved.modelDimension ?? 0,
+    }
     projects.set(hit.workspaceDir, project)
     if (!resolved.enabled) {
       return track(hit, await inert(hit, () => disabledIndexingStatus()))
@@ -1179,6 +1365,7 @@ export namespace KiloIndexing {
         err = new EmbeddingProblem("Loading Kilo embedding models timed out. Codebase indexing will retry.", 1)
       }
       if (hit.managed && err instanceof EmbeddingProblem) rememberProblem(hit.managed, err)
+      setStopReason(hit.unitDir, bootProfile, err)
       log.warn("indexing model resolution failed", { err })
       return track(hit, await inert(hit, () => failed(err)))
     }
@@ -1223,7 +1410,7 @@ export namespace KiloIndexing {
     const status = Instance.bind((next: Status) => {
       if (disposed) return
       const previous = current()
-      box.status = next
+      setCacheStatus(box, hit, next)
       if (same(previous, next)) return
       const immediate = previous.state !== next.state || next.state !== "In Progress"
       if (immediate) {
@@ -1306,6 +1493,7 @@ export namespace KiloIndexing {
     const failure = Instance.bind((err: unknown) => {
       if (disposed) return
       base.initialized = false
+      setStopReason(hit.unitDir, bootProfile, err)
       log.error("project indexing worker failed", { err, workspacePath: dir })
       status(failed(err))
     })
@@ -1315,7 +1503,7 @@ export namespace KiloIndexing {
     if (hit.disposed) return base
 
     if (!cfgInput.enabled) {
-      box.status = disabledIndexingStatus()
+      setCacheStatus(box, hit, disabledIndexingStatus())
       await report()
       return base
     }
@@ -1340,6 +1528,8 @@ export namespace KiloIndexing {
               lancedbDirectory: lancedbDir,
               profile: sliceProfile,
               fileExtensions: cfgInput.fileExtensions,
+              isTargetInUse: (targetUnitDir, p) =>
+                isLiveUnitDirInUse(targetUnitDir, { excludeKey: hit.key, profile: p ?? sliceProfile }),
             }).catch((sliceErr) => {
               log.warn("auto-slice check failed; falling back to normal scan", {
                 err: sliceErr,
@@ -1388,7 +1578,7 @@ export namespace KiloIndexing {
         )
         base.engine = engine
         const initialized = await engine.init(cfgInput, baseline, hit.ancestorRoot)
-        if (!hit.managed?.problem) box.status = initialized
+        if (!hit.managed?.problem) setCacheStatus(box, hit, initialized)
         base.initialized = true
       })
       .then(
@@ -1416,6 +1606,7 @@ export namespace KiloIndexing {
         return base
       }
       const next = failed(err)
+      setStopReason(hit.unitDir, bootProfile, err)
       status(next)
       log.error("project indexing initialization failed", {
         err,
@@ -1492,12 +1683,34 @@ export namespace KiloIndexing {
 
   async function retire(hit: Cache) {
     hit.disposed = true
+    notifyFleetListeners(hit)
     hit.controller.abort()
     clearTimeout(hit.managed?.timer)
     clearTimeout(hit.retryTimer)
     hit.retryTimer = undefined
     await hit.slicing?.catch(() => undefined)
     await hit.entry?.dispose()
+  }
+
+  async function maybeRetireFleetUnit(hit: Cache, reason: string): Promise<boolean> {
+    if (hit.disposed || hit.isDefault || hit.isDefaultConfig) return false
+    if (hit.fleetLeases?.size) return false
+    if (unitReferencedByFreshScope(hit.key)) return false
+    const cur = hit.entry?.current()
+    if (cur?.state === "In Progress") return false
+    if (reason && cur?.state !== "Complete") setStopReason(hit.unitDir, hit.profile, reason)
+    hit.retireWhenIdle = undefined
+    if (units.get(hit.key) === hit) {
+      units.delete(hit.key)
+      unlinkUnit(hit.workspaceDir, hit.key)
+      unitWatcherDemands.delete(hit.key)
+    }
+    try {
+      await retire(hit)
+    } catch (err) {
+      log.warn("fleet unit retire failed", { err, workspacePath: hit.unitDir })
+    }
+    return true
   }
 
   /** True when a scope other than `except` asked for this unit recently enough to still need it. */
@@ -1522,11 +1735,13 @@ export namespace KiloIndexing {
     const unreferenced: Cache[] = []
     for (const [key, item] of units.entries()) {
       if (item.isDefault || item.isDefaultConfig || item.disposed) continue
+      if (item.fleetLeases?.size) continue
       // Still booting or mid-scan: never interrupt.
       if (!item.entry || item.entry.current().state === "In Progress") continue
       // Some tab asked for this unit recently: keep it, however many units that adds up to.
       if (unitReferencedByFreshScope(key, now)) continue
       if (now - item.lastUsedAt > IDLE_EVICT_MS) {
+        if (item.entry.current().state !== "Complete") setStopReason(item.unitDir, item.profile, "Idle unit eviction")
         units.delete(key)
         unlinkUnit(item.workspaceDir, key)
         void retire(item)
@@ -1542,6 +1757,8 @@ export namespace KiloIndexing {
     for (let i = 0; i < excess; i += 1) {
       const victim = unreferenced[i]!
       if (units.get(victim.key) === victim) {
+        if (victim.entry?.current().state !== "Complete")
+          setStopReason(victim.unitDir, victim.profile, "Idle unit eviction")
         units.delete(victim.key)
         unlinkUnit(victim.workspaceDir, victim.key)
         void retire(victim)
@@ -1609,6 +1826,11 @@ export namespace KiloIndexing {
   }
 
   function startUnit(spec: UnitSpec, instance: InstanceContext, attempt = 0, retiring?: Promise<void>): Cache {
+    const prev = units.get(spec.key)
+    if (prev && !prev.disposed) {
+      const r = retire(prev)
+      retiring = retiring ? Promise.all([retiring, r]).then(() => undefined) : r
+    }
     const gate = Promise.withResolvers<Entry>()
     void gate.promise.catch(() => {})
     const next: Cache = {
@@ -1642,6 +1864,8 @@ export namespace KiloIndexing {
         )
         .catch((err) => {
           next.reject(err)
+          setStopReason(next.unitDir, next.profile, err)
+          notifyFleetListeners(next)
           if (units.get(spec.key) === next) {
             units.delete(spec.key)
             unlinkUnit(spec.workspaceDir, spec.key)
@@ -1771,31 +1995,24 @@ export namespace KiloIndexing {
     const isDefaultScope = sessionOverride === null
     const scopeKey = `${workspaceDir}\0${sessionID ?? (inlineOverride !== undefined ? "__draft__" : "__default__")}`
     const demandedMode: IndexingWatcherMode = effective.resolved.watcherMode === "manual" ? "manual" : "live"
-    const platform = process.env["KILO_PLATFORM"] ?? ""
     const resolvedProfile = resolveEmbeddingProfile(
       effective.resolved.embedderProvider,
       effective.resolved.modelId,
       effective.resolved.modelDimension,
     )
 
-    const planned = folderSpecs.map((spec) => {
-      const storageIdentity = computeStorageIdentity({
+    const planned = folderSpecs.map((spec) => ({
+      spec,
+      key: unitStorageKey({
         unitDir: spec.unitDir,
         ancestorRoot: spec.ancestorRoot,
-        disabledEnv: false,
-        platform,
+        baseline: spec.baseline,
         consented: effective.consented,
         hasPlugin: effective.hasPlugin,
-        baseline: spec.baseline,
-        resolved: effective.resolved,
         managed: effective.managed,
-      })
-      // Key strictly by a hashed storage identity (never raw auth JSON, and never by isDefaultScope or watcherMode)
-      // so two tabs targeting the same on-disk LanceDB store share one serialized worker without leaking credentials.
-      const storageHash = createHash("sha256").update(storageIdentity).digest("hex").slice(0, 16)
-      const key = zeroID(spec.unitDir, root, storageHash)
-      return { spec, key }
-    })
+        resolved: effective.resolved,
+      }),
+    }))
 
     if (readOnly) {
       const existingCaches: Cache[] = []
@@ -1849,17 +2066,7 @@ export namespace KiloIndexing {
         effectiveWatcherMode === demandedMode
           ? sessionOverride
           : { ...(sessionOverride ?? {}), watcherMode: effectiveWatcherMode }
-      const unitFingerprint = computeFingerprint({
-        unitDir: spec.unitDir,
-        ancestorRoot: spec.ancestorRoot,
-        disabledEnv: false,
-        platform,
-        consented: effective.consented,
-        hasPlugin: effective.hasPlugin,
-        baseline: spec.baseline,
-        resolved: effectiveResolved,
-        managed: effective.managed,
-      })
+      const unitFingerprint = unitFingerprintFor(spec, effective, effectiveResolved)
 
       const existing = units.get(key)
       // Two tabs can resolve the same folder and embedding profile with slightly different tuning
@@ -1917,7 +2124,21 @@ export namespace KiloIndexing {
 
   registerDisposer(async (dir, _workspaceID, reason) => {
     if (reason === "config") return
-    const keys = [...(workspaceUnits.get(dir) ?? [])]
+    const resolvedDir = path.resolve(dir)
+    const canonical = canonicalRootOf(dir)
+    for (const [mapKey, entry] of Array.from(fleetCoordinators.entries())) {
+      if (entry.canonicalRoot !== canonical && path.resolve(entry.workspaceDir) !== resolvedDir) continue
+      fleetCoordinators.delete(mapKey)
+      try {
+        await entry.coordinator.dispose()
+      } catch (err) {
+        log.warn("failed to dispose indexing fleet coordinator", { err, workspacePath: dir })
+      }
+    }
+    const keys = new Set<string>(workspaceUnits.get(dir) ?? [])
+    for (const u of units.values()) {
+      if (path.resolve(u.workspaceDir) === resolvedDir) keys.add(u.key)
+    }
     workspaceUnits.delete(dir)
     defaultUnitKey.delete(dir)
     projects.delete(dir)
@@ -1927,6 +2148,7 @@ export namespace KiloIndexing {
       unitWatcherDemands.delete(key)
       if (existing) {
         units.delete(key)
+        notifyFleetListeners(existing)
         await retire(existing)
       }
     }
@@ -2135,6 +2357,83 @@ export namespace KiloIndexing {
     if (physical) {
       return current(sessionID, inlineOverride)
     }
+    const override =
+      inlineOverride !== undefined
+        ? parseSessionIndexing(inlineOverride)
+        : sessionID
+          ? await AppRuntime.runPromise(
+              resolveSessionIndexing(sessionID).pipe(Effect.provideService(InstanceRef, instance)),
+            ).catch(() => null)
+          : null
+    const effective = await resolveEffectiveConfig(
+      instance,
+      override,
+      undefined,
+      undefined,
+      undefined,
+      sessionID,
+      undefined,
+      false,
+    )
+    const canFleetRescan =
+      !override?.collectionId &&
+      (effective.resolved.vectorStoreProvider ?? "lancedb") === "lancedb" &&
+      !effective.baseline &&
+      effective.resolved.enabled &&
+      (effective.consented || override?.enabled === true)
+    const normalizedPaths = normalizeIncludePaths(effective.resolved.includePaths) ?? []
+    const workspaceDir = path.resolve(instance.directory)
+    const root = path.join(Global.Path.state, "indexing")
+    const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+    if (canFleetRescan && normalizedPaths.length === 0) {
+      const profile = resolveEmbeddingProfile(
+        effective.resolved.embedderProvider,
+        effective.resolved.modelId,
+        effective.resolved.modelDimension,
+      )
+      if (profile) {
+        const folderTargets = await catalogFolderTargets({
+          workspaceDir,
+          storageRoot: root,
+          lancedbDir,
+          profile,
+          baseline: effective.baseline,
+        })
+        if (folderTargets.length > 0) {
+          const rootTarget = buildFleetTarget({
+            workspaceRoot: workspaceDir,
+            relPath: "",
+            profile,
+            lancedbDir,
+            cacheDirectory: root,
+            baseline: effective.baseline,
+          })
+          const coordinator = getOrCreateFleetCoordinator({
+            instance,
+            workspaceDir,
+            storageRoot: root,
+            lancedbDir,
+            profile,
+            baseline: effective.baseline,
+            autoMaintenance: true,
+          })
+          const job = await coordinator.startJob({
+            action: "index",
+            trigger: "manual",
+            targets: [...folderTargets, rootTarget],
+            priorityPaths: activeSessionRelPaths(workspaceDir),
+            includeRootFallback: true,
+          })
+          return {
+            state: "In Progress",
+            message: `Queued folder indexing for ${job.totalFolders} folders (root fallback queued last).`,
+            processedFiles: 0,
+            totalFiles: 0,
+            percent: 0,
+          }
+        }
+      }
+    }
     const previouslyInitialized = new Set<string>()
     for (const [k, item] of units.entries()) {
       if (!item.disposed && item.entry?.initialized) previouslyInitialized.add(k)
@@ -2157,7 +2456,18 @@ export namespace KiloIndexing {
         return entry.rescan ? entry.rescan() : Promise.resolve(entry.current())
       }),
     )
-    return aggregateStatuses(statuses, caches.length)
+    const resultStatus = aggregateStatuses(statuses, caches.length)
+    if (canFleetRescan && normalizedPaths.length > 0) {
+      void startFleetBackgroundIndex({
+        instance,
+        workspaceDir,
+        storageRoot: root,
+        lancedbDir,
+        effective,
+        priorityPaths: normalizedPaths,
+      }).catch((err) => log.warn("background folder index enqueue failed", { err }))
+    }
+    return resultStatus
   }
 
   export async function models() {
@@ -2331,9 +2641,38 @@ export namespace KiloIndexing {
   export type DatabaseEntry = VectorDatabaseInfo & {
     running: boolean
     status: Status
+    workerLoaded: boolean
+    partialReason?: string
   }
 
   export type DatabaseActionType = "start" | "pause" | "rescan" | "compact" | "prune" | "clear" | "delete"
+
+  export type FleetDatabaseActionInput = {
+    action: "index" | "rescan" | "compact" | "prune" | "clean" | "cancel" | "pause"
+    includePaths?: string[]
+    priorityPaths?: string[]
+    provider?: EmbedderProvider
+    model?: string | null
+    dimension?: number | null
+    includeRootFallback?: boolean
+    jobId?: string
+  }
+
+  type DatabaseListResult = {
+    workspacePath: string
+    lancedbDirectory: string
+    totalDiskBytes: number
+    workspaceDiskBytes: number
+    snapshotDiskBytes: number
+    externalDiskBytes: number
+    reclaimableBytes: number
+    databases: DatabaseEntry[]
+    fleet: FleetJobSnapshot[]
+    activeMaintenanceCount: number
+    maintenance: MaintenanceQueueSnapshot
+  }
+
+  type FleetActionResult = { ok: boolean; message: string; job?: FleetJobSnapshot } & DatabaseListResult
 
   async function resolveStorageDirs(instance: InstanceContext) {
     const root = path.join(Global.Path.state, "indexing")
@@ -2343,27 +2682,816 @@ export namespace KiloIndexing {
     return { root, lancedbDir, effective }
   }
 
-  function findLiveUnitsForTarget(target: {
-    kind: VectorDatabaseInfo["kind"]
-    workspacePath: string
-    includePaths: string[]
-    provider: EmbedderProvider
-    modelId: string
-    dimension: number
-  }): Cache[] {
-    const targetDirs = new Set(
-      target.kind === "unit" || target.includePaths.length === 0
-        ? [path.resolve(target.workspacePath)]
-        : target.includePaths.map((sub) => path.resolve(target.workspacePath, sub)),
-    )
-    const found: Cache[] = []
-    for (const item of units.values()) {
-      if (item.disposed) continue
-      if (targetDirs.has(path.resolve(item.unitDir)) && cacheMatchesProfile(item, target)) {
-        found.push(item)
+  function activeSessionRelPaths(workspaceDir: string): string[] {
+    const now = Date.now()
+    const rootDir = path.resolve(workspaceDir)
+    const prefix = `${rootDir}\0`
+    const rawPrefix = `${workspaceDir}\0`
+    const out: string[] = []
+    for (const [scopeKey, keys] of sessionUnitKeys) {
+      if (!scopeKey.startsWith(prefix) && !scopeKey.startsWith(rawPrefix)) continue
+      if (scopeKey.endsWith("\0__draft__") || scopeKey.endsWith("\0__default__")) continue
+      if (now - (scopeLastSeen.get(scopeKey) ?? 0) >= IDLE_EVICT_MS) continue
+      for (const key of keys) {
+        const u = units.get(key)
+        if (!u || u.disposed || !u.relPath || out.includes(u.relPath)) continue
+        out.push(u.relPath)
       }
     }
-    return found
+    return out
+  }
+
+  function canonicalRootOf(dir: string): string {
+    const resolved = path.resolve(dir)
+    try {
+      return realpathSync(resolved)
+    } catch (err) {
+      log.debug("canonical path realpath fallback", { dir: resolved, err })
+      return resolved
+    }
+  }
+
+  function runningUnitPathSet(): Set<string> {
+    const out = new Set<string>()
+    for (const u of units.values()) {
+      if (!u.disposed && u.entry?.current().state === "In Progress") out.add(path.resolve(u.unitDir))
+    }
+    return out
+  }
+
+  function relPosixOf(workspaceDir: string, unitDir: string): string {
+    const rel = path.relative(path.resolve(workspaceDir), path.resolve(unitDir)).replaceAll("\\", "/")
+    if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || path.posix.isAbsolute(rel)) return ""
+    return rel
+  }
+
+  function folderRelPathsFromDiscovery(discovered: VectorDatabaseInfo[], workspaceDir: string): string[] {
+    const out: string[] = []
+    for (const d of discovered) {
+      if (d.kind !== "unit" || !d.inWorkspace || d.isWholeWorkspace) continue
+      const rel = relPosixOf(workspaceDir, d.workspacePath)
+      if (!rel || out.includes(rel)) continue
+      out.push(rel)
+    }
+    return out
+  }
+
+  async function catalogFolderTargets(opts: {
+    workspaceDir: string
+    storageRoot: string
+    lancedbDir: string
+    profile: FleetProfile
+    baseline?: string
+  }): Promise<FleetTarget[]> {
+    const discovered = await discoverVectorDatabases({
+      cacheDirectory: opts.storageRoot,
+      lancedbDirectory: opts.lancedbDir,
+      workspacePath: opts.workspaceDir,
+      runningUnitPaths: runningUnitPathSet(),
+    })
+    const { targets } = await enumerateFleetTargets({
+      root: opts.workspaceDir,
+      profile: opts.profile,
+      lancedbDir: opts.lancedbDir,
+      cacheDirectory: opts.storageRoot,
+      extraRelPaths: folderRelPathsFromDiscovery(discovered, opts.workspaceDir),
+      includeRootFallback: false,
+      ...(opts.baseline !== undefined ? { baseline: opts.baseline } : {}),
+    })
+    return targets.filter((t) => t.relPath !== "" && !t.isRootFallback)
+  }
+
+  function fleetTargetFromDb(
+    d: VectorDatabaseInfo,
+    workspaceDir: string,
+    profile: FleetProfile,
+    lancedbDir: string,
+    storageRoot: string,
+  ): FleetTarget {
+    const unitDir = path.resolve(d.workspacePath)
+    const rel = relPosixOf(workspaceDir, unitDir) || (d.includePaths[0] ?? "")
+    const built = buildFleetTarget({
+      workspaceRoot: workspaceDir,
+      relPath: rel,
+      profile,
+      lancedbDir,
+      cacheDirectory: storageRoot,
+    })
+    return {
+      ...built,
+      ...(d.dbPath ? { dbPath: d.dbPath } : {}),
+      ...(d.cachePath ? { cachePath: d.cachePath } : {}),
+    }
+  }
+
+  type FleetCoordinatorEntry = {
+    coordinator: ReturnType<typeof createIndexingFleet>
+    workspaceDir: string
+    canonicalRoot: string
+    profile: FleetProfile
+    lancedbDir: string
+    storageRoot: string
+    baseline?: string
+  }
+
+  const fleetCoordinators = new Map<string, FleetCoordinatorEntry>()
+  const MAX_FLEET_ACTIVE_UNITS = 4
+  const DEFAULT_FLEET_DEBOUNCE_MS = 500
+  const DEFAULT_FLEET_SCAN_TIMEOUT_MS = 20 * 60_000
+  const DEFAULT_FLEET_SLOT_WAIT_MS = 5_000
+  let fleetDebounceMs = DEFAULT_FLEET_DEBOUNCE_MS
+  let fleetScanTimeoutMs = DEFAULT_FLEET_SCAN_TIMEOUT_MS
+  let fleetSlotWaitMs = DEFAULT_FLEET_SLOT_WAIT_MS
+
+  function coordinatorsForWorkspace(workspaceDir: string): FleetCoordinatorEntry[] {
+    const resolved = path.resolve(workspaceDir)
+    const canonical = canonicalRootOf(resolved)
+    return [...fleetCoordinators.values()].filter(
+      (entry) => path.resolve(entry.workspaceDir) === resolved || entry.canonicalRoot === canonical,
+    )
+  }
+
+  type FleetBridgeDeps = {
+    instance: InstanceContext
+    workspaceDir: string
+    storageRoot: string
+    lancedbDir: string
+    baseline?: string
+  }
+
+  type FleetScanOpts = Parameters<FleetBridge["scan"]>[1]
+  type FleetMaintainOpts = Parameters<FleetBridge["maintain"]>[1]
+  type FleetMaintainOutput = Awaited<ReturnType<FleetBridge["maintain"]>>
+  type ScanObservation = { state: string; message: string; timedOut?: boolean }
+
+  function abortReasonText(signal: AbortSignal, fallback = "Indexing cancelled."): string {
+    const reason: unknown = signal.reason
+    if (reason instanceof Error && reason.message) return reason.message
+    if (typeof reason === "string" && reason.trim()) return reason.trim()
+    return fallback
+  }
+
+  function errorText(err: unknown): string {
+    const raw = err instanceof Error ? err.message : typeof err === "string" ? err : sanitizeShortError(err, 300)
+    return sanitizeShortError(raw, 300) || raw.slice(0, 300) || "Indexing error"
+  }
+
+  function timeoutText(ms: number): string {
+    if (ms === DEFAULT_FLEET_SCAN_TIMEOUT_MS) return "Folder indexing timed out after 20m"
+    return `Folder indexing timed out after ${Math.max(1, Math.round(ms / 1000))}s`
+  }
+
+  function withTimeoutAndAbort<T>(promise: Promise<T>, signal: AbortSignal, ms: number): Promise<T> {
+    const ac = new AbortController()
+    const timer = unrefTimer(
+      setTimeout(
+        () => ac.abort(new Error(`Rescan kickoff timed out after ${Math.max(1, Math.round(ms / 1000))}s`)),
+        ms,
+      ),
+    )
+    return withAbort(promise, AbortSignal.any([signal, ac.signal])).finally(() => {
+      clearTimeout(timer)
+    })
+  }
+
+  function countFleetLeasedUnits(): number {
+    let count = 0
+    for (const u of units.values()) {
+      if (!u.disposed && (u.fleetLeases?.size ?? 0) > 0) count += 1
+    }
+    return count
+  }
+
+  async function waitForFleetUnitSlot(ms: number, signal: AbortSignal): Promise<void> {
+    if (ms <= 0 || signal.aborted) return
+    const gate = Promise.withResolvers<void>()
+    const timer = unrefTimer(setTimeout(() => gate.resolve(), ms))
+    const onAbort = () => gate.resolve()
+    signal.addEventListener("abort", onAbort, { once: true })
+    try {
+      await gate.promise
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", onAbort)
+    }
+  }
+
+  function releaseCancelledFleetUnit(hit: Cache, reason: string) {
+    if (hit.disposed) return
+    if (hit.isDefault || hit.isDefaultConfig || unitReferencedByFreshScope(hit.key)) return
+    void IndexingWorker.cancelUnit(hit.key, { timeoutMs: 5_000 }).catch((err) =>
+      log.warn("fleet cancelUnit request failed", { err }),
+    )
+    if (hit.entry?.current().state === "In Progress") {
+      hit.retireWhenIdle = true
+      return
+    }
+    void maybeRetireFleetUnit(hit, reason)
+  }
+
+  function observeFleetUnit(
+    hit: Cache,
+    opts: { signal: AbortSignal; onProgress?: FleetScanOpts["onProgress"] },
+    timings: { debounceMs: number; scanTimeoutMs: number },
+  ): Promise<ScanObservation> {
+    const signal = opts.signal
+    const gate = Promise.withResolvers<ScanObservation>()
+    const obs = {
+      entry: hit.entry,
+      rescanReady: false,
+      settled: false,
+      lastProgress: "",
+      debounceTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+      pollTimer: undefined as ReturnType<typeof setInterval> | undefined,
+      hardTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+    }
+    const currentStatus = (): Status | undefined => (hit.entry ?? obs.entry)?.current()
+    const onFleetEvent = () => check()
+    const onSignalAbort = () => check()
+    const cleanup = () => {
+      if (obs.debounceTimer) clearTimeout(obs.debounceTimer)
+      obs.debounceTimer = undefined
+      if (obs.pollTimer) clearInterval(obs.pollTimer)
+      obs.pollTimer = undefined
+      if (obs.hardTimer) clearTimeout(obs.hardTimer)
+      obs.hardTimer = undefined
+      signal.removeEventListener("abort", onSignalAbort)
+      hit.fleetListeners?.delete(onFleetEvent)
+    }
+    const finish = (out: ScanObservation) => {
+      if (obs.settled) return
+      obs.settled = true
+      cleanup()
+      gate.resolve(out)
+    }
+    const report = (cur: Status) => {
+      const key = `${cur.state}:${cur.processedFiles}:${cur.totalFiles}`
+      if (key === obs.lastProgress) return
+      obs.lastProgress = key
+      try {
+        opts.onProgress?.({ processedFiles: cur.processedFiles, totalFiles: cur.totalFiles, phase: "scan" })
+      } catch (err) {
+        log.warn("fleet scan onProgress failed", { err })
+      }
+    }
+    function check() {
+      if (obs.settled) return
+      if (signal.aborted) {
+        finish({ state: "Cancelled", message: abortReasonText(signal) })
+        return
+      }
+      if (hit.disposed) {
+        finish({ state: "Cancelled", message: "Indexing unit retired." })
+        return
+      }
+      const cur = currentStatus()
+      if (!cur) return
+      report(cur)
+      if (cur.state === "Disabled") {
+        finish({ state: "Disabled", message: cur.message })
+        return
+      }
+      if (!obs.rescanReady) return
+      if (cur.state === "In Progress") {
+        if (obs.debounceTimer) clearTimeout(obs.debounceTimer)
+        obs.debounceTimer = undefined
+        return
+      }
+      if (obs.debounceTimer) return
+      obs.debounceTimer = unrefTimer(
+        setTimeout(() => {
+          obs.debounceTimer = undefined
+          if (obs.settled) return
+          const fresh = currentStatus()
+          if (!fresh) return
+          if (fresh.state === "In Progress") {
+            check()
+            return
+          }
+          finish({ state: fresh.state, message: fresh.message })
+        }, timings.debounceMs),
+      )
+    }
+    const kickoff = async () => {
+      let entry: Entry
+      try {
+        entry = await withAbort(hit.promise, signal)
+      } catch (err) {
+        if (signal.aborted) finish({ state: "Cancelled", message: abortReasonText(signal) })
+        else finish({ state: "Error", message: errorText(err) })
+        return
+      }
+      obs.entry = entry
+      if (signal.aborted) {
+        finish({ state: "Cancelled", message: abortReasonText(signal) })
+        return
+      }
+      if (obs.settled || hit.disposed) return
+      const cur = currentStatus()
+      if (!cur || cur.state === "Disabled") {
+        finish({ state: "Disabled", message: cur?.message ?? "Indexing disabled." })
+        return
+      }
+      if (!entry.engine || cur.state === "In Progress") {
+        obs.rescanReady = true
+        check()
+        return
+      }
+      try {
+        const work = Promise.resolve().then(() => (entry.rescan ? entry.rescan() : entry.current()))
+        await withTimeoutAndAbort(work, signal, Math.min(120_000, timings.scanTimeoutMs))
+      } catch (err) {
+        if (signal.aborted) finish({ state: "Cancelled", message: abortReasonText(signal) })
+        else if (!obs.settled) finish({ state: "Error", message: errorText(err) })
+        return
+      }
+      if (obs.settled) return
+      obs.rescanReady = true
+      check()
+    }
+
+    hit.fleetListeners ??= new Set()
+    hit.fleetListeners.add(onFleetEvent)
+    obs.pollTimer = unrefTimer(setInterval(check, 250))
+    signal.addEventListener("abort", onSignalAbort, { once: true })
+    obs.hardTimer = unrefTimer(
+      setTimeout(
+        () => finish({ state: "Error", message: timeoutText(timings.scanTimeoutMs), timedOut: true }),
+        timings.scanTimeoutMs,
+      ),
+    )
+    void kickoff().catch((err) => {
+      log.warn("fleet scan kickoff failed", { err })
+      finish({ state: signal.aborted ? "Cancelled" : "Error", message: errorText(err) })
+    })
+    if (signal.aborted) check()
+    return gate.promise.finally(() => {
+      cleanup()
+    })
+  }
+
+  function findReusableLiveUnit(
+    key: string,
+    unitDir: string,
+    profile: { provider: EmbedderProvider; modelId?: string; dimension?: number },
+  ): Cache | undefined {
+    const direct = units.get(key)
+    if (direct && !direct.disposed) return direct
+    const dir = path.resolve(unitDir)
+    return [...units.values()].find(
+      (u) =>
+        !u.disposed &&
+        path.resolve(u.unitDir) === dir &&
+        cacheMatchesProfile(u, profile) &&
+        u.entry?.current().state !== "Disabled",
+    )
+  }
+
+  async function findOrStartFleetUnit(
+    deps: FleetBridgeDeps,
+    target: FleetTarget,
+    signal: AbortSignal,
+    jobId: string,
+  ): Promise<{ hit?: Cache; cancelled?: string; error?: string }> {
+    const sessionOverride: SessionIndexingOverride = {
+      enabled: true,
+      provider: target.profile.provider,
+      model: target.profile.modelId || undefined,
+      dimension: target.profile.dimension > 0 ? target.profile.dimension : undefined,
+      includePaths: target.relPath ? [target.relPath] : [],
+      watcherMode: "manual",
+    }
+    const effective = await resolveEffectiveConfig(
+      deps.instance,
+      sessionOverride,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+    )
+    if (signal.aborted) return { cancelled: abortReasonText(signal) }
+    const effectiveResolved: IndexingConfigInput =
+      (effective.resolved.watcherMode ?? "live") === "manual"
+        ? effective.resolved
+        : { ...effective.resolved, watcherMode: "manual" }
+    const unitBaselineRoot = effective.baseline ?? deps.baseline
+    const specUnit = target.relPath
+      ? resolveSubfolderUnits(deps.workspaceDir, [target.relPath], unitBaselineRoot).units.at(0)
+      : resolveSubfolderUnits(deps.workspaceDir, undefined, unitBaselineRoot).units.at(0)
+    if (target.relPath && !specUnit) {
+      return { error: `Folder "${target.relPath}" was not found in this workspace.` }
+    }
+    const unitDir = specUnit?.unitDir ?? path.resolve(target.unitDir)
+    const ancestorRoot = target.relPath ? (specUnit?.ancestorRoot ?? target.ancestorRoot) : undefined
+    const baseline = specUnit ? specUnit.baseline : (target.baseline ?? unitBaselineRoot)
+    const key = unitStorageKey({
+      unitDir,
+      ancestorRoot,
+      baseline,
+      consented: effective.consented,
+      hasPlugin: effective.hasPlugin,
+      managed: effective.managed,
+      resolved: effectiveResolved,
+    })
+    const fingerprint = unitFingerprintFor({ unitDir, ancestorRoot, baseline }, effective, effectiveResolved)
+    const spec: UnitSpec = {
+      key,
+      workspaceDir: deps.workspaceDir,
+      unitDir,
+      relPath: target.relPath,
+      ancestorRoot,
+      baseline,
+      isDefault: false,
+      isDefaultConfig: false,
+      watcherMode: "manual",
+      sessionOverride,
+      openRouterProviderSort: effective.resolved.openRouterProviderSort,
+      profile: target.profile,
+      fingerprint,
+    }
+    const deadline = Date.now() + Math.max(0, fleetSlotWaitMs)
+    for (;;) {
+      if (signal.aborted) return { cancelled: abortReasonText(signal) }
+      // Synchronous check-and-lease/start block: zero awaits between findReusableLiveUnit and lease/startUnit.
+      const hit = findReusableLiveUnit(key, unitDir, target.profile)
+      if (hit && (hit.fleetLeases?.size ?? 0) > 0) {
+        hit.fleetLeases ??= new Set()
+        hit.fleetLeases.add(jobId)
+        hit.retireWhenIdle = undefined
+        hit.lastUsedAt = Date.now()
+        return { hit }
+      }
+      if (countFleetLeasedUnits() < MAX_FLEET_ACTIVE_UNITS) {
+        if (hit) {
+          hit.fleetLeases ??= new Set()
+          hit.fleetLeases.add(jobId)
+          hit.retireWhenIdle = undefined
+          hit.lastUsedAt = Date.now()
+          return { hit }
+        }
+        const created = startUnit(spec, deps.instance)
+        created.fleetLeases = new Set([jobId])
+        return { hit: created }
+      }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        return { error: "Indexing capacity busy: too many active fleet units; try again shortly" }
+      }
+      await waitForFleetUnitSlot(Math.min(50, remaining), signal)
+    }
+  }
+
+  async function fleetScanUnit(
+    deps: FleetBridgeDeps,
+    target: FleetTarget,
+    opts: FleetScanOpts,
+  ): Promise<{ state: string; message: string }> {
+    if (opts.signal.aborted) return { state: "Cancelled", message: abortReasonText(opts.signal) }
+    let found: { hit?: Cache; cancelled?: string; error?: string }
+    try {
+      found = await findOrStartFleetUnit(deps, target, opts.signal, opts.jobId)
+    } catch (err) {
+      if (opts.signal.aborted) return { state: "Cancelled", message: abortReasonText(opts.signal) }
+      return { state: "Error", message: errorText(err) }
+    }
+    if (found.error) return { state: "Error", message: found.error }
+    if (found.cancelled || !found.hit) return { state: "Cancelled", message: found.cancelled ?? "Indexing cancelled." }
+    const hit = found.hit
+    // Lease for opts.jobId was already acquired synchronously inside findOrStartFleetUnit.
+    hit.retireWhenIdle = undefined
+    hit.lastUsedAt = Date.now()
+    let obs: ScanObservation | undefined
+    try {
+      obs = await observeFleetUnit(
+        hit,
+        { signal: opts.signal, onProgress: opts.onProgress },
+        { debounceMs: fleetDebounceMs, scanTimeoutMs: fleetScanTimeoutMs },
+      )
+      if (obs.state === "Complete") invalidateVectorDatabaseCache(target.dbPath)
+      if (obs.state === "Error") setStopReason(target.unitDir, target.profile, obs.message)
+      return { state: obs.state, message: obs.message }
+    } finally {
+      hit.fleetLeases?.delete(opts.jobId)
+      if (opts.signal.aborted || obs?.timedOut) {
+        const reason = opts.signal.aborted
+          ? abortReasonText(opts.signal)
+          : (obs?.message ?? "Folder indexing timed out")
+        if (opts.signal.aborted) setStopReason(target.unitDir, target.profile, reason)
+        releaseCancelledFleetUnit(hit, reason)
+      } else {
+        void maybeRetireFleetUnit(hit, "")
+      }
+    }
+  }
+
+  function maintainPrecheckLive(unitDir: string, profile: FleetProfile): boolean {
+    for (const u of units.values()) {
+      if (u.disposed || path.resolve(u.unitDir) !== unitDir || !cacheMatchesProfile(u, profile)) continue
+      if (u.entry?.current().state === "Disabled") continue
+      return true
+    }
+    return false
+  }
+
+  const zeroMaint = (skipped?: FleetMaintainOutput["skipped"]): FleetMaintainOutput => ({
+    ...(skipped ? { skipped } : {}),
+    reclaimedBytes: 0,
+    removedFiles: 0,
+    removedChunks: 0,
+  })
+
+  async function measureDirSafe(dir: string): Promise<number> {
+    try {
+      return await measureDirectorySizeBytes(dir)
+    } catch (err) {
+      log.debug("measureDirectorySizeBytes failed", { dir, err })
+      return 0
+    }
+  }
+
+  function maintainPatch(kind: FleetMaintainOpts["kind"], reclaimed: number) {
+    const ts = Date.now()
+    if (kind === "prune") return { lastPrunedAt: ts, lastReclaimedBytes: reclaimed }
+    if (kind === "compact") return { lastCompactedAt: ts, lastReclaimedBytes: reclaimed }
+    return { lastPrunedAt: ts, lastCompactedAt: ts, lastReclaimedBytes: reclaimed }
+  }
+
+  async function fleetMaintainUnit(
+    deps: FleetBridgeDeps,
+    target: FleetTarget,
+    opts: FleetMaintainOpts,
+  ): Promise<FleetMaintainOutput> {
+    if (opts.signal.aborted) return zeroMaint("cancelled")
+    const unitDir = path.resolve(target.unitDir)
+    const computedDb = path.join(deps.lancedbDir, computeLanceDBName(unitDir, target.profile))
+    const dbPath = target.dbPath || computedDb
+    const hasStore =
+      (await pathExists(path.join(dbPath, "vector.lance"))) || (await pathExists(path.join(dbPath, "metadata.lance")))
+    if (!hasStore && !maintainPrecheckLive(unitDir, target.profile)) return zeroMaint()
+    if (opts.signal.aborted) return zeroMaint("cancelled")
+
+    const candidateCache = path.join(deps.storageRoot, computeCacheFilename(unitDir, target.profile))
+    const legacyCache = path.join(deps.storageRoot, computeCacheFilename(unitDir))
+    const fallbackCache = (await pathExists(candidateCache))
+      ? candidateCache
+      : (await pathExists(legacyCache))
+        ? legacyCache
+        : candidateCache
+    const cachePath = target.cachePath || fallbackCache
+    const ancestorRoot = unitDir === path.resolve(deps.workspaceDir) ? undefined : path.resolve(deps.workspaceDir)
+
+    const rpc = (prune: boolean, compact: boolean): Promise<MaintainResult> => {
+      const mInput: MaintainInput = {
+        operationId: `${opts.jobId}:${path.basename(unitDir)}:${randomUUID()}`,
+        dbPath,
+        unitDir,
+        cachePath,
+        prune,
+        compact,
+      }
+      if (ancestorRoot !== undefined) mInput.ancestorRoot = ancestorRoot
+      return IndexingWorker.maintainVector(mInput, { signal: opts.signal, timeoutMs: 15 * 60_000 })
+    }
+
+    try {
+      const beforeBytes = await measureDirSafe(dbPath)
+      let pruneRes: MaintainResult | undefined
+      let compactRes: MaintainResult | undefined
+      if (opts.kind === "prune" || opts.kind === "clean") {
+        opts.onPhase?.("prune")
+        pruneRes = await rpc(true, false)
+        if (pruneRes.skipped) return zeroMaint(pruneRes.skipped)
+        if (opts.kind === "clean" && !opts.signal.aborted) {
+          opts.onPhase?.("compact")
+          compactRes = await rpc(false, true)
+        }
+      } else {
+        opts.onPhase?.("compact")
+        compactRes = await rpc(false, true)
+      }
+      if (compactRes?.skipped) return zeroMaint(compactRes.skipped)
+      if (opts.signal.aborted) return zeroMaint("cancelled")
+
+      const afterBytes = await measureDirSafe(dbPath)
+      const net = Math.max(0, beforeBytes - afterBytes)
+      const rpcReclaimed =
+        (pruneRes && !pruneRes.skipped ? Math.max(0, pruneRes.reclaimedBytes) : 0) +
+        (compactRes && !compactRes.skipped ? Math.max(0, compactRes.reclaimedBytes) : 0)
+      const reclaimedBytes = beforeBytes > 0 ? net : rpcReclaimed
+      const removedFiles = pruneRes && !pruneRes.skipped ? pruneRes.removedFiles : 0
+      const removedChunks = pruneRes && !pruneRes.skipped ? pruneRes.removedChunks : 0
+
+      invalidateVectorDatabaseCache(dbPath)
+      invalidateVectorDatabaseCache(cachePath)
+      if (candidateCache !== cachePath) invalidateVectorDatabaseCache(candidateCache)
+      await recordMaintenanceHistory(deps.storageRoot, dbPath, maintainPatch(opts.kind, reclaimedBytes))
+
+      return { reclaimedBytes, removedFiles, removedChunks }
+    } catch (err) {
+      if (opts.signal.aborted) return zeroMaint("cancelled")
+      throw err
+    }
+  }
+
+  function makeFleetBridge(deps: FleetBridgeDeps): FleetBridge {
+    return {
+      scan: (target, opts) => fleetScanUnit(deps, target, opts),
+      maintain: (target, opts) => fleetMaintainUnit(deps, target, opts),
+    }
+  }
+
+  function getOrCreateFleetCoordinator(opts: {
+    instance: InstanceContext
+    workspaceDir: string
+    storageRoot: string
+    lancedbDir: string
+    profile: FleetProfile
+    baseline?: string
+    autoMaintenance?: boolean
+  }): ReturnType<typeof createIndexingFleet> {
+    const workspaceDir = path.resolve(opts.workspaceDir)
+    const canonicalRoot = canonicalRootOf(workspaceDir)
+    const lancedbDir = path.resolve(opts.lancedbDir)
+    const storageRoot = path.resolve(opts.storageRoot)
+    const key = `${canonicalRoot}\0${profileKeyOf(opts.profile)}`
+    const existing = fleetCoordinators.get(key)
+    if (
+      existing &&
+      path.resolve(existing.lancedbDir) === lancedbDir &&
+      path.resolve(existing.storageRoot) === storageRoot &&
+      existing.baseline === opts.baseline
+    ) {
+      return existing.coordinator
+    }
+    if (existing) {
+      fleetCoordinators.delete(key)
+      void existing.coordinator
+        .dispose()
+        .catch((err) => log.warn("failed to dispose stale fleet coordinator", { err, workspaceDir }))
+    }
+
+    const rawBridge = makeFleetBridge({
+      instance: opts.instance,
+      workspaceDir,
+      storageRoot,
+      lancedbDir,
+      ...(opts.baseline !== undefined ? { baseline: opts.baseline } : {}),
+    })
+    const bridge: FleetBridge = {
+      scan: Instance.bind((target: FleetTarget, opts: FleetScanOpts) => rawBridge.scan(target, opts)),
+      maintain: Instance.bind((target: FleetTarget, opts: FleetMaintainOpts) => rawBridge.maintain(target, opts)),
+    }
+    const profile = { ...opts.profile }
+    const coordinator = createIndexingFleet({
+      root: workspaceDir,
+      profile,
+      bridge,
+      scanConcurrency: 1,
+      maintenanceConcurrency: 1,
+      autoMaintenance:
+        opts.autoMaintenance === true ? { initialDelayMs: 300_000, intervalMs: 1_800_000 } : { enabled: false },
+      onStopReason: (target, reason) => {
+        setStopReason(target.unitDir, target.profile, reason)
+      },
+      listAutoMaintenanceTargets: Instance.bind(async () => {
+        const discovered = await discoverVectorDatabases({
+          cacheDirectory: storageRoot,
+          lancedbDirectory: lancedbDir,
+          workspacePath: workspaceDir,
+          runningUnitPaths: runningUnitPathSet(),
+        })
+        return discovered
+          .filter(
+            (d) =>
+              d.kind === "unit" &&
+              d.inWorkspace &&
+              !d.isWholeWorkspace &&
+              Boolean(d.dbPath) &&
+              path.resolve(d.workspacePath) !== workspaceDir &&
+              d.provider === profile.provider &&
+              d.modelId === profile.modelId &&
+              d.dimension === profile.dimension,
+          )
+          .map((d) => fleetTargetFromDb(d, workspaceDir, profile, lancedbDir, storageRoot))
+      }),
+    })
+    fleetCoordinators.set(key, {
+      coordinator,
+      workspaceDir,
+      canonicalRoot,
+      profile,
+      lancedbDir,
+      storageRoot,
+      ...(opts.baseline !== undefined ? { baseline: opts.baseline } : {}),
+    })
+    return coordinator
+  }
+
+  function listFleetJobsFor(workspaceDir: string): FleetJobSnapshot[] {
+    const all = coordinatorsForWorkspace(workspaceDir).flatMap((entry) => entry.coordinator.listJobs())
+    const running = all.filter((job) => job.state === "running").sort((a, b) => b.startedAt - a.startedAt)
+    const finished = all
+      .filter((job) => job.state !== "running")
+      .sort((a, b) => (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt))
+    return [...running, ...finished]
+  }
+
+  function getFleetSnapshotFor(workspaceDir: string): {
+    fleet: FleetJobSnapshot[]
+    activeMaintenanceCount: number
+    maintenance: MaintenanceQueueSnapshot
+  } {
+    const entries = coordinatorsForWorkspace(workspaceDir)
+    const snaps = entries.map((entry) => entry.coordinator.getMaintenanceSnapshot())
+    const runningItems = snaps.flatMap((snap) => snap.items.filter((item) => item.state === "running"))
+    const queuedItems = snaps.flatMap((snap) => snap.items.filter((item) => item.state === "queued"))
+    const current = runningItems.at(0)?.dbPath
+    return {
+      fleet: listFleetJobsFor(workspaceDir),
+      activeMaintenanceCount: entries.reduce((sum, entry) => sum + entry.coordinator.activeMaintenanceCount(), 0),
+      maintenance: {
+        queued: queuedItems.length,
+        running: runningItems.length,
+        ...(current !== undefined ? { current } : {}),
+        items: [...runningItems, ...queuedItems],
+      },
+    }
+  }
+
+  export function listFleetJobs(): FleetJobSnapshot[] {
+    return listFleetJobsFor(Instance.current.directory)
+  }
+
+  export function getFleetSnapshot(): {
+    fleet: FleetJobSnapshot[]
+    activeMaintenanceCount: number
+    maintenance: MaintenanceQueueSnapshot
+  } {
+    return getFleetSnapshotFor(Instance.current.directory)
+  }
+
+  export function cancelFleetJobs(jobId?: string): { ok: boolean; cancelled: number; fleet: FleetJobSnapshot[] } {
+    let cancelled = 0
+    for (const entry of fleetCoordinators.values()) {
+      cancelled += entry.coordinator.cancelJob(jobId).cancelled
+    }
+    const all = [...fleetCoordinators.values()].flatMap((entry) => entry.coordinator.listJobs())
+    const running = all.filter((job) => job.state === "running").sort((a, b) => b.startedAt - a.startedAt)
+    const finished = all
+      .filter((job) => job.state !== "running")
+      .sort((a, b) => (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt))
+    return { ok: true, cancelled, fleet: [...running, ...finished] }
+  }
+
+  export function setFleetTimingForTests(opts?: { debounceMs?: number; scanTimeoutMs?: number; slotWaitMs?: number }) {
+    fleetDebounceMs =
+      opts?.debounceMs !== undefined && opts.debounceMs >= 0 ? opts.debounceMs : DEFAULT_FLEET_DEBOUNCE_MS
+    fleetScanTimeoutMs =
+      opts?.scanTimeoutMs !== undefined && opts.scanTimeoutMs > 0 ? opts.scanTimeoutMs : DEFAULT_FLEET_SCAN_TIMEOUT_MS
+    fleetSlotWaitMs =
+      opts?.slotWaitMs !== undefined && opts.slotWaitMs >= 0 ? opts.slotWaitMs : DEFAULT_FLEET_SLOT_WAIT_MS
+  }
+
+  async function startFleetBackgroundIndex(opts: {
+    instance: InstanceContext
+    workspaceDir: string
+    storageRoot: string
+    lancedbDir: string
+    effective: { baseline?: string; resolved: IndexingConfigInput }
+    priorityPaths: string[]
+  }): Promise<void> {
+    const profile = resolveEmbeddingProfile(
+      opts.effective.resolved.embedderProvider,
+      opts.effective.resolved.modelId,
+      opts.effective.resolved.modelDimension,
+    )
+    if (!profile) return
+    const targets = await catalogFolderTargets({
+      workspaceDir: opts.workspaceDir,
+      storageRoot: opts.storageRoot,
+      lancedbDir: opts.lancedbDir,
+      profile,
+      baseline: opts.effective.baseline,
+    })
+    if (targets.length === 0) return
+    const coordinator = getOrCreateFleetCoordinator({
+      instance: opts.instance,
+      workspaceDir: opts.workspaceDir,
+      storageRoot: opts.storageRoot,
+      lancedbDir: opts.lancedbDir,
+      profile,
+      baseline: opts.effective.baseline,
+      autoMaintenance: false,
+    })
+    await coordinator.startJob({
+      action: "index",
+      trigger: "auto",
+      targets,
+      priorityPaths: opts.priorityPaths,
+      includeRootFallback: false,
+    })
   }
 
   async function retireUnitsForDirs(
@@ -2391,12 +3519,201 @@ export namespace KiloIndexing {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
   }
 
-  export async function listDatabases(): Promise<{
+  type NonLiveRow = {
     workspacePath: string
-    lancedbDirectory: string
-    totalDiskBytes: number
-    databases: DatabaseEntry[]
-  }> {
+    provider: EmbedderProvider
+    modelId: string
+    dimension: number
+    complete: boolean
+    chunkCount: number
+    fileCount: number
+    incompleteFiles?: number
+    lastScanError?: string
+  }
+
+  type VirtualShape = {
+    members: VectorDatabaseInfo[]
+    constituentDirs: string[]
+    targetDirs: Set<string>
+  }
+
+  function virtualShape(
+    db: VectorDatabaseInfo,
+    discovered: VectorDatabaseInfo[],
+    collections: VectorDatabaseCollection[],
+  ): VirtualShape {
+    const col = collections.find((c) => c.id === db.id)
+    const members = col ? resolveVirtualUnitMembers(col, discovered).filter((m) => m.kind === "unit") : []
+    const memberDirs = [...new Set(members.map((m) => path.resolve(m.workspacePath)))]
+    const constituentDirs =
+      memberDirs.length > 0
+        ? memberDirs
+        : db.includePaths.length > 0
+          ? resolveSubfolderUnits(db.workspacePath, db.includePaths).units.map((u) => path.resolve(u.unitDir))
+          : []
+    return { members, constituentDirs, targetDirs: new Set(constituentDirs) }
+  }
+
+  function nonLiveStatusParts(db: NonLiveRow): { status: Status; partialReason?: string } {
+    if (db.complete) {
+      return {
+        status: {
+          state: "Complete",
+          message: `Indexed (${db.chunkCount.toLocaleString()} chunks)`,
+          processedFiles: db.fileCount,
+          totalFiles: db.fileCount,
+          percent: 100,
+        },
+      }
+    }
+    if (db.chunkCount <= 0) return { status: disabledIndexingStatus("Not indexed yet.") }
+    const profile = { provider: db.provider, modelId: db.modelId, dimension: db.dimension }
+    const stopped = lookupStopReason(db.workspacePath, profile)
+    const lastErr = db.lastScanError ? sanitizeShortError(db.lastScanError) : ""
+    const incomplete = (db.incompleteFiles ?? 0) > 0
+    return {
+      status: {
+        state: "Standby",
+        message: incomplete
+          ? `Partial index (${db.chunkCount.toLocaleString()} chunks, ${(db.incompleteFiles ?? 0).toLocaleString()} failed to embed, resumable)`
+          : `Partial index (${db.chunkCount.toLocaleString()} chunks, resumable)`,
+        processedFiles: db.fileCount,
+        totalFiles: db.fileCount,
+        percent: 0,
+      },
+      partialReason: stopped || lastErr || PARTIAL_DEFAULT_REASON,
+    }
+  }
+
+  function nonLiveDbRowAt(
+    dir: string,
+    db: VectorDatabaseInfo,
+    shape: VirtualShape,
+    discovered: VectorDatabaseInfo[],
+  ): VectorDatabaseInfo | undefined {
+    const member = shape.members.find((m) => path.resolve(m.workspacePath) === dir)
+    if (member) return member
+    return discovered.find(
+      (d) =>
+        d.kind === "unit" &&
+        path.resolve(d.workspacePath) === dir &&
+        d.provider === db.provider &&
+        d.modelId === db.modelId &&
+        d.dimension === db.dimension,
+    )
+  }
+
+  function liveVirtualEntry(
+    db: VectorDatabaseInfo,
+    live: Cache[],
+    shape: VirtualShape,
+    discovered: VectorDatabaseInfo[],
+  ): DatabaseEntry {
+    const statuses = shape.constituentDirs.map((dir) => {
+      const u = live.find((item) => path.resolve(item.unitDir) === dir)
+      if (u) return u.entry?.current() ?? pending()
+      const row = nonLiveDbRowAt(dir, db, shape, discovered)
+      return row ? nonLiveStatusParts(row).status : disabledIndexingStatus("Not indexed yet.")
+    })
+    const list = statuses.length > 0 ? statuses : live.map((u) => u.entry?.current() ?? pending())
+    return {
+      ...db,
+      running: true,
+      workerLoaded: true,
+      watcherMode: live.at(0)?.watcherMode ?? db.watcherMode,
+      status: aggregateStatuses(list, Math.max(shape.constituentDirs.length, 1)),
+    }
+  }
+
+  function liveUnitEntry(db: VectorDatabaseInfo, live: Cache[], targetCount: number): DatabaseEntry {
+    const status = aggregateStatuses(
+      live.map((u) => u.entry?.current() ?? pending()),
+      targetCount,
+    )
+    const partialReason =
+      status.state !== "In Progress" && !db.complete && db.chunkCount > 0
+        ? nonLiveStatusParts(db).partialReason
+        : undefined
+    return {
+      ...db,
+      running: true,
+      workerLoaded: true,
+      watcherMode: live.at(0)?.watcherMode ?? db.watcherMode,
+      status,
+      ...(partialReason ? { partialReason } : {}),
+    }
+  }
+
+  async function databaseEntryFor(
+    db: VectorDatabaseInfo,
+    discovered: VectorDatabaseInfo[],
+    collections: VectorDatabaseCollection[],
+  ): Promise<DatabaseEntry> {
+    if (db.kind === "physical") {
+      const ready = Boolean(db.dbPath && (await pathExists(db.dbPath)))
+      const status: Status = ready
+        ? {
+            state: "Complete",
+            message: `Physical snapshot (${db.chunkCount.toLocaleString()} chunks)`,
+            processedFiles: db.fileCount,
+            totalFiles: db.fileCount,
+            percent: 100,
+          }
+        : disabledIndexingStatus("Snapshot files missing.")
+      return { ...db, running: false, workerLoaded: false, status }
+    }
+    const dir = path.resolve(db.workspacePath)
+    const shape: VirtualShape =
+      db.kind === "virtual"
+        ? virtualShape(db, discovered, collections)
+        : { members: [], constituentDirs: [dir], targetDirs: new Set([dir]) }
+    const live = [...units.values()].filter((u) => {
+      if (u.disposed || !shape.targetDirs.has(path.resolve(u.unitDir)) || !cacheMatchesProfile(u, db)) return false
+      return u.entry?.current().state !== "Disabled"
+    })
+    if (live.length > 0) {
+      if (db.kind === "virtual") return liveVirtualEntry(db, live, shape, discovered)
+      return liveUnitEntry(db, live, shape.targetDirs.size)
+    }
+    const parts = nonLiveStatusParts(db)
+    let partialReason = parts.partialReason
+    if (db.kind === "virtual" && partialReason && shape.constituentDirs.length > 0) {
+      const profile = { provider: db.provider, modelId: db.modelId, dimension: db.dimension }
+      const constituentReason = shape.constituentDirs.map((d) => lookupStopReason(d, profile)).find(Boolean)
+      if (constituentReason) partialReason = constituentReason
+    }
+    return {
+      ...db,
+      running: false,
+      workerLoaded: false,
+      status: parts.status,
+      ...(partialReason ? { partialReason } : {}),
+    }
+  }
+
+  function computeDatabaseTotals(databases: DatabaseEntry[]) {
+    const byPath = new Map<string, DatabaseEntry>()
+    for (const d of databases) {
+      if (d.kind === "virtual") continue
+      const key = path.resolve(d.dbPath ?? d.id)
+      if (!byPath.has(key)) byPath.set(key, d)
+    }
+    let totalDiskBytes = 0
+    let workspaceDiskBytes = 0
+    let snapshotDiskBytes = 0
+    let externalDiskBytes = 0
+    let reclaimableBytes = 0
+    for (const d of byPath.values()) {
+      totalDiskBytes += d.diskBytes
+      if (!d.inWorkspace) externalDiskBytes += d.diskBytes
+      else if (d.kind === "physical") snapshotDiskBytes += d.diskBytes
+      else workspaceDiskBytes += d.diskBytes
+      if (d.kind === "unit" && d.inWorkspace) reclaimableBytes += d.reclaimableBytes ?? 0
+    }
+    return { totalDiskBytes, workspaceDiskBytes, snapshotDiskBytes, externalDiskBytes, reclaimableBytes }
+  }
+
+  export async function listDatabases(): Promise<DatabaseListResult> {
     const instance = Instance.current
     const workspaceDir = path.resolve(instance.directory)
     const { root, lancedbDir } = await resolveStorageDirs(instance)
@@ -2404,73 +3721,20 @@ export namespace KiloIndexing {
       cacheDirectory: root,
       lancedbDirectory: lancedbDir,
       workspacePath: workspaceDir,
+      runningUnitPaths: runningUnitPathSet(),
     })
-
-    const databases: DatabaseEntry[] = await Promise.all(
-      discovered.map(async (db) => {
-        if (db.kind === "physical") {
-          const ready = Boolean(db.dbPath && (await pathExists(db.dbPath)))
-          const status: Status = ready
-            ? {
-                state: "Complete",
-                message: `Physical snapshot (${db.chunkCount.toLocaleString()} chunks)`,
-                processedFiles: db.fileCount,
-                totalFiles: db.fileCount,
-                percent: 100,
-              }
-            : disabledIndexingStatus("Snapshot files missing.")
-          return { ...db, running: false, status }
-        }
-
-        const targetDirs = new Set(
-          db.kind === "unit"
-            ? [path.resolve(db.workspacePath)]
-            : db.includePaths.length === 0
-              ? [path.resolve(db.workspacePath)]
-              : db.includePaths.map((sub) => path.resolve(db.workspacePath, sub)),
-        )
-        const live = [...units.values()].filter((u) => {
-          if (u.disposed || !targetDirs.has(path.resolve(u.unitDir)) || !cacheMatchesProfile(u, db)) return false
-          const curState = u.entry?.current().state
-          return curState !== "Disabled"
-        })
-        if (live.length > 0) {
-          const statuses = live.map((u) => u.entry?.current() ?? pending())
-          return {
-            ...db,
-            running: true,
-            status: aggregateStatuses(statuses, targetDirs.size),
-          }
-        }
-        const status: Status = db.complete
-          ? {
-              state: "Complete",
-              message: `Indexed (${db.chunkCount.toLocaleString()} chunks)`,
-              processedFiles: db.fileCount,
-              totalFiles: db.fileCount,
-              percent: 100,
-            }
-          : db.chunkCount > 0
-            ? {
-                state: "Standby",
-                message: `Partial index (${db.chunkCount.toLocaleString()} chunks, resumable)`,
-                processedFiles: db.fileCount,
-                totalFiles: db.fileCount,
-                percent: 0,
-              }
-            : disabledIndexingStatus("Not indexed yet.")
-        return { ...db, running: false, status }
-      }),
-    )
-
-    // Avoid double-counting virtual collection sizes in totalDiskBytes.
-    const totalDiskBytes = databases.filter((d) => d.kind !== "virtual").reduce((sum, d) => sum + d.diskBytes, 0)
-
+    const collections = discovered.some((d) => d.kind === "virtual") ? await readCollections(root) : []
+    const databases = await Promise.all(discovered.map((db) => databaseEntryFor(db, discovered, collections)))
+    const totals = computeDatabaseTotals(databases)
+    const fleetSnap = getFleetSnapshotFor(workspaceDir)
     return {
       workspacePath: workspaceDir,
       lancedbDirectory: lancedbDir,
-      totalDiskBytes,
+      ...totals,
       databases,
+      fleet: fleetSnap.fleet,
+      activeMaintenanceCount: fleetSnap.activeMaintenanceCount,
+      maintenance: fleetSnap.maintenance,
     }
   }
 
@@ -2482,7 +3746,7 @@ export namespace KiloIndexing {
     dimension?: number | null
     watcherMode?: IndexingWatcherMode
     startNow?: boolean
-  }): Promise<{ collection: VectorDatabaseCollection; databases: DatabaseEntry[]; message: string }> {
+  }): Promise<{ collection: VectorDatabaseCollection; message: string } & DatabaseListResult> {
     const instance = Instance.current
     const workspaceDir = path.resolve(instance.directory)
     const { root, lancedbDir, effective } = await resolveStorageDirs(instance)
@@ -2552,6 +3816,7 @@ export namespace KiloIndexing {
           lancedbDirectory: lancedbDir,
           profile,
           fileExtensions: effective.resolved.fileExtensions,
+          isTargetInUse: (targetUnitDir, p) => isLiveUnitDirInUse(targetUnitDir, { profile: p ?? profile }),
         }).catch((err) => {
           log.warn("auto-slice during createDatabase failed; will fall back to normal indexing", { err, relPath })
           return null
@@ -2593,17 +3858,343 @@ export namespace KiloIndexing {
     } else {
       message = input.startNow !== false ? `Created "${name}" and started indexing.` : `Created "${name}".`
     }
-    return {
-      collection,
-      databases: listed.databases,
-      message,
+    return { ...listed, collection, message }
+  }
+
+  type DatabaseActionCtx = {
+    instance: InstanceContext
+    workspaceDir: string
+    root: string
+    lancedbDir: string
+    target: VectorDatabaseInfo
+    discovered: VectorDatabaseInfo[]
+    targetUnitDirs: Set<string>
+    targetProfile: { provider: EmbedderProvider; modelId: string; dimension: number }
+    isRootUnit: boolean
+  }
+
+  function actionDone(
+    listed: DatabaseListResult,
+    ok: boolean,
+    message: string,
+    job?: FleetJobSnapshot,
+  ): FleetActionResult {
+    return { ...listed, ok, message, ...(job ? { job } : {}) }
+  }
+
+  function dbMatchesProfile(
+    u: VectorDatabaseInfo,
+    p: { provider: EmbedderProvider; modelId?: string; dimension?: number },
+  ) {
+    return (
+      u.provider === p.provider &&
+      (!p.modelId || !u.modelId || u.modelId === p.modelId) &&
+      (!p.dimension || !u.dimension || u.dimension === p.dimension)
+    )
+  }
+
+  async function actionTargetDirs(
+    target: VectorDatabaseInfo,
+    discovered: VectorDatabaseInfo[],
+    root: string,
+  ): Promise<Set<string>> {
+    if (target.kind !== "virtual") return new Set([path.resolve(target.workspacePath)])
+    const collections = await readCollections(root)
+    return virtualShape(target, discovered, collections).targetDirs
+  }
+
+  async function pauseFleetDir(workspaceDir: string, dir: string) {
+    for (const entry of coordinatorsForWorkspace(workspaceDir)) entry.coordinator.pauseTarget(dir)
+  }
+
+  async function runFanOutAction(ctx: DatabaseActionCtx, action: "start" | "rescan"): Promise<FleetActionResult> {
+    const { target, workspaceDir } = ctx
+    if (target.kind === "physical") {
+      const listed = await listDatabases()
+      return actionDone(listed, true, `"${target.name}" is a physical snapshot copy and does not run background scans.`)
     }
+    const profileFields = {
+      provider: target.provider,
+      model: target.modelId || undefined,
+      dimension: target.dimension > 0 ? target.dimension : undefined,
+      includeRootFallback: false,
+    }
+    if (ctx.isRootUnit) {
+      return fleetDatabaseAction({
+        action: action === "rescan" ? "rescan" : "index",
+        ...profileFields,
+        priorityPaths: activeSessionRelPaths(workspaceDir),
+      })
+    }
+    if (target.kind === "virtual") {
+      const rels = [...new Set([...ctx.targetUnitDirs].map((dir) => relPosixOf(workspaceDir, dir)).filter(Boolean))]
+      if (rels.length === 0) {
+        const listed = await listDatabases()
+        return actionDone(listed, false, "No workspace folders found to index for this target.")
+      }
+      return fleetDatabaseAction({
+        action: action === "rescan" ? "rescan" : "index",
+        ...profileFields,
+        includePaths: rels,
+        priorityPaths: activeSessionRelPaths(workspaceDir),
+      })
+    }
+    const rel = relPosixOf(workspaceDir, target.workspacePath) || target.includePaths[0] || ""
+    const includePaths = rel ? [rel] : target.includePaths.filter(Boolean)
+    const res = await fleetDatabaseAction({
+      action: action === "rescan" ? "rescan" : "index",
+      ...profileFields,
+      includePaths,
+      priorityPaths: rel ? [rel] : [],
+    })
+    if (!res.ok || !res.job) return res
+    return { ...res, message: `Queued ${action === "rescan" ? "rescan" : "indexing"} for "${target.name}" folder.` }
+  }
+
+  async function runPhysicalMaintenance(
+    ctx: DatabaseActionCtx,
+    action: "compact" | "prune",
+  ): Promise<FleetActionResult> {
+    const { target, root, workspaceDir } = ctx
+    if (!target.dbPath) {
+      const listed = await listDatabases()
+      return actionDone(listed, false, `Database "${target.name}" has no on-disk store.`)
+    }
+    if (action === "compact") {
+      const res = await compactVectorDatabase(target.dbPath, undefined, root)
+      const listed = await listDatabases()
+      return actionDone(
+        listed,
+        true,
+        `Compacted "${target.name}" (${formatBytes(res.beforeBytes)} → ${formatBytes(res.afterBytes)}, reclaimed ${formatBytes(res.reclaimedBytes)}).`,
+      )
+    }
+    const ancestorRoot = path.resolve(target.workspacePath) === workspaceDir ? undefined : workspaceDir
+    const res = await pruneVectorDatabase({
+      dbPath: target.dbPath,
+      cachePath: target.cachePath,
+      unitDir: target.workspacePath,
+      ...(ancestorRoot !== undefined ? { ancestorRoot } : {}),
+      cacheDirectory: root,
+    })
+    const listed = await listDatabases()
+    return actionDone(
+      listed,
+      true,
+      `Pruned "${target.name}": removed ${res.removedFiles} files (${res.removedChunks.toLocaleString()} chunks), reclaimed ${formatBytes(res.reclaimedBytes)}.`,
+    )
+  }
+
+  async function runRootFolderMaintenance(
+    ctx: DatabaseActionCtx,
+    action: "compact" | "prune",
+  ): Promise<FleetActionResult> {
+    const res = await fleetDatabaseAction({
+      action,
+      provider: ctx.target.provider,
+      model: ctx.target.modelId || undefined,
+      dimension: ctx.target.dimension > 0 ? ctx.target.dimension : undefined,
+      priorityPaths: activeSessionRelPaths(ctx.workspaceDir),
+      includeRootFallback: false,
+    })
+    if (!res.ok) {
+      return { ...res, message: `No folder databases exist to ${action} (root database unchanged).` }
+    }
+    if (res.job?.deduped || res.message === "All matching maintenance is already queued.") {
+      return { ...res, message: "All matching maintenance is already queued." }
+    }
+    const count = res.job?.totalFolders ?? 0
+    return {
+      ...res,
+      message: `Queued ${action} for ${count} folder database(s) (running in background; workers stay live).`,
+    }
+  }
+
+  async function runUnitMaintenance(ctx: DatabaseActionCtx, action: "compact" | "prune"): Promise<FleetActionResult> {
+    const { target, workspaceDir, root, lancedbDir } = ctx
+    if (!target.dbPath) {
+      const listed = await listDatabases()
+      return actionDone(listed, false, `Database "${target.name}" has no on-disk store to ${action}.`)
+    }
+    const profile: FleetProfile = { provider: target.provider, modelId: target.modelId, dimension: target.dimension }
+    const coordinator = getOrCreateFleetCoordinator({
+      instance: ctx.instance,
+      workspaceDir,
+      storageRoot: root,
+      lancedbDir,
+      profile,
+      autoMaintenance: false,
+    })
+    const ft = fleetTargetFromDb(target, workspaceDir, profile, lancedbDir, root)
+    const rel = relPosixOf(workspaceDir, target.workspacePath)
+    const priorityPaths = rel ? [rel] : []
+    const job = await coordinator.startJob({
+      action,
+      trigger: "manual",
+      targets: [ft],
+      priorityPaths,
+      includeRootFallback: false,
+    })
+    const listed = await listDatabases()
+    return actionDone(
+      listed,
+      true,
+      `Queued ${action} for "${target.name}" (running in background; workers stay live).`,
+      job,
+    )
+  }
+
+  async function runVirtualMaintenance(
+    ctx: DatabaseActionCtx,
+    action: "compact" | "prune",
+  ): Promise<FleetActionResult> {
+    const { target, workspaceDir, root, lancedbDir, discovered, targetUnitDirs, targetProfile } = ctx
+    const rows = discovered.filter(
+      (d) =>
+        d.kind === "unit" &&
+        d.inWorkspace &&
+        !d.isWholeWorkspace &&
+        Boolean(d.dbPath) &&
+        targetUnitDirs.has(path.resolve(d.workspacePath)) &&
+        dbMatchesProfile(d, targetProfile),
+    )
+    if (rows.length === 0) {
+      const listed = await listDatabases()
+      return actionDone(listed, false, `No folder databases exist to ${action} for "${target.name}".`)
+    }
+    const profile: FleetProfile = {
+      provider: targetProfile.provider,
+      modelId: targetProfile.modelId,
+      dimension: targetProfile.dimension,
+    }
+    const coordinator = getOrCreateFleetCoordinator({
+      instance: ctx.instance,
+      workspaceDir,
+      storageRoot: root,
+      lancedbDir,
+      profile,
+      autoMaintenance: false,
+    })
+    const targets = rows.map((d) => fleetTargetFromDb(d, workspaceDir, profile, lancedbDir, root))
+    const job = await coordinator.startJob({
+      action,
+      trigger: "manual",
+      targets,
+      priorityPaths: activeSessionRelPaths(workspaceDir),
+      includeRootFallback: false,
+    })
+    const listed = await listDatabases()
+    return actionDone(
+      listed,
+      true,
+      `Queued ${action} for "${target.name}" (${targets.length} folder database${targets.length === 1 ? "" : "s"}, running in background; workers stay live).`,
+      job,
+    )
+  }
+
+  async function runCompactOrPrune(ctx: DatabaseActionCtx, action: "compact" | "prune"): Promise<FleetActionResult> {
+    if (ctx.target.kind === "physical") return runPhysicalMaintenance(ctx, action)
+    if (ctx.isRootUnit) return runRootFolderMaintenance(ctx, action)
+    if (ctx.target.kind === "virtual") return runVirtualMaintenance(ctx, action)
+    return runUnitMaintenance(ctx, action)
+  }
+
+  async function runPauseAction(ctx: DatabaseActionCtx): Promise<FleetActionResult> {
+    for (const dir of ctx.targetUnitDirs) {
+      setStopReason(dir, ctx.targetProfile, "Paused by user")
+      await pauseFleetDir(ctx.workspaceDir, dir)
+    }
+    const toRetire: Cache[] = []
+    for (const u of units.values()) {
+      if (u.disposed || !ctx.targetUnitDirs.has(path.resolve(u.unitDir))) continue
+      if (!cacheMatchesProfile(u, ctx.targetProfile)) continue
+      if (unitReferencedByFreshScope(u.key)) continue
+      toRetire.push(u)
+    }
+    for (const u of toRetire) {
+      setStopReason(u.unitDir, u.profile ?? ctx.targetProfile, "Paused by user")
+      if (units.get(u.key) === u) units.delete(u.key)
+      unlinkUnit(u.workspaceDir, u.key)
+      unitWatcherDemands.delete(u.key)
+      u.retireWhenIdle = undefined
+      try {
+        await retire(u)
+      } catch (err) {
+        log.warn("pause retire failed", { err, workspacePath: u.unitDir })
+      }
+    }
+    const message =
+      toRetire.length > 0 ? `Paused indexing for "${ctx.target.name}".` : `"${ctx.target.name}" is already paused.`
+    const listed = await listDatabases()
+    return actionDone(listed, true, message)
+  }
+
+  async function runVirtualClearOrDelete(
+    ctx: DatabaseActionCtx,
+    action: "clear" | "delete",
+  ): Promise<FleetActionResult> {
+    if (action === "delete") {
+      await removeCollection(ctx.root, ctx.target.id)
+      const listed = await listDatabases()
+      return actionDone(
+        listed,
+        true,
+        `Removed virtual collection "${ctx.target.name}" (underlying folder databases kept intact).`,
+      )
+    }
+    const unitDbs = ctx.discovered.filter(
+      (d) =>
+        d.kind === "unit" &&
+        Boolean(d.dbPath) &&
+        ctx.targetUnitDirs.has(path.resolve(d.workspacePath)) &&
+        dbMatchesProfile(d, ctx.targetProfile),
+    )
+    if (ctx.targetUnitDirs.size > 0) {
+      for (const dir of ctx.targetUnitDirs) await pauseFleetDir(ctx.workspaceDir, dir)
+      await retireUnitsForDirs(ctx.targetUnitDirs, ctx.targetProfile)
+    }
+    for (const u of unitDbs) {
+      await deleteVectorDatabaseFiles({ dbPath: u.dbPath, cachePath: u.cachePath })
+    }
+    const listed = await listDatabases()
+    return actionDone(listed, true, `Cleared on-disk vectors for "${ctx.target.name}".`)
+  }
+
+  async function runPhysicalClearOrDelete(
+    ctx: DatabaseActionCtx,
+    action: "clear" | "delete",
+  ): Promise<FleetActionResult> {
+    await deleteVectorDatabaseFiles({ dbPath: ctx.target.dbPath, cachePath: ctx.target.cachePath })
+    if (action === "delete") {
+      await removeCollection(ctx.root, ctx.target.id)
+      const listed = await listDatabases()
+      return actionDone(listed, true, `Deleted physical snapshot "${ctx.target.name}".`)
+    }
+    const listed = await listDatabases()
+    return actionDone(listed, true, `Cleared "${ctx.target.name}".`)
+  }
+
+  async function runUnitClearOrDelete(ctx: DatabaseActionCtx, action: "clear" | "delete"): Promise<FleetActionResult> {
+    const dirs = ctx.isRootUnit ? new Set([ctx.workspaceDir]) : new Set([path.resolve(ctx.target.workspacePath)])
+    for (const dir of dirs) await pauseFleetDir(ctx.workspaceDir, dir)
+    await retireUnitsForDirs(dirs, ctx.targetProfile)
+    await deleteVectorDatabaseFiles({ dbPath: ctx.target.dbPath, cachePath: ctx.target.cachePath })
+    const listed = await listDatabases()
+    const message =
+      action === "clear" ? `Cleared "${ctx.target.name}".` : `Deleted vector database "${ctx.target.name}".`
+    return actionDone(listed, true, message)
+  }
+
+  async function runClearOrDelete(ctx: DatabaseActionCtx, action: "clear" | "delete"): Promise<FleetActionResult> {
+    if (ctx.target.kind === "virtual") return runVirtualClearOrDelete(ctx, action)
+    if (ctx.target.kind === "physical") return runPhysicalClearOrDelete(ctx, action)
+    return runUnitClearOrDelete(ctx, action)
   }
 
   export async function runDatabaseAction(input: {
     id: string
     action: DatabaseActionType
-  }): Promise<{ ok: boolean; message: string; databases: DatabaseEntry[] }> {
+  }): Promise<FleetActionResult> {
     const instance = Instance.current
     const workspaceDir = path.resolve(instance.directory)
     const { root, lancedbDir } = await resolveStorageDirs(instance)
@@ -2611,6 +4202,7 @@ export namespace KiloIndexing {
       cacheDirectory: root,
       lancedbDirectory: lancedbDir,
       workspacePath: workspaceDir,
+      runningUnitPaths: runningUnitPathSet(),
     })
     const target = discovered.find((d) => d.id === input.id)
     if (!target) {
@@ -2619,188 +4211,272 @@ export namespace KiloIndexing {
     if (input.action !== "pause" && !target.inWorkspace) {
       throw new Error(`Cannot ${input.action} vector database "${target.name}" outside the current workspace.`)
     }
-
-    const targetUnitDirs = new Set(
-      target.kind === "unit"
-        ? [path.resolve(target.workspacePath)]
-        : target.includePaths.length === 0
-          ? [path.resolve(target.workspacePath)]
-          : target.includePaths.map((sub) => path.resolve(target.workspacePath, sub)),
-    )
-
-    const targetProfile = {
-      provider: target.provider,
-      modelId: target.modelId,
-      dimension: target.dimension,
+    const targetProfile = { provider: target.provider, modelId: target.modelId, dimension: target.dimension }
+    const ctx: DatabaseActionCtx = {
+      instance,
+      workspaceDir,
+      root,
+      lancedbDir,
+      target,
+      discovered,
+      targetUnitDirs: await actionTargetDirs(target, discovered, root),
+      targetProfile,
+      isRootUnit:
+        target.kind === "unit" &&
+        target.inWorkspace &&
+        path.resolve(target.workspacePath) === workspaceDir &&
+        (target.isWholeWorkspace || target.includePaths.length === 0),
     }
-
-    const matchesTargetProfile = (u: VectorDatabaseInfo) =>
-      u.provider === target.provider &&
-      (!target.modelId || !u.modelId || u.modelId === target.modelId) &&
-      (!target.dimension || !u.dimension || u.dimension === target.dimension)
-
-    let message = ""
     switch (input.action) {
       case "start":
-      case "rescan": {
-        if (target.kind === "physical") {
-          message = `"${target.name}" is a physical snapshot copy and does not run background scans.`
-          break
-        }
-        const override: SessionIndexingOverride = {
-          enabled: true,
-          provider: target.provider,
-          model: target.modelId || undefined,
-          dimension: target.dimension > 0 ? target.dimension : undefined,
-          includePaths: target.includePaths,
-          watcherMode: target.watcherMode ?? "live",
-        }
-        const { caches, missing } = await resolveTargets(`__globe__:${target.id}`, override)
-        if (missing.length > 0) {
-          throw new Error(`Folder(s) not found: ${missing.join(", ")}`)
-        }
-        if (input.action === "rescan") {
-          const entries = await Promise.all(caches.map((item) => item.promise))
-          await Promise.all(entries.map((entry) => (entry.rescan ? entry.rescan() : Promise.resolve(entry.current()))))
-          message = `Started rescan for "${target.name}".`
-        } else {
-          for (const item of caches) {
-            if (item.entry && !item.entry.engine && (item.entry.current().state === "Error" || item.retryTimer)) {
-              void rebootUnit(item, 0).catch((err) =>
-                log.error("failed to restart database indexing", { err, id: target.id }),
-              )
-              continue
-            }
-            void item.promise.catch((err) => log.error("failed to start database indexing", { err, id: target.id }))
-          }
-          message = `Started indexing "${target.name}".`
-        }
-        break
+      case "rescan":
+        return runFanOutAction(ctx, input.action)
+      case "compact":
+      case "prune":
+        return runCompactOrPrune(ctx, input.action)
+      case "pause":
+        return runPauseAction(ctx)
+      case "clear":
+      case "delete":
+        return runClearOrDelete(ctx, input.action)
+      default:
+        return actionDone(await listDatabases(), false, "Unsupported database action.")
+    }
+  }
+
+  function orderedUnique(items: readonly string[]): string[] {
+    const out: string[] = []
+    for (const item of items) {
+      if (item && !out.includes(item)) out.push(item)
+    }
+    return out
+  }
+
+  function priorityRank(rel: string, priorityPaths: readonly string[]): number {
+    const idx = priorityPaths.findIndex((p) => p === rel || rel.startsWith(`${p}/`) || p.startsWith(`${rel}/`))
+    return idx === -1 ? priorityPaths.length : idx
+  }
+
+  type FleetActionCtx = {
+    workspaceDir: string
+    storageRoot: string
+    lancedbDir: string
+    baseline?: string
+    profile: FleetProfile
+    coordinator: ReturnType<typeof createIndexingFleet>
+  }
+
+  async function runFleetCancelPause(input: FleetDatabaseActionInput): Promise<FleetActionResult> {
+    const workspaceDir = path.resolve(Instance.current.directory)
+    let cancelled = 0
+    for (const entry of coordinatorsForWorkspace(workspaceDir)) {
+      cancelled += entry.coordinator.cancelJob(input.jobId).cancelled
+    }
+    const message =
+      input.action === "pause"
+        ? "Paused remaining queue."
+        : cancelled > 0
+          ? "Cancelled remaining queue."
+          : "No running fleet jobs to cancel."
+    const listed = await listDatabases()
+    return actionDone(listed, true, message)
+  }
+
+  async function runFleetMaintenanceAction(
+    action: "compact" | "prune" | "clean",
+    input: FleetDatabaseActionInput,
+    fctx: FleetActionCtx,
+  ): Promise<FleetActionResult> {
+    const { workspaceDir, storageRoot, lancedbDir, baseline, profile, coordinator } = fctx
+    const discovered = await discoverVectorDatabases({
+      cacheDirectory: storageRoot,
+      lancedbDirectory: lancedbDir,
+      workspacePath: workspaceDir,
+      runningUnitPaths: runningUnitPathSet(),
+    })
+    let rows = discovered.filter(
+      (d) =>
+        d.kind === "unit" &&
+        d.inWorkspace &&
+        !d.isWholeWorkspace &&
+        Boolean(d.dbPath) &&
+        path.resolve(d.workspacePath) !== workspaceDir &&
+        d.provider === profile.provider &&
+        d.modelId === profile.modelId &&
+        d.dimension === profile.dimension,
+    )
+    const normalizedInc = normalizeIncludePaths(input.includePaths) ?? []
+    if (normalizedInc.length > 0) {
+      const { units: specs } = resolveSubfolderUnits(workspaceDir, normalizedInc, baseline)
+      const selected = specs.map((s) => s.relPath).filter(Boolean)
+      rows = rows.filter((d) => {
+        const dRel = relPosixOf(workspaceDir, d.workspacePath)
+        if (!dRel) return false
+        return selected.some((sel) => dRel === sel || dRel.startsWith(`${sel}/`) || sel.startsWith(`${dRel}/`))
+      })
+    }
+    if (rows.length === 0) {
+      const listed = await listDatabases()
+      return actionDone(listed, false, `No matching folder databases to ${action}.`)
+    }
+    const priorityPaths = normalizeIncludePaths(input.priorityPaths) ?? []
+    const targets = rows.map((d) => fleetTargetFromDb(d, workspaceDir, profile, lancedbDir, storageRoot))
+    targets.sort(
+      (a, b) =>
+        priorityRank(a.relPath, priorityPaths) - priorityRank(b.relPath, priorityPaths) ||
+        a.relPath.localeCompare(b.relPath),
+    )
+    const job = await coordinator.startJob({
+      action,
+      trigger: "manual",
+      targets,
+      priorityPaths,
+      includeRootFallback: false,
+    })
+    const message =
+      job.deduped || job.totalFolders === 0
+        ? "All matching maintenance is already queued."
+        : `Queued ${action} for ${job.totalFolders} folder database(s).`
+    const listed = await listDatabases()
+    return actionDone(listed, true, message, job)
+  }
+
+  async function runFleetIndexAction(
+    action: "index" | "rescan",
+    input: FleetDatabaseActionInput,
+    fctx: FleetActionCtx,
+  ): Promise<FleetActionResult> {
+    const { workspaceDir, storageRoot, lancedbDir, baseline, profile, coordinator } = fctx
+    const includeRootFallback = input.includeRootFallback === true
+    const normalizedInc = normalizeIncludePaths(input.includePaths) ?? []
+    const explicit = normalizedInc.length > 0
+    let skipped: string[] = []
+    let folderTargets: FleetTarget[]
+    if (explicit) {
+      const resolved = resolveSubfolderUnits(workspaceDir, normalizedInc, baseline)
+      skipped = [...new Set(resolved.missing)]
+      folderTargets = resolved.units
+        .filter((s) => s.relPath.length > 0)
+        .map((s) =>
+          buildFleetTarget({
+            workspaceRoot: workspaceDir,
+            relPath: s.relPath,
+            profile,
+            lancedbDir,
+            cacheDirectory: storageRoot,
+            baseline,
+          }),
+        )
+      if (folderTargets.length === 0) {
+        const listed = await listDatabases()
+        const suffix = skipped.length ? ` (${skipped.join(", ")})` : ""
+        return actionDone(listed, false, `No matching folders exist for includePaths${suffix}.`)
       }
-      case "pause": {
-        const live = findLiveUnitsForTarget(target)
-        for (const item of live) {
-          units.delete(item.key)
-          unlinkUnit(item.workspaceDir, item.key)
-          unitWatcherDemands.delete(item.key)
-          await retire(item)
-        }
-        message = live.length > 0 ? `Paused indexing for "${target.name}".` : `"${target.name}" is already paused.`
-        break
-      }
-      case "compact": {
-        if (target.kind === "virtual") {
-          const unitDbs = discovered.filter(
-            (d) =>
-              d.kind === "unit" &&
-              d.dbPath &&
-              targetUnitDirs.has(path.resolve(d.workspacePath)) &&
-              matchesTargetProfile(d),
-          )
-          await retireUnitsForDirs(targetUnitDirs, targetProfile)
-          let reclaimed = 0
-          for (const u of unitDbs) {
-            const res = await compactVectorDatabase(u.dbPath!)
-            reclaimed += res.reclaimedBytes
-          }
-          message = `Compacted "${target.name}" (${unitDbs.length} unit store${unitDbs.length === 1 ? "" : "s"}, reclaimed ${formatBytes(reclaimed)}).`
-        } else if (target.dbPath) {
-          await retireUnitsForDirs(targetUnitDirs, targetProfile)
-          const res = await compactVectorDatabase(target.dbPath)
-          message = `Compacted "${target.name}" (${formatBytes(res.beforeBytes)} → ${formatBytes(res.afterBytes)}, reclaimed ${formatBytes(res.reclaimedBytes)}).`
-        }
-        break
-      }
-      case "prune": {
-        if (target.kind === "physical") {
-          if (!target.dbPath) throw new Error(`Snapshot "${target.name}" has no on-disk store.`)
-          const res = await pruneVectorDatabase({
-            dbPath: target.dbPath,
-            cachePath: target.cachePath,
-            unitDir: target.workspacePath,
-          })
-          message = `Pruned "${target.name}": removed ${res.removedFiles} files (${res.removedChunks.toLocaleString()} chunks), reclaimed ${formatBytes(res.reclaimedBytes)}.`
-        } else if (target.kind === "virtual") {
-          const unitDbs = discovered.filter(
-            (d) =>
-              d.kind === "unit" &&
-              d.dbPath &&
-              targetUnitDirs.has(path.resolve(d.workspacePath)) &&
-              matchesTargetProfile(d),
-          )
-          await retireUnitsForDirs(targetUnitDirs, targetProfile)
-          let files = 0
-          let chunks = 0
-          let reclaimed = 0
-          for (const u of unitDbs) {
-            const ancestorRoot = path.resolve(u.workspacePath) === workspaceDir ? undefined : workspaceDir
-            const res = await pruneVectorDatabase({
-              dbPath: u.dbPath!,
-              cachePath: u.cachePath,
-              unitDir: u.workspacePath,
-              ancestorRoot,
-            })
-            files += res.removedFiles
-            chunks += res.removedChunks
-            reclaimed += res.reclaimedBytes
-          }
-          message = `Pruned "${target.name}": removed ${files} stale/ignored files (${chunks.toLocaleString()} chunks), reclaimed ${formatBytes(reclaimed)}.`
-        } else if (target.dbPath) {
-          await retireUnitsForDirs(targetUnitDirs, targetProfile)
-          const ancestorRoot = path.resolve(target.workspacePath) === workspaceDir ? undefined : workspaceDir
-          const res = await pruneVectorDatabase({
-            dbPath: target.dbPath,
-            cachePath: target.cachePath,
-            unitDir: target.workspacePath,
-            ancestorRoot,
-          })
-          message = `Pruned "${target.name}": removed ${res.removedFiles} stale/ignored files (${res.removedChunks.toLocaleString()} chunks), reclaimed ${formatBytes(res.reclaimedBytes)}.`
-        }
-        break
-      }
-      case "clear": {
-        if (target.kind === "virtual") {
-          const unitDbs = discovered.filter(
-            (d) => d.kind === "unit" && targetUnitDirs.has(path.resolve(d.workspacePath)) && matchesTargetProfile(d),
-          )
-          await retireUnitsForDirs(targetUnitDirs, targetProfile)
-          for (const u of unitDbs) {
-            await deleteVectorDatabaseFiles({ dbPath: u.dbPath, cachePath: u.cachePath })
-          }
-          message = `Cleared on-disk vectors for "${target.name}".`
-        } else {
-          await retireUnitsForDirs(targetUnitDirs, targetProfile)
-          await deleteVectorDatabaseFiles({ dbPath: target.dbPath, cachePath: target.cachePath })
-          message = `Cleared "${target.name}".`
-        }
-        break
-      }
-      case "delete": {
-        if (target.kind === "virtual") {
-          await removeCollection(root, target.id)
-          message = `Removed virtual collection "${target.name}" (underlying folder databases kept intact).`
-        } else if (target.kind === "physical") {
-          await deleteVectorDatabaseFiles({ dbPath: target.dbPath, cachePath: target.cachePath })
-          await removeCollection(root, target.id)
-          message = `Deleted physical snapshot "${target.name}".`
-        } else {
-          await retireUnitsForDirs(targetUnitDirs, targetProfile)
-          await deleteVectorDatabaseFiles({ dbPath: target.dbPath, cachePath: target.cachePath })
-          message = `Deleted vector database "${target.name}".`
-        }
-        break
+    } else {
+      folderTargets = await catalogFolderTargets({
+        workspaceDir,
+        storageRoot,
+        lancedbDir,
+        profile,
+        baseline,
+      })
+      if (folderTargets.length === 0 && !includeRootFallback) {
+        const listed = await listDatabases()
+        return actionDone(listed, true, "No workspace subfolders found to index (root database unchanged).")
       }
     }
-
+    const inputPriority = normalizeIncludePaths(input.priorityPaths) ?? []
+    const priorityPaths = orderedUnique([...inputPriority, ...activeSessionRelPaths(workspaceDir)])
+    const allTargets = includeRootFallback
+      ? [
+          ...folderTargets,
+          buildFleetTarget({
+            workspaceRoot: workspaceDir,
+            relPath: "",
+            profile,
+            lancedbDir,
+            cacheDirectory: storageRoot,
+            baseline,
+          }),
+        ]
+      : folderTargets
+    const job = await coordinator.startJob({
+      action,
+      trigger: "manual",
+      targets: allTargets,
+      priorityPaths,
+      includeRootFallback,
+    })
+    const missingSuffix = skipped.length ? ` (${skipped.length} missing skipped)` : ""
+    const rootSuffix = job.includeRootFallback ? " (root fallback queued last)" : ""
+    const message = `Queued ${action === "index" ? "indexing" : "rescan"} for ${job.totalFolders} folders${missingSuffix}${rootSuffix}.`
     const listed = await listDatabases()
-    return { ok: true, message, databases: listed.databases }
+    return actionDone(listed, true, message, job)
+  }
+
+  export async function fleetDatabaseAction(input: FleetDatabaseActionInput): Promise<FleetActionResult> {
+    const initial = await listDatabases()
+    try {
+      if (input.action === "cancel" || input.action === "pause") return await runFleetCancelPause(input)
+      const instance = Instance.current
+      const workspaceDir = path.resolve(instance.directory)
+      const { root: storageRoot, lancedbDir, effective } = await resolveStorageDirs(instance)
+      const provider = input.provider ?? effective.resolved.embedderProvider
+      const modelId = (input.model ?? effective.resolved.modelId ?? "").trim()
+      const profile = resolveEmbeddingProfile(
+        provider,
+        modelId || undefined,
+        input.dimension ?? effective.resolved.modelDimension,
+      )
+      if (!profile || profile.dimension <= 0) {
+        const listed = await listDatabases()
+        return actionDone(
+          listed,
+          false,
+          `Cannot resolve embedding dimension for "${provider}/${modelId || "default"}". Set an explicit dimension.`,
+        )
+      }
+      const autoMaintenance =
+        (input.action === "index" || input.action === "rescan") &&
+        (normalizeIncludePaths(input.includePaths)?.length ?? 0) === 0
+      const coordinator = getOrCreateFleetCoordinator({
+        instance,
+        workspaceDir,
+        storageRoot,
+        lancedbDir,
+        profile,
+        baseline: effective.baseline,
+        autoMaintenance,
+      })
+      const fctx: FleetActionCtx = {
+        workspaceDir,
+        storageRoot,
+        lancedbDir,
+        baseline: effective.baseline,
+        profile,
+        coordinator,
+      }
+      const action = input.action
+      if (action === "compact" || action === "prune" || action === "clean") {
+        return await runFleetMaintenanceAction(action, input, fctx)
+      }
+      return await runFleetIndexAction(action, input, fctx)
+    } catch (err) {
+      log.warn("fleetDatabaseAction failed", { err, action: input.action })
+      const listed = await listDatabases().catch((listErr) => {
+        log.warn("listDatabases after fleet action error failed", { listErr })
+        return initial
+      })
+      const raw = err instanceof Error ? err.message : String(err)
+      return actionDone(listed, false, sanitizeShortError(raw) || raw || "Fleet action failed")
+    }
   }
 
   export async function mergeDatabases(input: {
     name: string
     sourceIds: string[]
     mode: "virtual" | "physical"
-  }): Promise<{ collection: VectorDatabaseCollection; message: string; databases: DatabaseEntry[] }> {
+  }): Promise<{ collection: VectorDatabaseCollection; message: string } & DatabaseListResult> {
     const instance = Instance.current
     const workspaceDir = path.resolve(instance.directory)
     const { root, lancedbDir } = await resolveStorageDirs(instance)
@@ -2918,10 +4594,6 @@ export namespace KiloIndexing {
         ? `Created virtual merged collection "${result.collection.name}" (sources kept intact, 0 extra disk).`
         : `Created physical merged snapshot "${result.collection.name}" (${result.mergedChunks.toLocaleString()} chunks, ${formatBytes(result.diskBytes)}; sources kept intact).`
 
-    return {
-      collection: result.collection,
-      message,
-      databases: listed.databases,
-    }
+    return { ...listed, collection: result.collection, message }
   }
 }

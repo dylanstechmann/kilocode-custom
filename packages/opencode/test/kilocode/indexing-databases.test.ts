@@ -20,7 +20,9 @@ describe("Globe vector database management APIs", () => {
   const prevConfigDir = process.env["KILO_CONFIG_DIR"]
 
   afterEach(async () => {
+    KiloIndexing.cancelFleetJobs()
     IndexingWorker.override()
+    KiloIndexing.setFleetTimingForTests()
     await disposeAllInstances()
     if (prevConfigDir === undefined) delete process.env["KILO_CONFIG_DIR"]
     else process.env["KILO_CONFIG_DIR"] = prevConfigDir
@@ -109,10 +111,31 @@ describe("Globe vector database management APIs", () => {
           expect(dbA?.chunkCount).toBe(2)
           expect(dbB?.chunkCount).toBe(1)
 
-          // Prune removes default-ignored package-lock.json from projA
+          // Prune removes default-ignored package-lock.json from projA (queued non-retiring maintenance job)
           const pruned = await KiloIndexing.runDatabaseAction({ id: idA, action: "prune" })
           expect(pruned.ok).toBe(true)
-          expect(pruned.databases.find((d) => d.id === idA)?.chunkCount).toBe(1)
+          expect(pruned.message).toContain("Queued")
+          expect(pruned.job).toBeDefined()
+          const pruneDeadline = Date.now() + 15_000
+          let prunedChunks = pruned.databases.find((d) => d.id === idA)?.chunkCount
+          while (prunedChunks !== 1 && Date.now() < pruneDeadline) {
+            await new Promise((resolve) => setTimeout(resolve, 50))
+            prunedChunks = (await KiloIndexing.listDatabases()).databases.find((d) => d.id === idA)?.chunkCount
+          }
+          expect(prunedChunks).toBe(1)
+          const jobDeadline = Date.now() + 5_000
+          let jobSettledClean = false
+          while (Date.now() < jobDeadline) {
+            const job = (await KiloIndexing.listDatabases()).fleet.find((j) => j.id === pruned.job!.id)
+            if (job && job.state !== "running") {
+              expect(job.state).toBe("completed")
+              expect(job.errors).toEqual([])
+              jobSettledClean = true
+              break
+            }
+            await new Promise((resolve) => setTimeout(resolve, 25))
+          }
+          expect(jobSettledClean).toBe(true)
 
           // Create virtual collection without starting indexing
           const created = await KiloIndexing.createDatabase({
@@ -142,6 +165,8 @@ describe("Globe vector database management APIs", () => {
         },
       })
     } finally {
+      KiloIndexing.cancelFleetJobs()
+      await disposeAllInstances()
       await fs.rm(lancedbDir, { recursive: true, force: true }).catch(() => undefined)
       await fs.rm(path.join(root, computeCacheFilename(projADir, profile)), { force: true }).catch(() => undefined)
       await fs.rm(path.join(root, computeCacheFilename(projBDir, profile)), { force: true }).catch(() => undefined)
@@ -187,7 +212,13 @@ describe("Globe vector database management APIs", () => {
       {
         id: crypto.randomUUID(),
         vector: [1, 0, 0, 0],
-        payload: { filePath: "AI_Companion/main.py", fileHash: "h-main", codeChunk: "print('hi')", startLine: 1, endLine: 1 },
+        payload: {
+          filePath: "AI_Companion/main.py",
+          fileHash: "h-main",
+          codeChunk: "print('hi')",
+          startLine: 1,
+          endLine: 1,
+        },
       },
       {
         id: crypto.randomUUID(),

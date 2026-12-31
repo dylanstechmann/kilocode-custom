@@ -21,6 +21,7 @@ export {
   discoverVectorDatabases,
   extractSubfolderDatabase,
   getDirectorySize,
+  invalidateVectorDatabaseCache,
   measureDirectorySizeBytes,
   maintainOfflineVectorDatabase,
   mergeVectorDatabases,

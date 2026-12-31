@@ -410,7 +410,7 @@ test("live maintainVector matches symlink dbPath alias to live manager (not offl
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
     expect(res?.skipped).toBeUndefined()
-    expect(res.removedFiles).toBe(1)
+    expect(res!.removedFiles).toBe(1)
 
     const cacheFiles = (await readdir(workerRoot)).filter(
       (n) => n.startsWith("roo-index-cache-") && n.endsWith(".json"),
@@ -441,6 +441,155 @@ test("live maintainVector matches symlink dbPath alias to live manager (not offl
     server.stop(true)
   }
 })
+
+async function seedOfflineStore(
+  workspace: string,
+  lanceDir: string,
+  rows: { id: string; filePath: string; codeChunk: string }[],
+): Promise<string> {
+  await mkdir(workspace, { recursive: true })
+  await Bun.write(path.join(workspace, "keep.ts"), "export const keep = 1\n")
+  const store = new LanceDBVectorStore(workspace, 3, lanceDir, profile)
+  await store.initialize()
+  await store.upsertPoints(
+    rows.map((row) => ({
+      id: row.id,
+      vector: [0.1, 0.2, 0.3],
+      payload: {
+        filePath: row.filePath,
+        fileHash: `hash-${row.id}`,
+        codeChunk: row.codeChunk,
+        startLine: 1,
+        endLine: 1,
+      },
+    })),
+  )
+  await store.markIndexingComplete()
+  const dbPath = store.databasePath
+  await store.close()
+  return dbPath
+}
+
+test("maintainVector external signal abort rejects promptly and leaves shared worker maintenance alive", async () => {
+  await using tmp = await tmpdir()
+  const workspace = path.join(tmp.path, "ws")
+  const otherWorkspace = path.join(tmp.path, "ws-other")
+  const dbPath = await seedOfflineStore(workspace, path.join(tmp.path, "lancedb"), [
+    { id: "123e4567-e89b-12d3-a456-4266141740a1", filePath: "keep.ts", codeChunk: "export const keep = 1" },
+    { id: "123e4567-e89b-12d3-a456-4266141740b2", filePath: "stale.ts", codeChunk: "export const stale = 2" },
+  ])
+  const otherDbPath = await seedOfflineStore(otherWorkspace, path.join(tmp.path, "lancedb-other"), [
+    { id: "223e4567-e89b-12d3-a456-4266141740a1", filePath: "keep.ts", codeChunk: "export const keep = 1" },
+    { id: "223e4567-e89b-12d3-a456-4266141740b2", filePath: "stale.ts", codeChunk: "export const stale = 2" },
+  ])
+
+  const ac = new AbortController()
+  const abortTimer = setTimeout(() => ac.abort(new Error("stop now")), 30)
+  const start = Date.now()
+  try {
+    await expect(
+      maintainVector(
+        {
+          operationId: `ext-abort-maintain-${Date.now()}`,
+          dbPath,
+          unitDir: workspace,
+          prune: true,
+          compact: true,
+          retentionMs: 0,
+          testDelayMs: 1000,
+        },
+        { signal: ac.signal },
+      ),
+    ).rejects.toThrow("stop now")
+  } finally {
+    clearTimeout(abortTimer)
+  }
+  expect(Date.now() - start).toBeLessThan(500)
+
+  // Shared worker is alive immediately: out-of-band searchVector does not wait on the 1000ms maintenance delay.
+  const hits = await searchVector({ dbPath, queryVector: [0.1, 0.2, 0.3], minScore: 0, maxResults: 10 })
+  expect(hits.map((h) => h.payload?.filePath).sort()).toEqual(["keep.ts", "stale.ts"])
+
+  // Subsequent non-delayed maintenance on another seeded temp DB still executes on the shared worker FIFO.
+  const after = await maintainVector(
+    {
+      operationId: `after-ext-abort-maintain-${Date.now()}`,
+      dbPath: otherDbPath,
+      unitDir: otherWorkspace,
+      prune: true,
+      compact: true,
+      retentionMs: 0,
+    },
+    { timeoutMs: 10_000 },
+  )
+  expect(after.skipped).toBeUndefined()
+  expect(after.removedFiles).toBe(1)
+  const afterHits = await searchVector({
+    dbPath: otherDbPath,
+    queryVector: [0.1, 0.2, 0.3],
+    minScore: 0,
+    maxResults: 10,
+  })
+  expect(afterHits.map((h) => h.payload?.filePath)).toEqual(["keep.ts"])
+}, 30_000)
+
+test("pre-aborted signal rejects maintainVector and searchVector promptly without tearing down shared worker", async () => {
+  await using tmp = await tmpdir()
+  const workspace = path.join(tmp.path, "ws")
+  const dbPath = await seedOfflineStore(workspace, path.join(tmp.path, "lancedb"), [
+    { id: "323e4567-e89b-12d3-a456-4266141740a1", filePath: "keep.ts", codeChunk: "export const keep = 1" },
+    { id: "323e4567-e89b-12d3-a456-4266141740b2", filePath: "stale.ts", codeChunk: "export const stale = 2" },
+  ])
+
+  const maintainStart = Date.now()
+  await expect(
+    maintainVector(
+      {
+        operationId: `pre-aborted-maintain-${Date.now()}`,
+        dbPath,
+        unitDir: workspace,
+        prune: true,
+        compact: true,
+        retentionMs: 0,
+      },
+      { signal: AbortSignal.abort(new Error("already cancelled")) },
+    ),
+  ).rejects.toThrow("already cancelled")
+  expect(Date.now() - maintainStart).toBeLessThan(500)
+
+  // A subsequent non-aborted maintainVector still executes normally.
+  const next = await maintainVector({
+    operationId: `after-pre-aborted-maintain-${Date.now()}`,
+    dbPath,
+    unitDir: workspace,
+    prune: true,
+    compact: true,
+    retentionMs: 0,
+  })
+  expect(next.skipped).toBeUndefined()
+  expect(next.removedFiles).toBe(1)
+
+  const searchStart = Date.now()
+  await expect(
+    searchVector(
+      { dbPath, queryVector: [0.1, 0.2, 0.3], minScore: 0, maxResults: 10 },
+      { signal: AbortSignal.abort(new Error("search already cancelled")) },
+    ),
+  ).rejects.toThrow("search already cancelled")
+  expect(Date.now() - searchStart).toBeLessThan(500)
+
+  // Subsequent searchVector and worker init still work: shared worker was never torn down.
+  const hits = await searchVector({ dbPath, queryVector: [0.1, 0.2, 0.3], minScore: 0, maxResults: 10 })
+  expect(hits.map((h) => h.payload?.filePath)).toEqual(["keep.ts"])
+
+  const host = IndexingWorker.create(workspace, tmp.path, hooks(), `pre-aborted-init-${Date.now()}`)
+  try {
+    const status = await host.init({ enabled: false, embedderProvider: "openai" })
+    expect(status.state).toBeDefined()
+  } finally {
+    await host.dispose()
+  }
+}, 30_000)
 
 test("dispose timeout detaches only the hung host and leaves sibling hosts and new hosts working on shared worker", async () => {
   await using tmp = await tmpdir()
