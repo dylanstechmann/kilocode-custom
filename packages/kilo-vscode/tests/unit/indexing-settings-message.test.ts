@@ -1,54 +1,23 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import * as vscode from "vscode"
-import { buildIndexingSettingsMessage, validIndexingSetting } from "../../src/kilo-provider/indexing-settings"
-
-type Stub = {
-  getConfiguration: (section?: string) => {
-    get: <T>(key: string, fallback?: T) => T | undefined
-  }
-}
-
-const original = vscode.workspace.getConfiguration
-
-function stubConfig(state: Map<string, unknown>) {
-  ;(vscode.workspace as unknown as Stub).getConfiguration = (section?: string) => {
-    if (section !== "kilo-code.new.indexing") {
-      return { get: <T>(_key: string, fallback?: T) => fallback }
-    }
-    return {
-      get: <T>(key: string, fallback?: T) => (state.has(key) ? (state.get(key) as T) : fallback),
-    }
-  }
-}
-
-afterEach(() => {
-  ;(vscode.workspace as unknown as Stub).getConfiguration = original as Stub["getConfiguration"]
-})
+import { describe, expect, it } from "bun:test"
+import { buildIndexingSettingsMessage } from "../../src/kilo-provider/indexing-settings"
 
 describe("buildIndexingSettingsMessage", () => {
-  let state: Map<string, unknown>
+  it("defaults to empty consent and project fields", () => {
+    const message = buildIndexingSettingsMessage()
 
-  beforeEach(() => {
-    state = new Map()
-    stubConfig(state)
+    expect(message.type).toBe("indexingSettingsLoaded")
+    expect(message.settings.consent).toBe(false)
+    expect(message.settings.projects).toEqual([])
+    expect(message.settings.projectId).toBeUndefined()
   })
 
-  it("shows the indexing button by default", () => {
-    expect(buildIndexingSettingsMessage().settings.showButtonWhenDisabled).toBe(true)
-  })
+  it("passes through consent, projects, and projectId", () => {
+    const projects = [{ id: "p1", root: "/repo", label: "repo" }]
 
-  it("returns the persisted button preference", () => {
-    state.set("showButtonWhenDisabled", false)
+    const message = buildIndexingSettingsMessage(true, projects, "p1")
 
-    expect(buildIndexingSettingsMessage().settings.showButtonWhenDisabled).toBe(false)
-  })
-})
-
-describe("validIndexingSetting", () => {
-  it("accepts only boolean button visibility updates", () => {
-    expect(validIndexingSetting("showButtonWhenDisabled", true)).toBe(true)
-    expect(validIndexingSetting("showButtonWhenDisabled", false)).toBe(true)
-    expect(validIndexingSetting("showButtonWhenDisabled", "false")).toBe(false)
-    expect(validIndexingSetting("unknown", true)).toBe(false)
+    expect(message.settings.consent).toBe(true)
+    expect(message.settings.projects).toEqual(projects)
+    expect(message.settings.projectId).toBe("p1")
   })
 })

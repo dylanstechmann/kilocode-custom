@@ -8,7 +8,7 @@ export function getSessionIndexing(
   id: string | undefined,
 ): SessionIndexingOverride | null {
   if (!id) return null
-  if (Object.prototype.hasOwnProperty.call(selections, id)) return selections[id] ?? null
+  if (id in selections) return selections[id] ?? null
   return sessions[id]?.indexing ?? null
 }
 
@@ -25,7 +25,7 @@ export function moveSessionIndexing(
   from: string,
   to: string,
 ): SessionIndexingSelections {
-  if (!Object.prototype.hasOwnProperty.call(selections, from)) return selections
+  if (!(from in selections)) return selections
   const next = { ...selections, [to]: selections[from] ?? null }
   delete next[from]
   return next
@@ -35,7 +35,7 @@ export function getSessionIndexingRequest(
   selections: SessionIndexingSelections,
   id: string | undefined,
 ): SessionIndexingOverride | null | undefined {
-  if (!id || !Object.prototype.hasOwnProperty.call(selections, id)) return undefined
+  if (!id || !(id in selections)) return undefined
   return selections[id] ?? null
 }
 

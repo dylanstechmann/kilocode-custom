@@ -239,11 +239,7 @@ import { stopSessionProcesses } from "./kilo-provider/background-process"
 import { sandboxDefault, sandboxSessionMetadata } from "./shared/sandbox-session"
 import { REVERT_ERROR_CODE } from "./shared/revert-error"
 import { SESSION_ROUTE_UNRESOLVED } from "./shared/session-route-error"
-import {
-  buildIndexingSettingsMessage,
-  validIndexingSetting,
-  watchIndexingConfig,
-} from "./kilo-provider/indexing-settings"
+import { buildIndexingSettingsMessage, watchIndexingConfig } from "./kilo-provider/indexing-settings"
 import {
   ConfigBindings,
   type ConfigBinding,
@@ -6939,9 +6935,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         return
       }
       const { section, leaf } = buildSettingPath(key)
-      const invalid =
-        (section === "indexing" && !validIndexingSetting(leaf, value)) ||
-        (section === "chat" && !validChatSetting(leaf, value))
+      const invalid = section === "chat" && !validChatSetting(leaf, value)
       if (invalid) {
         this.postMessage({
           type: "settingUpdateFailed",

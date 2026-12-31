@@ -215,9 +215,6 @@ interface ConfigContextValue {
 export const ConfigContext = createContext<ConfigContextValue>()
 
 function loadedSettings(message: ExtensionMessage): Record<string, unknown> | undefined {
-  if (message.type === "indexingSettingsLoaded") {
-    return { "indexing.showButtonWhenDisabled": message.settings.showButtonWhenDisabled }
-  }
   if (message.type === "chatSettingsLoaded") {
     return {
       "chat.shiftTabCyclesVariant": message.settings.shiftTabCyclesVariant,
@@ -724,7 +721,6 @@ export const ConfigProvider: ParentComponent = (props) => {
   const unsubscribeIndexing = vscode.onMessage((message: ExtensionMessage) => {
     if (message.type !== "indexingSettingsLoaded") return
     mergeSettings({
-      "indexing.showButtonWhenDisabled": message.settings.showButtonWhenDisabled,
       "indexing.consent": message.settings.consent,
       "indexing.projects": message.settings.projects,
       "indexing.projectId": message.settings.projectId,

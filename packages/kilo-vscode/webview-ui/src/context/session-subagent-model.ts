@@ -8,7 +8,7 @@ export function getSubagentModel(
   id: string | undefined,
 ): ModelSelection | null {
   if (!id) return null
-  if (Object.prototype.hasOwnProperty.call(selections, id)) return selections[id] ?? null
+  if (id in selections) return selections[id] ?? null
   return sessions[id]?.subagentModel ?? null
 }
 
@@ -17,13 +17,13 @@ export function setSubagentModel(selections: SubagentSelections, id: string, mod
 }
 
 export function moveSubagentModel(selections: SubagentSelections, from: string, to: string) {
-  if (!Object.prototype.hasOwnProperty.call(selections, from)) return selections
+  if (!(from in selections)) return selections
   const next = { ...selections, [to]: selections[from] ?? null }
   delete next[from]
   return next
 }
 
 export function getSubagentRequest(selections: SubagentSelections, id: string | undefined) {
-  if (!id || !Object.prototype.hasOwnProperty.call(selections, id)) return undefined
+  if (!id || !(id in selections)) return undefined
   return selections[id] ?? null
 }

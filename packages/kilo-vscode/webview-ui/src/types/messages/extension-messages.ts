@@ -615,7 +615,6 @@ export interface VectorDatabasesLoadedMessage {
 export interface IndexingSettingsLoadedMessage {
   type: "indexingSettingsLoaded"
   settings: {
-    showButtonWhenDisabled: boolean
     consent: boolean
     projects: Array<{ id: string; root: string; label: string }>
     projectId?: string

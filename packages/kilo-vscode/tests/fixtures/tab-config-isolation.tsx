@@ -72,11 +72,17 @@ const { default: OpenRouterRoutingSection } = await import(
 const { default: GlobeView } = await import("../../webview-ui/src/components/globe/GlobeView")
 const { COMPOSER } = await import("../../webview-ui/src/context/session-model-store")
 const { post } = await import("../../webview-ui/src/utils/webview-message")
+const { createRoot, createMemo } = await import("solid-js")
+const { createStore, produce } = await import("solid-js/store")
+const { getSessionIndexing, getSessionIndexingRequest } = await import(
+  "../../webview-ui/src/context/session-indexing-state"
+)
+const { getTabSettings, getTabSettingsRequest } = await import(
+  "../../webview-ui/src/context/session-tab-settings-state"
+)
+const { getSubagentModel, getSubagentRequest } = await import("../../webview-ui/src/context/session-subagent-model")
 
-function makeOuterMocks(opts: {
-  initialSessions: Array<{ id: string; title?: string }>
-  initialCurrent?: string
-}) {
+function makeOuterMocks(opts: { initialSessions: Array<{ id: string; title?: string }>; initialCurrent?: string }) {
   const [currentSessionID, setCurrentSessionID] = createSignal<string | undefined>(opts.initialCurrent)
   const [draftSessionID, setDraftSessionID] = createSignal<string | undefined>(undefined)
   const [sessions] = createSignal(opts.initialSessions)
@@ -754,7 +760,9 @@ function makeOuterMocks(opts: {
     assert.ok(orTrigger, "OpenRouter advanced routing collapsible trigger renders")
     orTrigger.click()
     await window.happyDOM.waitUntilComplete()
-    const orInputs = Array.from(root.querySelectorAll<HTMLInputElement>('[data-testid="or"] input:not([type="checkbox"])'))
+    const orInputs = Array.from(
+      root.querySelectorAll<HTMLInputElement>('[data-testid="or"] input:not([type="checkbox"])'),
+    )
     assert.equal(orInputs.length, 5, "OpenRouter advanced routing renders 2 numeric + 3 slug list text inputs")
     typeAndPressEnter(orInputs[0]!, "50")
     typeAndPressEnter(orInputs[2]!, "deepinfra, fireworks")
@@ -768,17 +776,24 @@ function makeOuterMocks(opts: {
       root.querySelector('[data-testid="idx"]')?.textContent?.includes("Loading workspace subfolders"),
       "IndexingTab shows loading indicator before workspaceSubfoldersLoaded",
     )
-    const idxDimRow = Array.from(root.querySelectorAll<HTMLElement>('[data-testid="idx"] [data-slot="settings-row"]')).find(
-      (row) => row.getAttribute("data-search-label")?.toLowerCase().includes("dimension"),
-    )
+    const idxDimRow = Array.from(
+      root.querySelectorAll<HTMLElement>('[data-testid="idx"] [data-slot="settings-row"]'),
+    ).find((row) => row.getAttribute("data-search-label")?.toLowerCase().includes("dimension"))
     const idxDimInput = idxDimRow?.querySelector<HTMLInputElement>("input")
     assert.ok(idxDimInput, "IndexingTab renders Dimension input")
     typeAndPressEnter(idxDimInput, "-5")
     await window.happyDOM.waitUntilComplete()
-    assert.ok(idxDimRow?.textContent?.includes(">= 1"), "IndexingTab shows inline validation error for negative dimension")
+    assert.ok(
+      idxDimRow?.textContent?.includes(">= 1"),
+      "IndexingTab shows inline validation error for negative dimension",
+    )
     typeAndPressEnter(idxDimInput, "2048")
     await window.happyDOM.waitUntilComplete()
-    assert.equal(mocks.sessionValue.sessionIndexing("ses_ui")?.dimension, 2048, "Enter commits valid IndexingTab dimension")
+    assert.equal(
+      mocks.sessionValue.sessionIndexing("ses_ui")?.dimension,
+      2048,
+      "Enter commits valid IndexingTab dimension",
+    )
 
     const idxSelectTriggers = Array.from(
       root.querySelectorAll<HTMLElement>('[data-testid="idx"] [data-slot="select-select-trigger"]'),
@@ -821,7 +836,11 @@ function makeOuterMocks(opts: {
       databases: sampleDbs,
     })
     await window.happyDOM.waitUntilComplete()
-    assert.equal(root.querySelectorAll('[data-testid="globe"] .globe-card').length, 1, "GlobeView renders initial DB card")
+    assert.equal(
+      root.querySelectorAll('[data-testid="globe"] .globe-card').length,
+      1,
+      "GlobeView renders initial DB card",
+    )
 
     const createToggle = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-testid="globe"] button')).find(
       (btn) => btn.textContent?.includes("+ Create DB"),
@@ -837,7 +856,11 @@ function makeOuterMocks(opts: {
     assert.equal(wholeBtn.getAttribute("aria-pressed"), "false")
     wholeBtn.click()
     await window.happyDOM.waitUntilComplete()
-    assert.equal(wholeBtn.getAttribute("aria-pressed"), "true", "Whole Workspace toggle sets aria-pressed=true (not inverted)")
+    assert.equal(
+      wholeBtn.getAttribute("aria-pressed"),
+      "true",
+      "Whole Workspace toggle sets aria-pressed=true (not inverted)",
+    )
 
     const submitCreate = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-testid="globe"] button')).find(
       (btn) => btn.textContent?.trim() === "Create Database",
@@ -873,6 +896,94 @@ function makeOuterMocks(opts: {
     dispose()
     root.remove()
   }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5: Solid store reactivity for per-tab override getters. A memo must
+//             observe a newly added key on the first produce() mutation without
+//             any other invalidation, and explicit null must override inherited state.
+// ---------------------------------------------------------------------------
+{
+  createRoot((dispose) => {
+    const sessions = {
+      ses_react: { id: "ses_react", indexing: { enabled: true }, tabSettings: { config: { model: "base/model" } } },
+    } as unknown as Record<string, any>
+
+    // Indexing overrides
+    {
+      const [selections, setSelections] = createStore<Record<string, any>>({})
+      const value = createMemo(() => getSessionIndexing(selections, sessions, "ses_react"))
+      const request = createMemo(() => getSessionIndexingRequest(selections, "ses_react"))
+      assert.equal(value()?.enabled, true, "indexing memo reads inherited session state before any override")
+      assert.equal(request(), undefined, "indexing request is undefined while key is absent")
+      setSelections(
+        produce((state) => {
+          state.ses_react = { enabled: false }
+        }),
+      )
+      assert.equal(value()?.enabled, false, "indexing memo updates immediately when first key is added via produce")
+      assert.equal(request()?.enabled, false, "indexing request reflects newly added override")
+      setSelections(
+        produce((state) => {
+          state.ses_react = null
+        }),
+      )
+      assert.equal(value(), null, "explicit null indexing override returns null, not inherited state")
+      assert.equal(request(), null, "explicit null indexing request returns null")
+    }
+
+    // Tab settings overrides
+    {
+      const [selections, setSelections] = createStore<Record<string, any>>({})
+      const value = createMemo(() => getTabSettings(selections, sessions, "ses_react"))
+      const request = createMemo(() => getTabSettingsRequest(selections, "ses_react"))
+      assert.equal(value()?.config?.model, "base/model", "tab settings memo reads inherited state before any override")
+      assert.equal(request(), undefined, "tab settings request is undefined while key is absent")
+      setSelections(
+        produce((state) => {
+          state.ses_react = { config: { model: "tab/model" } }
+        }),
+      )
+      assert.equal(
+        value()?.config?.model,
+        "tab/model",
+        "tab settings memo updates immediately when first key is added via produce",
+      )
+      assert.equal(request()?.config?.model, "tab/model", "tab settings request reflects newly added override")
+      setSelections(
+        produce((state) => {
+          state.ses_react = null
+        }),
+      )
+      assert.equal(value(), null, "explicit null tab settings override returns null, not inherited state")
+      assert.equal(request(), null, "explicit null tab settings request returns null")
+    }
+
+    // Subagent model overrides
+    {
+      const [selections, setSelections] = createStore<Record<string, any>>({})
+      const value = createMemo(() => getSubagentModel(selections, sessions, "ses_react"))
+      const request = createMemo(() => getSubagentRequest(selections, "ses_react"))
+      assert.equal(value(), null, "subagent memo reads inherited null before any override")
+      assert.equal(request(), undefined, "subagent request is undefined while key is absent")
+      setSelections(
+        produce((state) => {
+          state.ses_react = { providerID: "openai", modelID: "gpt" }
+        }),
+      )
+      assert.equal(value()?.modelID, "gpt", "subagent memo updates immediately when first key is added via produce")
+      assert.equal(request()?.modelID, "gpt", "subagent request reflects newly added override")
+      setSelections(
+        produce((state) => {
+          state.ses_react = null
+        }),
+      )
+      assert.equal(value(), null, "explicit null subagent override returns null")
+      assert.equal(request(), null, "explicit null subagent request returns null")
+    }
+
+    dispose()
+  })
 }
 
 assert.deepEqual(errors, [])

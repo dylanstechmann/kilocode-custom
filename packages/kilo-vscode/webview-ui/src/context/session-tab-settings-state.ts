@@ -9,7 +9,7 @@ export function getTabSettings(
   id: string | undefined,
 ): SessionTabSettings | null {
   if (!id) return null
-  if (Object.prototype.hasOwnProperty.call(selections, id)) return selections[id] ?? null
+  if (id in selections) return selections[id] ?? null
   return sessions[id]?.tabSettings ?? null
 }
 
@@ -21,12 +21,8 @@ export function setTabSettings(
   return { ...selections, [id]: settings }
 }
 
-export function moveTabSettings(
-  selections: TabSettingsSelections,
-  from: string,
-  to: string,
-): TabSettingsSelections {
-  if (!Object.prototype.hasOwnProperty.call(selections, from)) return selections
+export function moveTabSettings(selections: TabSettingsSelections, from: string, to: string): TabSettingsSelections {
+  if (!(from in selections)) return selections
   const next = { ...selections, [to]: selections[from] ?? null }
   delete next[from]
   return next
@@ -36,7 +32,7 @@ export function getTabSettingsRequest(
   selections: TabSettingsSelections,
   id: string | undefined,
 ): SessionTabSettings | null | undefined {
-  if (!id || !Object.prototype.hasOwnProperty.call(selections, id)) return undefined
+  if (!id || !(id in selections)) return undefined
   return selections[id] ?? null
 }
 
@@ -79,9 +75,7 @@ export function resolveEffectiveContextLimit(
 ): number | undefined {
   const tabCompaction = tabConfig?.compaction
   const overrideWindow =
-    tabCompaction && "context_window" in tabCompaction
-      ? tabCompaction.context_window
-      : base.compaction?.context_window
+    tabCompaction && "context_window" in tabCompaction ? tabCompaction.context_window : base.compaction?.context_window
   return typeof overrideWindow === "number" && Number.isFinite(overrideWindow) && overrideWindow > 0
     ? overrideWindow
     : modelLimit

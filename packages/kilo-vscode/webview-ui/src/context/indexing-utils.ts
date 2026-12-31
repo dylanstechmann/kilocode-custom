@@ -1,11 +1,4 @@
-import type { Config, ExtensionMessage, IndexingStatus } from "../types/messages"
-
-export function indexingButtonVisible(feature: boolean, show: boolean, config: Config, global: Config) {
-  if (!feature) return false
-  if (show) return true
-  if (global.indexing?.enabled === true) return true
-  return config.indexing?.enabled === true
-}
+import type { ExtensionMessage, IndexingStatus } from "../types/messages"
 
 export function formatIndexingLabel(status: IndexingStatus): string {
   if (status.state === "In Progress") {

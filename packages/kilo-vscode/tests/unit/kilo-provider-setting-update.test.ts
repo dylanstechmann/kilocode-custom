@@ -88,7 +88,6 @@ describe("handleUpdateSetting outcomes", () => {
     const { internal, sent } = create()
 
     await internal.handleUpdateSetting("chat.shiftTabCyclesVariant", "yes")
-    await internal.handleUpdateSetting("indexing.showButtonWhenDisabled", 1)
 
     expect(writes).toEqual([])
     expect(sent).toEqual([
@@ -96,11 +95,6 @@ describe("handleUpdateSetting outcomes", () => {
         type: "settingUpdateFailed",
         key: "chat.shiftTabCyclesVariant",
         message: "Invalid value for the chat.shiftTabCyclesVariant setting.",
-      },
-      {
-        type: "settingUpdateFailed",
-        key: "indexing.showButtonWhenDisabled",
-        message: "Invalid value for the indexing.showButtonWhenDisabled setting.",
       },
     ])
   })

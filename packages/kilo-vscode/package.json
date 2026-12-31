@@ -1063,12 +1063,6 @@
           ],
           "description": "Default destination for the Agent Manager terminal button and Focus Terminal keyboard shortcut. The terminal button's dropdown remembers its own choice per Agent Manager panel; this setting only applies to panels that never picked one."
         },
-        "kilo-code.new.indexing.showButtonWhenDisabled": {
-          "type": "boolean",
-          "default": true,
-          "scope": "application",
-          "description": "Show the codebase indexing button below the prompt while indexing is disabled."
-        },
         "kilo-code.new.claudeCodeCompat": {
           "type": "boolean",
           "default": false,

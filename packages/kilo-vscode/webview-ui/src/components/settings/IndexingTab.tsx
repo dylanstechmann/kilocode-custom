@@ -11,7 +11,6 @@ import {
 import { Select } from "@kilocode/kilo-ui/select"
 import { Switch } from "@kilocode/kilo-ui/switch"
 import { TextField } from "@kilocode/kilo-ui/text-field"
-import { useConfig } from "../../context/config"
 import { useTabConfig } from "../../context/tab-config"
 import { formatIndexingLabel, indexingTone, useIndexing } from "../../context/indexing"
 import { useKiloEmbeddingModels } from "../../context/kilo-embedding-models"
@@ -171,18 +170,13 @@ function formatNumberRangeError(
   return { num }
 }
 
-function resolveDimensionDisplay(
-  draft: string | undefined,
-  staleKilo: boolean,
-  effective: number | undefined,
-): string {
+function resolveDimensionDisplay(draft: string | undefined, staleKilo: boolean, effective: number | undefined): string {
   if (draft !== undefined) return draft
   if (staleKilo || effective === undefined) return ""
   return String(effective)
 }
 
 const IndexingTab: Component = () => {
-  const { settings, updateSetting } = useConfig()
   const tabConfig = useTabConfig()
   const indexing = useIndexing()
   const session = useSession()
@@ -611,6 +605,7 @@ const IndexingTab: Component = () => {
         <SettingsRow
           title={language.t("settings.indexing.enable.title")}
           description="Indexes only the folder(s) selected for this tab. Tabs using the same folder and embedding model automatically share a single index worker."
+          last={!hasOverride()}
         >
           <Switch checked={tabEnabled()} onChange={setEnabled} hideLabel>
             {language.t("settings.indexing.enable.title")}
@@ -623,19 +618,6 @@ const IndexingTab: Component = () => {
             </div>
           )}
         </Show>
-        <SettingsRow
-          title={language.t("settings.indexing.showButton.title")}
-          description={language.t("settings.indexing.showButton.description")}
-          last={!hasOverride()}
-        >
-          <Switch
-            checked={Boolean(settings()["indexing.showButtonWhenDisabled"] ?? true)}
-            onChange={(checked) => updateSetting("indexing.showButtonWhenDisabled", checked)}
-            hideLabel
-          >
-            {language.t("settings.indexing.showButton.title")}
-          </Switch>
-        </SettingsRow>
         <Show when={hasOverride()}>
           <SettingsRow
             title="Reset tab indexing"
@@ -855,8 +837,7 @@ const IndexingTab: Component = () => {
         <Show when={selectedProvider() === "openai-compatible" || selectedProvider() === "ollama"}>
           {(() => {
             const group = () => selectedProvider() as "openai-compatible" | "ollama"
-            const placeholder = () =>
-              group() === "ollama" ? "http://localhost:11434" : "http://127.0.0.1:8311/v1"
+            const placeholder = () => (group() === "ollama" ? "http://localhost:11434" : "http://127.0.0.1:8311/v1")
             return (
               <SettingsRow
                 title={group() === "ollama" ? "Ollama Base URL" : "OpenAI-Compatible Base URL"}
@@ -1274,7 +1255,9 @@ const IndexingTab: Component = () => {
                           type="password"
                           value={sharedCredentialValue("qdrant", "apiKey")}
                           placeholder={
-                            savedQdrantKey() ? "•••••••• (saved)" : language.t("settings.indexing.qdrantApiKey.placeholder")
+                            savedQdrantKey()
+                              ? "•••••••• (saved)"
+                              : language.t("settings.indexing.qdrantApiKey.placeholder")
                           }
                           onInput={(e: InputEvent) => {
                             const target = e.currentTarget as HTMLInputElement

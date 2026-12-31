@@ -725,9 +725,6 @@ export const dict = {
   "settings.indexing.title": "الفهرسة",
   "settings.indexing.enable.title": "تمكين الفهرسة",
   "settings.indexing.enable.description": "تشغيل أو إيقاف فهرسة قاعدة الكود الدلالية.",
-  "settings.indexing.showButton.title": "إظهار الزر عند تعطيل الفهرسة",
-  "settings.indexing.showButton.description":
-    "إظهار زر الفهرسة أسفل حقل الإدخال عندما تكون الفهرسة معطلة. إذا كان الزر مخفيًا، فافتح الإعدادات > الفهرسة لتفعيل الفهرسة.",
   "settings.indexing.globalEnable.title": "تمكين عام",
   "settings.indexing.globalEnable.description": "تمكين الفهرسة لكل مساحة عمل.",
   "settings.indexing.projectEnable.title": "تمكين لهذا المشروع",
@@ -1473,27 +1470,39 @@ export const dict = {
   "browserTab.noSession": "افتح المتصفح من جلسة لمعاينة تطبيق محلي أو صفحة HTTPS عامة.",
   "browserTab.disabled": "المتصفح المدمج معطّل. فعّله من إعدادات Kilo > تجريبي.",
   "settings.providers.openrouterSorting.title": "OpenRouter Provider Sorting",
-  "settings.providers.openrouterSorting.description": "Sort OpenRouter providers by price, throughput, or latency. Also inherited by OpenRouter embeddings when Specific Provider is unset.",
+  "settings.providers.openrouterSorting.description":
+    "Sort OpenRouter providers by price, throughput, or latency. Also inherited by OpenRouter embeddings when Specific Provider is unset.",
   "settings.providers.openrouterRouting.title": "OpenRouter Advanced Routing",
-  "settings.providers.openrouterRouting.description": "Configure quantization, Zero Data Retention (ZDR), data collection, fallbacks, min throughput (tok/s), max latency (seconds), and provider order/only/ignore lists.",
+  "settings.providers.openrouterRouting.description":
+    "Configure quantization, Zero Data Retention (ZDR), data collection, fallbacks, min throughput (tok/s), max latency (seconds), and provider order/only/ignore lists.",
   "settings.indexing.subfolders.title": "Indexed Project Subfolders (this tab)",
-  "settings.indexing.subfolders.description": "Pick only the subfolder(s) you want indexed in this tab instead of crawling the entire workspace.",
+  "settings.indexing.subfolders.description":
+    "Pick only the subfolder(s) you want indexed in this tab instead of crawling the entire workspace.",
   "settings.indexing.watcherMode.title": "Watcher Mode",
-  "settings.indexing.watcherMode.description": "Live watches file edits automatically with debounce; Manual pauses live re-embedding during heavy multi-agent edits until you click Re-scan.",
+  "settings.indexing.watcherMode.description":
+    "Live watches file edits automatically with debounce; Manual pauses live re-embedding during heavy multi-agent edits until you click Re-scan.",
   "settings.indexing.openrouterSpecificProvider.title": "OpenRouter Specific Provider",
-  "settings.indexing.openrouterSpecificProvider.description": "Optional provider slug override for OpenRouter embeddings on this tab. Leave blank to inherit this tab's OpenRouter provider sorting.",
+  "settings.indexing.openrouterSpecificProvider.description":
+    "Optional provider slug override for OpenRouter embeddings on this tab. Leave blank to inherit this tab's OpenRouter provider sorting.",
   "settings.indexing.searchMinScore.title": "Search Min Score",
-  "settings.indexing.searchMinScore.description": "Minimum similarity score threshold for semantic search results (0 to 1, default 0.35).",
+  "settings.indexing.searchMinScore.description":
+    "Minimum similarity score threshold for semantic search results (0 to 1, default 0.35).",
   "settings.indexing.searchMaxResults.title": "Search Max Results",
-  "settings.indexing.searchMaxResults.description": "Maximum semantic search results returned per query (whole number >= 1, default 30).",
+  "settings.indexing.searchMaxResults.description":
+    "Maximum semantic search results returned per query (whole number >= 1, default 30).",
   "settings.indexing.embeddingBatchSize.title": "Embedding Batch Size",
-  "settings.indexing.embeddingBatchSize.description": "Code chunks sent per embedding request (whole number >= 1, default 150).",
+  "settings.indexing.embeddingBatchSize.description":
+    "Code chunks sent per embedding request (whole number >= 1, default 150).",
   "settings.indexing.scannerBatchConcurrency.title": "Scanner Batch Concurrency",
-  "settings.indexing.scannerBatchConcurrency.description": "Parallel embedding batches during workspace scans (whole number 1 to 32, default 20).",
+  "settings.indexing.scannerBatchConcurrency.description":
+    "Parallel embedding batches during workspace scans (whole number 1 to 32, default 20).",
   "settings.indexing.scannerMaxBatchRetries.title": "Scanner Max Batch Retries",
-  "settings.indexing.scannerMaxBatchRetries.description": "Maximum retry attempts for failed embedding batches (whole number >= 0, default 5).",
+  "settings.indexing.scannerMaxBatchRetries.description":
+    "Maximum retry attempts for failed embedding batches (whole number >= 0, default 5).",
   "settings.indexing.watcherDebounceMs.title": "Watcher Debounce (ms)",
-  "settings.indexing.watcherDebounceMs.description": "Delay in milliseconds before re-indexing edited files (250 to 60000 ms, default 5000).",
+  "settings.indexing.watcherDebounceMs.description":
+    "Delay in milliseconds before re-indexing edited files (250 to 60000 ms, default 5000).",
   "settings.context.contextWindow.title": "Context Window (tokens)",
-  "settings.context.contextWindow.description": "Optional context window size in tokens for this tab (integer >= 1024). Required for percentage auto-compaction on custom models that do not report a context limit.",
+  "settings.context.contextWindow.description":
+    "Optional context window size in tokens for this tab (integer >= 1024). Required for percentage auto-compaction on custom models that do not report a context limit.",
 }

@@ -36,7 +36,6 @@ import { useLocalTabs } from "../../context/local-tabs"
 import { showTabStrip } from "../../utils/local-tabs"
 import { useServer } from "../../context/server"
 import { formatIndexingLabel, indexingTone, useIndexing } from "../../context/indexing"
-import { indexingButtonVisible } from "../../context/indexing-utils"
 import { mcpAuthIssues } from "./session-issues"
 import { SessionIssues } from "./SessionIssues"
 import { useLanguage } from "../../context/language"
@@ -841,13 +840,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
 
   const isBusy = () =>
     isPromptBusy(session.status(), !!props.suggesting?.(), !!props.questioning?.(), session.submitting())
-  const showIndexing = () =>
-    indexingButtonVisible(
-      features().indexing,
-      Boolean(settings()["indexing.showButtonWhenDisabled"] ?? true),
-      config(),
-      globalConfig(),
-    )
+  const showIndexing = () => features().indexing
   const isDisabled = () => !server.isConnected() || locked() || goal.pending()
   const canUseSpeech = () => canUseSpeechToText(config(), provider.authStates(), features().speechToText)
   const speechModel = () => selectedSpeechToTextModel(config(), speechModels.models())
@@ -1992,28 +1985,6 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
 
   const foldable = createMemo(() => {
     const list: OverflowItem[] = []
-    if (showIndexing()) {
-      const tabEnabled = session.sessionIndexing(sid())?.enabled === true
-      const current = tabEnabled
-        ? indexing.statusFor(sid())
-        : ({
-            state: "Disabled",
-            message: "Indexing disabled for this tab.",
-            processedFiles: 0,
-            totalFiles: 0,
-            percent: 0,
-          } as const)
-      const tone = indexingTone(current)
-      list.push({
-        key: "indexing",
-        icon: "database",
-        label: language.t("prompt.action.indexing"),
-        description: current.message || formatIndexingLabel(current),
-        tone: tone === "muted" ? undefined : tone,
-        dot: tone === "error" || tone === "warning" ? tone : undefined,
-        run: handleOpenIndexingSettings,
-      })
-    }
     if (sandboxVisible())
       list.push({
         key: "sandbox",
@@ -2044,6 +2015,28 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       dot: autoApprove() ? "success" : undefined,
       run: toggleAuto,
     })
+    if (showIndexing()) {
+      const tabEnabled = session.sessionIndexing(sid())?.enabled === true
+      const current = tabEnabled
+        ? indexing.statusFor(sid())
+        : ({
+            state: "Disabled",
+            message: "Indexing disabled for this tab.",
+            processedFiles: 0,
+            totalFiles: 0,
+            percent: 0,
+          } as const)
+      const tone = indexingTone(current)
+      list.push({
+        key: "indexing",
+        icon: "database",
+        label: language.t("prompt.action.indexing"),
+        description: current.message || formatIndexingLabel(current),
+        tone: tone === "muted" ? undefined : tone,
+        dot: tone === "error" || tone === "warning" ? tone : undefined,
+        run: handleOpenIndexingSettings,
+      })
+    }
     return list
   })
   const shown = createMemo(() => fold({ ...metrics(), count: foldable().length }))
@@ -2205,7 +2198,13 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         </div>
       </Show>
       <Show when={slash.show()}>
-        <div id={slashListId} role="listbox" aria-label="Slash commands" class="slash-command-dropdown" ref={slashDropdownRef}>
+        <div
+          id={slashListId}
+          role="listbox"
+          aria-label="Slash commands"
+          class="slash-command-dropdown"
+          ref={slashDropdownRef}
+        >
           <Show when={slash.results().length > 0} fallback={<div class="slash-command-empty">No commands found</div>}>
             {(() => {
               const all = slash.results()

@@ -1,13 +1,31 @@
-import { describe, expect, test } from "bun:test"
-import { Schema } from "effect"
+import { afterEach, describe, expect, test } from "bun:test"
+import { Effect, Schema } from "effect"
 import type { ModelMessage } from "ai"
 import { Config } from "@/config/config"
 import type { Provider } from "@/provider/provider"
+import { AppRuntime } from "@/effect/app-runtime"
+import { InstanceRef } from "@/effect/instance-ref"
+import { Instance } from "@/kilocode/instance"
+import {
+  SESSION_TAB_SETTINGS_METADATA_KEY,
+  mergeSessionTabConfig,
+  resolveSessionConfig,
+} from "@/kilocode/session-config"
 import { KiloLLM } from "@/kilocode/session/llm"
 import { KiloCompactionChunks } from "@/kilocode/session/compaction-chunks"
 import { KiloSessionOverflow } from "@/kilocode/session/overflow"
+import { Session } from "@/session/session"
 import type { MessageV2 } from "@/session/message-v2"
 import { isHardOverflow, isOverflow, usable } from "@/session/overflow"
+import { disposeAllInstances, provideTestInstance, tmpdir } from "../fixture/fixture"
+
+const configDir = process.env["KILO_CONFIG_DIR"]
+
+afterEach(async () => {
+  if (configDir === undefined) delete process.env["KILO_CONFIG_DIR"]
+  else process.env["KILO_CONFIG_DIR"] = configDir
+  await disposeAllInstances()
+})
 
 function cfg(compaction?: Config.Info["compaction"]): Config.Info {
   const config = Schema.decodeUnknownSync(Config.Info)({ compaction })
@@ -613,7 +631,14 @@ describe("Kilo preflight compaction", () => {
       { role: "assistant", content: [{ type: "tool-call", toolCallId: "call-1", toolName: "bash", input: {} }] },
       {
         role: "tool",
-        content: [{ type: "tool-result", toolCallId: "call-1", toolName: "bash", output: { type: "text", value: "y".repeat(300_000) } }],
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-1",
+            toolName: "bash",
+            output: { type: "text", value: "y".repeat(300_000) },
+          },
+        ],
       },
       { role: "assistant", content: [{ type: "text", text: "cancelled mid-response" }] },
       { role: "user", content: "Continue." },
@@ -861,5 +886,130 @@ describe("Kilo preflight compaction", () => {
         contextLimit,
       }),
     ).toBe(7_952)
+  })
+})
+
+describe("Kilo per-tab compaction threshold", () => {
+  test("lowers post-step overflow from 80% to 25% through a tab override", () => {
+    const base = cfg({ threshold_percent: 80 })
+    const merged = mergeSessionTabConfig(base, { compaction: { threshold_percent: 25 } })
+    const mdl = model({ context: 200_000, output: 32_000 })
+
+    // 25% of the 200k window is 50k; the base 80% config only fires at 160k.
+    expect(isOverflow({ cfg: base, model: mdl, tokens: tokens(50_000) })).toBe(false)
+    expect(isOverflow({ cfg: merged, model: mdl, tokens: tokens(49_999) })).toBe(false)
+    expect(isOverflow({ cfg: merged, model: mdl, tokens: tokens(50_000) })).toBe(true)
+    // The hard context limit is unchanged; the tab only lowers the economic cap.
+    expect(isHardOverflow({ cfg: merged, model: mdl, tokens: tokens(50_000) })).toBe(false)
+    expect(isHardOverflow({ cfg: merged, model: mdl, tokens: tokens(168_000) })).toBe(true)
+  })
+
+  test("drives preflight compaction at 25% of the context window", () => {
+    const base = cfg({ threshold_percent: 80 })
+    const merged = mergeSessionTabConfig(base, { compaction: { threshold_percent: 25 } })
+    const mdl = model({ context: 200_000, output: 32_000 })
+    const input = {
+      model: mdl,
+      usable: usable({ cfg: merged, model: mdl }),
+      tokens: 10_000,
+      tail: 0,
+      continuation: false,
+    }
+
+    expect(KiloSessionOverflow.shouldCompact({ ...input, cfg: base, reported: 50_000 })).toBe(false)
+    expect(KiloSessionOverflow.shouldCompact({ ...input, cfg: merged, reported: 49_999 })).toBe(false)
+    expect(KiloSessionOverflow.shouldCompact({ ...input, cfg: merged, reported: 50_000 })).toBe(true)
+  })
+
+  test("honors a tab context_window override for the percentage cap", () => {
+    const base = cfg({ threshold_percent: 80 })
+    const merged = mergeSessionTabConfig(base, { compaction: { threshold_percent: 50, context_window: 100_000 } })
+    const mdl = model({ context: 200_000, output: 32_000 })
+
+    expect(KiloSessionOverflow.effectiveContext({ cfg: merged, model: mdl })).toBe(100_000)
+    expect(isOverflow({ cfg: merged, model: mdl, tokens: tokens(49_999) })).toBe(false)
+    expect(isOverflow({ cfg: merged, model: mdl, tokens: tokens(50_000) })).toBe(true)
+    // Without the override the same 50% threshold fires at 100k on the real window.
+    expect(isOverflow({ cfg: base, model: mdl, tokens: tokens(50_000) })).toBe(false)
+  })
+
+  test("a cleared tab threshold disables threshold preflight while hard overflow still applies", () => {
+    const base = cfg({ threshold_percent: 80 })
+    const merged = mergeSessionTabConfig(base, { compaction: { threshold_percent: null } })
+    const mdl = model({ context: 200_000, output: 32_000 })
+
+    expect(merged.compaction?.threshold_percent).toBeNull()
+    expect(
+      KiloSessionOverflow.shouldCompact({
+        cfg: merged,
+        model: mdl,
+        usable: usable({ cfg: merged, model: mdl }),
+        tokens: 1_000,
+        tail: 0,
+        continuation: false,
+        reported: 199_000,
+      }),
+    ).toBe(false)
+    expect(isOverflow({ cfg: merged, model: mdl, tokens: tokens(167_999) })).toBe(false)
+    expect(isOverflow({ cfg: merged, model: mdl, tokens: tokens(168_000) })).toBe(true)
+  })
+
+  test("a tab auto:false override disables both preflight and post-step compaction", () => {
+    const base = cfg({ threshold_percent: 80 })
+    const merged = mergeSessionTabConfig(base, { compaction: { auto: false, threshold_percent: 25 } })
+    const mdl = model({ context: 200_000, output: 32_000 })
+
+    expect(merged.compaction?.auto).toBe(false)
+    expect(isOverflow({ cfg: merged, model: mdl, tokens: tokens(168_000) })).toBe(false)
+    expect(isHardOverflow({ cfg: merged, model: mdl, tokens: tokens(200_000) })).toBe(false)
+    expect(
+      KiloSessionOverflow.shouldCompact({
+        cfg: merged,
+        model: mdl,
+        usable: usable({ cfg: merged, model: mdl }),
+        messages: [{ role: "user", content: "x".repeat(600_000) }],
+        tools: {},
+      }),
+    ).toBe(false)
+  })
+
+  test("resolves a created session's kilo.tab_settings into the merged compaction config", async () => {
+    await using tmp = await tmpdir({ git: true, config: { compaction: { threshold_percent: 80 } } })
+    process.env["KILO_CONFIG_DIR"] = tmp.path
+
+    await provideTestInstance({
+      directory: tmp.path,
+      fn: async () => {
+        const instance = Instance.current
+        const created = await AppRuntime.runPromise(
+          Session.Service.use((svc) =>
+            svc.create({
+              metadata: {
+                [SESSION_TAB_SETTINGS_METADATA_KEY]: { config: { compaction: { threshold_percent: 25 } } },
+              },
+            }),
+          ).pipe(Effect.provideService(InstanceRef, instance)),
+        )
+        const resolved = await AppRuntime.runPromise(
+          resolveSessionConfig(created.id).pipe(Effect.provideService(InstanceRef, instance)),
+        )
+        const mdl = model({ context: 200_000, output: 32_000 })
+
+        expect(resolved.compaction?.threshold_percent).toBe(25)
+        expect(isOverflow({ cfg: resolved, model: mdl, tokens: tokens(49_999) })).toBe(false)
+        expect(isOverflow({ cfg: resolved, model: mdl, tokens: tokens(50_000) })).toBe(true)
+        expect(
+          KiloSessionOverflow.shouldCompact({
+            cfg: resolved,
+            model: mdl,
+            usable: usable({ cfg: resolved, model: mdl }),
+            tokens: 10_000,
+            tail: 0,
+            continuation: false,
+            reported: 50_000,
+          }),
+        ).toBe(true)
+      },
+    })
   })
 })
