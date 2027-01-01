@@ -154,6 +154,8 @@ import type {
   IndexingDatabaseActionResponses,
   IndexingDatabasesErrors,
   IndexingDatabasesResponses,
+  IndexingFleetVectorDatabasesErrors,
+  IndexingFleetVectorDatabasesResponses,
   IndexingMergeDatabasesErrors,
   IndexingMergeDatabasesResponses,
   IndexingModelsErrors,
@@ -7359,6 +7361,71 @@ export class Indexing extends HeyApiClient {
       ThrowOnError
     >({
       url: "/indexing/databases/merge",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Run fleet vector database action
+   *
+   * Queue folder indexing, rescan, compaction, prune, or clean jobs, or cancel or pause the queue.
+   */
+  public fleetVectorDatabases<ThrowOnError extends boolean = false>(
+    parameters: {
+      directory?: string
+      workspace?: string
+      action: "index" | "rescan" | "compact" | "prune" | "clean" | "cancel" | "pause"
+      includePaths?: Array<string>
+      priorityPaths?: Array<string>
+      provider?:
+        | "kilo"
+        | "openai"
+        | "ollama"
+        | "openai-compatible"
+        | "gemini"
+        | "mistral"
+        | "vercel-ai-gateway"
+        | "bedrock"
+        | "openrouter"
+        | "voyage"
+      model?: string
+      dimension?: number
+      includeRootFallback?: boolean
+      jobId?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "action" },
+            { in: "body", key: "includePaths" },
+            { in: "body", key: "priorityPaths" },
+            { in: "body", key: "provider" },
+            { in: "body", key: "model" },
+            { in: "body", key: "dimension" },
+            { in: "body", key: "includeRootFallback" },
+            { in: "body", key: "jobId" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      IndexingFleetVectorDatabasesResponses,
+      IndexingFleetVectorDatabasesErrors,
+      ThrowOnError
+    >({
+      url: "/indexing/databases/fleet",
       ...options,
       ...params,
       headers: {

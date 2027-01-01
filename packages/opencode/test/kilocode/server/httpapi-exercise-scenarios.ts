@@ -292,11 +292,7 @@ export const kiloScenarios: Scenario[] = [
       headers: ctx.headers(),
       body: { includePaths: ["missing-subdir"], startNow: false },
     }))
-    .json(200, (body) => {
-      object(body)
-      check(typeof body.ok === "boolean", "createDatabase should return boolean ok")
-      array(body.databases)
-    }),
+    .status(401),
   http.protected
     .post("/indexing/databases/action", "indexing.databaseAction")
     .mutating()
@@ -305,11 +301,16 @@ export const kiloScenarios: Scenario[] = [
       headers: ctx.headers(),
       body: { id: "nonexistent-db-id", action: "pause" },
     }))
-    .json(200, (body) => {
-      object(body)
-      check(body.ok === false, "action on nonexistent db should return ok=false")
-      array(body.databases)
-    }),
+    .status(401),
+  http.protected
+    .post("/indexing/databases/fleet", "indexing.fleetVectorDatabases")
+    .mutating()
+    .at((ctx) => ({
+      path: "/indexing/databases/fleet",
+      headers: ctx.headers(),
+      body: { action: "compact", includePaths: ["missing-fleet-subdir"] },
+    }))
+    .status(401),
   http.protected
     .post("/indexing/databases/merge", "indexing.mergeDatabases")
     .mutating()
@@ -318,11 +319,7 @@ export const kiloScenarios: Scenario[] = [
       headers: ctx.headers(),
       body: { name: "httpapi-merge", sourceIds: ["a", "b"], mode: "virtual" },
     }))
-    .json(200, (body) => {
-      object(body)
-      check(body.ok === false, "merge of nonexistent sourceIds should return ok=false")
-      array(body.databases)
-    }),
+    .status(401),
   http.protected.get("/memory/status", "memory.status").json(200, (body) => {
     object(body)
     object(body.state)
@@ -1301,10 +1298,7 @@ export const kiloScenarios: Scenario[] = [
         check(!(yield* Effect.promise(() => Bun.file(location).exists())), "removed agent should not remain on disk")
       }),
     ),
-  http.protected
-    .get("/kilocode/provider-usage", "kilocode.providerUsage.get")
-    .inProject({ git: true })
-    .status(401),
+  http.protected.get("/kilocode/provider-usage", "kilocode.providerUsage.get").inProject({ git: true }).status(401),
   http.protected
     .post("/kilocode/provider-usage/refresh", "kilocode.providerUsage.refresh")
     .inProject({ git: true })

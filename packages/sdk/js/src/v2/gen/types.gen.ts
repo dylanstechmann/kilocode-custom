@@ -4438,21 +4438,113 @@ export type VectorDatabaseEntry = {
   watcherMode?: "live" | "manual"
   sourceIds?: Array<string>
   inWorkspace: boolean
+  incompleteFiles?: number
+  lastScanError?: string
+  hashCacheCount?: number
+  reclaimableBytes?: number
+  lastCompactedAt?: number
+  lastReclaimedBytes?: number
+  constituentIds?: Array<string>
   running: boolean
+  workerLoaded?: boolean
+  partialReason?: string
   status: IndexingStatus
+}
+
+export type KiloIndexingFleetJob = {
+  id: string
+  workspaceRoot: string
+  profile: {
+    provider:
+      | "kilo"
+      | "openai"
+      | "ollama"
+      | "openai-compatible"
+      | "gemini"
+      | "mistral"
+      | "vercel-ai-gateway"
+      | "bedrock"
+      | "openrouter"
+      | "voyage"
+    modelId: string
+    dimension: number
+  }
+  action: "index" | "rescan" | "compact" | "prune" | "clean"
+  trigger: "manual" | "auto"
+  state: "running" | "completed" | "completed_with_errors" | "cancelled"
+  startedAt: number
+  updatedAt: number
+  completedAt?: number
+  totalFolders: number
+  completedFolders: number
+  queuedPriority: number
+  queuedBackground: number
+  activeFolderCount: number
+  currentFolder?: string
+  active: Array<{
+    relPath: string
+    phase: "starting" | "scan" | "prune" | "compact"
+    processedFiles?: number
+    totalFiles?: number
+  }>
+  priorityPaths: Array<string>
+  reclaimedBytes: number
+  removedFiles: number
+  removedChunks: number
+  failed: number
+  errors: Array<{
+    relPath: string
+    message: string
+  }>
+  deduped?: boolean
+  rootFallbackState?: "queued" | "running" | "completed" | "cancelled" | "error"
+  includeRootFallback: boolean
+}
+
+export type KiloIndexingMaintenanceItem = {
+  dbPath: string
+  kind: "compact" | "prune" | "clean"
+  state: "queued" | "running"
+  unitDir: string
+  deferrals?: number
+}
+
+export type KiloIndexingMaintenanceQueue = {
+  queued: number
+  running: number
+  current?: string
+  items: Array<KiloIndexingMaintenanceItem>
 }
 
 export type VectorDatabaseListResponse = {
   workspacePath: string
   lancedbDirectory: string
   totalDiskBytes: number
+  workspaceDiskBytes?: number
+  snapshotDiskBytes?: number
+  externalDiskBytes?: number
+  reclaimableBytes?: number
   databases: Array<VectorDatabaseEntry>
+  fleet?: Array<KiloIndexingFleetJob>
+  activeMaintenanceCount?: number
+  maintenance?: KiloIndexingMaintenanceQueue
 }
 
 export type VectorDatabaseMutationResponse = {
   ok: boolean
   message: string
   databases: Array<VectorDatabaseEntry>
+  workspacePath?: string
+  lancedbDirectory?: string
+  totalDiskBytes?: number
+  workspaceDiskBytes?: number
+  snapshotDiskBytes?: number
+  externalDiskBytes?: number
+  reclaimableBytes?: number
+  fleet?: Array<KiloIndexingFleetJob>
+  activeMaintenanceCount?: number
+  maintenance?: KiloIndexingMaintenanceQueue
+  job?: KiloIndexingFleetJob
 }
 
 export type ConflictError = {
@@ -17815,6 +17907,55 @@ export type IndexingMergeDatabasesResponses = {
 }
 
 export type IndexingMergeDatabasesResponse = IndexingMergeDatabasesResponses[keyof IndexingMergeDatabasesResponses]
+
+export type IndexingFleetVectorDatabasesData = {
+  body?: {
+    action: "index" | "rescan" | "compact" | "prune" | "clean" | "cancel" | "pause"
+    includePaths?: Array<string>
+    priorityPaths?: Array<string>
+    provider?:
+      | "kilo"
+      | "openai"
+      | "ollama"
+      | "openai-compatible"
+      | "gemini"
+      | "mistral"
+      | "vercel-ai-gateway"
+      | "bedrock"
+      | "openrouter"
+      | "voyage"
+    model?: string
+    dimension?: number
+    includeRootFallback?: boolean
+    jobId?: string
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/indexing/databases/fleet"
+}
+
+export type IndexingFleetVectorDatabasesErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type IndexingFleetVectorDatabasesError =
+  IndexingFleetVectorDatabasesErrors[keyof IndexingFleetVectorDatabasesErrors]
+
+export type IndexingFleetVectorDatabasesResponses = {
+  /**
+   * Fleet vector database result
+   */
+  200: VectorDatabaseMutationResponse
+}
+
+export type IndexingFleetVectorDatabasesResponse =
+  IndexingFleetVectorDatabasesResponses[keyof IndexingFleetVectorDatabasesResponses]
 
 export type InstanceReloadData = {
   body?: never

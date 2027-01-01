@@ -22,6 +22,7 @@ const REQUIRED_AUTH_PATHS = new Set([
   "/kilocode/worktree/teardown",
   "/indexing/databases/action",
   "/indexing/databases/merge",
+  "/indexing/databases/fleet",
 ])
 const REQUIRED_AUTH_METHOD_PATHS = new Set(["POST /indexing/databases"])
 // kilocode_change end

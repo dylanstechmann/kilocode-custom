@@ -100,6 +100,38 @@ export const indexingHandlers = HttpApiBuilder.group(InstanceHttpApi, "indexing"
       })
     })
 
+    const fleetVectorDatabases = Effect.fn("IndexingHttpApi.fleetVectorDatabases")(function* (ctx: {
+      payload: {
+        action: "index" | "rescan" | "compact" | "prune" | "clean" | "cancel" | "pause"
+        includePaths?: string[]
+        priorityPaths?: string[]
+        provider?:
+          | "kilo"
+          | "openai"
+          | "ollama"
+          | "openai-compatible"
+          | "gemini"
+          | "mistral"
+          | "vercel-ai-gateway"
+          | "bedrock"
+          | "openrouter"
+          | "voyage"
+        model?: string | null
+        dimension?: number | null
+        includeRootFallback?: boolean
+        jobId?: string
+      }
+    }) {
+      return yield* EffectBridge.fromPromise(async () => {
+        try {
+          return await mod.KiloIndexing.fleetDatabaseAction(ctx.payload)
+        } catch (err) {
+          const listed = await mod.KiloIndexing.listDatabases().catch(() => ({ databases: [] }))
+          return { ok: false, message: err instanceof Error ? err.message : String(err), databases: listed.databases }
+        }
+      })
+    })
+
     return handlers
       .handle("status", status)
       .handle("consent", consent)
@@ -109,6 +141,7 @@ export const indexingHandlers = HttpApiBuilder.group(InstanceHttpApi, "indexing"
       .handle("databases", databases)
       .handle("createDatabase", createDatabase)
       .handle("databaseAction", databaseAction)
+      .handle("fleetVectorDatabases", fleetVectorDatabases)
       .handle("mergeDatabases", mergeDatabases)
   }),
 )

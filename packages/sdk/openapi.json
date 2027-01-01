@@ -14276,6 +14276,117 @@
         ]
       }
     },
+    "/indexing/databases/fleet": {
+      "post": {
+        "tags": ["indexing"],
+        "operationId": "indexing.fleetVectorDatabases",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fleet vector database result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VectorDatabaseMutationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Queue folder indexing, rescan, compaction, prune, or clean jobs, or cancel or pause the queue.",
+        "summary": "Run fleet vector database action",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": ["index", "rescan", "compact", "prune", "clean", "cancel", "pause"]
+                  },
+                  "includePaths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "priorityPaths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "provider": {
+                    "type": "string",
+                    "enum": [
+                      "kilo",
+                      "openai",
+                      "ollama",
+                      "openai-compatible",
+                      "gemini",
+                      "mistral",
+                      "vercel-ai-gateway",
+                      "bedrock",
+                      "openrouter",
+                      "voyage"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "dimension": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "includeRootFallback": {
+                    "type": "boolean"
+                  },
+                  "jobId": {
+                    "type": "string"
+                  }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createKiloClient } from \"@kilocode/sdk\"\n\nconst client = createKiloClient()\nawait client.indexing.fleetVectorDatabases({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/instance/reload": {
       "post": {
         "tags": ["instance-reload"],
@@ -46575,8 +46686,38 @@
           "inWorkspace": {
             "type": "boolean"
           },
+          "incompleteFiles": {
+            "type": "number"
+          },
+          "lastScanError": {
+            "type": "string"
+          },
+          "hashCacheCount": {
+            "type": "number"
+          },
+          "reclaimableBytes": {
+            "type": "number"
+          },
+          "lastCompactedAt": {
+            "type": "number"
+          },
+          "lastReclaimedBytes": {
+            "type": "number"
+          },
+          "constituentIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "running": {
             "type": "boolean"
+          },
+          "workerLoaded": {
+            "type": "boolean"
+          },
+          "partialReason": {
+            "type": "string"
           },
           "status": {
             "$ref": "#/components/schemas/IndexingStatus"
@@ -46603,6 +46744,221 @@
         ],
         "additionalProperties": false
       },
+      "KiloIndexingFleetJob": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "workspaceRoot": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "object",
+            "properties": {
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "kilo",
+                  "openai",
+                  "ollama",
+                  "openai-compatible",
+                  "gemini",
+                  "mistral",
+                  "vercel-ai-gateway",
+                  "bedrock",
+                  "openrouter",
+                  "voyage"
+                ]
+              },
+              "modelId": {
+                "type": "string"
+              },
+              "dimension": {
+                "type": "number"
+              }
+            },
+            "required": ["provider", "modelId", "dimension"],
+            "additionalProperties": false
+          },
+          "action": {
+            "type": "string",
+            "enum": ["index", "rescan", "compact", "prune", "clean"]
+          },
+          "trigger": {
+            "type": "string",
+            "enum": ["manual", "auto"]
+          },
+          "state": {
+            "type": "string",
+            "enum": ["running", "completed", "completed_with_errors", "cancelled"]
+          },
+          "startedAt": {
+            "type": "number"
+          },
+          "updatedAt": {
+            "type": "number"
+          },
+          "completedAt": {
+            "type": "number"
+          },
+          "totalFolders": {
+            "type": "number"
+          },
+          "completedFolders": {
+            "type": "number"
+          },
+          "queuedPriority": {
+            "type": "number"
+          },
+          "queuedBackground": {
+            "type": "number"
+          },
+          "activeFolderCount": {
+            "type": "number"
+          },
+          "currentFolder": {
+            "type": "string"
+          },
+          "active": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "relPath": {
+                  "type": "string"
+                },
+                "phase": {
+                  "type": "string",
+                  "enum": ["starting", "scan", "prune", "compact"]
+                },
+                "processedFiles": {
+                  "type": "number"
+                },
+                "totalFiles": {
+                  "type": "number"
+                }
+              },
+              "required": ["relPath", "phase"],
+              "additionalProperties": false
+            }
+          },
+          "priorityPaths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reclaimedBytes": {
+            "type": "number"
+          },
+          "removedFiles": {
+            "type": "number"
+          },
+          "removedChunks": {
+            "type": "number"
+          },
+          "failed": {
+            "type": "number"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "relPath": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": ["relPath", "message"],
+              "additionalProperties": false
+            }
+          },
+          "deduped": {
+            "type": "boolean"
+          },
+          "rootFallbackState": {
+            "type": "string",
+            "enum": ["queued", "running", "completed", "cancelled", "error"]
+          },
+          "includeRootFallback": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "workspaceRoot",
+          "profile",
+          "action",
+          "trigger",
+          "state",
+          "startedAt",
+          "updatedAt",
+          "totalFolders",
+          "completedFolders",
+          "queuedPriority",
+          "queuedBackground",
+          "activeFolderCount",
+          "active",
+          "priorityPaths",
+          "reclaimedBytes",
+          "removedFiles",
+          "removedChunks",
+          "failed",
+          "errors",
+          "includeRootFallback"
+        ],
+        "additionalProperties": false
+      },
+      "KiloIndexingMaintenanceItem": {
+        "type": "object",
+        "properties": {
+          "dbPath": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["compact", "prune", "clean"]
+          },
+          "state": {
+            "type": "string",
+            "enum": ["queued", "running"]
+          },
+          "unitDir": {
+            "type": "string"
+          },
+          "deferrals": {
+            "type": "number"
+          }
+        },
+        "required": ["dbPath", "kind", "state", "unitDir"],
+        "additionalProperties": false
+      },
+      "KiloIndexingMaintenanceQueue": {
+        "type": "object",
+        "properties": {
+          "queued": {
+            "type": "number"
+          },
+          "running": {
+            "type": "number"
+          },
+          "current": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KiloIndexingMaintenanceItem"
+            }
+          }
+        },
+        "required": ["queued", "running", "items"],
+        "additionalProperties": false
+      },
       "VectorDatabaseListResponse": {
         "type": "object",
         "properties": {
@@ -46615,11 +46971,35 @@
           "totalDiskBytes": {
             "type": "number"
           },
+          "workspaceDiskBytes": {
+            "type": "number"
+          },
+          "snapshotDiskBytes": {
+            "type": "number"
+          },
+          "externalDiskBytes": {
+            "type": "number"
+          },
+          "reclaimableBytes": {
+            "type": "number"
+          },
           "databases": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/VectorDatabaseEntry"
             }
+          },
+          "fleet": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KiloIndexingFleetJob"
+            }
+          },
+          "activeMaintenanceCount": {
+            "type": "number"
+          },
+          "maintenance": {
+            "$ref": "#/components/schemas/KiloIndexingMaintenanceQueue"
           }
         },
         "required": ["workspacePath", "lancedbDirectory", "totalDiskBytes", "databases"],
@@ -46639,6 +47019,42 @@
             "items": {
               "$ref": "#/components/schemas/VectorDatabaseEntry"
             }
+          },
+          "workspacePath": {
+            "type": "string"
+          },
+          "lancedbDirectory": {
+            "type": "string"
+          },
+          "totalDiskBytes": {
+            "type": "number"
+          },
+          "workspaceDiskBytes": {
+            "type": "number"
+          },
+          "snapshotDiskBytes": {
+            "type": "number"
+          },
+          "externalDiskBytes": {
+            "type": "number"
+          },
+          "reclaimableBytes": {
+            "type": "number"
+          },
+          "fleet": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KiloIndexingFleetJob"
+            }
+          },
+          "activeMaintenanceCount": {
+            "type": "number"
+          },
+          "maintenance": {
+            "$ref": "#/components/schemas/KiloIndexingMaintenanceQueue"
+          },
+          "job": {
+            "$ref": "#/components/schemas/KiloIndexingFleetJob"
           }
         },
         "required": ["ok", "message", "databases"],

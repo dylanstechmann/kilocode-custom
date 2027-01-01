@@ -50,6 +50,67 @@ const EmbedderProviderSchema = Schema.Literals([
   "voyage",
 ])
 
+export const FleetProfileSchema = Schema.Struct({
+  provider: EmbedderProviderSchema,
+  modelId: Schema.String,
+  dimension: Schema.Finite,
+})
+
+export const FleetJobSchema = Schema.Struct({
+  id: Schema.String,
+  workspaceRoot: Schema.String,
+  profile: FleetProfileSchema,
+  action: Schema.Literals(["index", "rescan", "compact", "prune", "clean"]),
+  trigger: Schema.Literals(["manual", "auto"]),
+  state: Schema.Literals(["running", "completed", "completed_with_errors", "cancelled"]),
+  startedAt: Schema.Finite,
+  updatedAt: Schema.Finite,
+  completedAt: Schema.optional(Schema.Finite),
+  totalFolders: Schema.Finite,
+  completedFolders: Schema.Finite,
+  queuedPriority: Schema.Finite,
+  queuedBackground: Schema.Finite,
+  activeFolderCount: Schema.Finite,
+  currentFolder: Schema.optional(Schema.String),
+  active: Schema.Array(
+    Schema.Struct({
+      relPath: Schema.String,
+      phase: Schema.Literals(["starting", "scan", "prune", "compact"]),
+      processedFiles: Schema.optional(Schema.Finite),
+      totalFiles: Schema.optional(Schema.Finite),
+    }),
+  ),
+  priorityPaths: Schema.Array(Schema.String),
+  reclaimedBytes: Schema.Finite,
+  removedFiles: Schema.Finite,
+  removedChunks: Schema.Finite,
+  failed: Schema.Finite,
+  errors: Schema.Array(
+    Schema.Struct({
+      relPath: Schema.String,
+      message: Schema.String,
+    }),
+  ),
+  deduped: Schema.optional(Schema.Boolean),
+  rootFallbackState: Schema.optional(Schema.Literals(["queued", "running", "completed", "cancelled", "error"])),
+  includeRootFallback: Schema.Boolean,
+}).annotate({ identifier: "KiloIndexingFleetJob" })
+
+export const MaintenanceItemSchema = Schema.Struct({
+  dbPath: Schema.String,
+  kind: Schema.Literals(["compact", "prune", "clean"]),
+  state: Schema.Literals(["queued", "running"]),
+  unitDir: Schema.String,
+  deferrals: Schema.optional(Schema.Finite),
+}).annotate({ identifier: "KiloIndexingMaintenanceItem" })
+
+export const MaintenanceQueueSchema = Schema.Struct({
+  queued: Schema.Finite,
+  running: Schema.Finite,
+  current: Schema.optional(Schema.String),
+  items: Schema.Array(MaintenanceItemSchema),
+}).annotate({ identifier: "KiloIndexingMaintenanceQueue" })
+
 export const VectorDatabaseEntrySchema = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
@@ -71,7 +132,16 @@ export const VectorDatabaseEntrySchema = Schema.Struct({
   watcherMode: Schema.optional(Schema.Literals(["live", "manual"])),
   sourceIds: Schema.optional(Schema.Array(Schema.String)),
   inWorkspace: Schema.Boolean,
+  incompleteFiles: Schema.optional(Schema.Finite),
+  lastScanError: Schema.optional(Schema.String),
+  hashCacheCount: Schema.optional(Schema.Finite),
+  reclaimableBytes: Schema.optional(Schema.Finite),
+  lastCompactedAt: Schema.optional(Schema.Finite),
+  lastReclaimedBytes: Schema.optional(Schema.Finite),
+  constituentIds: Schema.optional(Schema.Array(Schema.String)),
   running: Schema.Boolean,
+  workerLoaded: Schema.optional(Schema.Boolean),
+  partialReason: Schema.optional(Schema.String),
   status: IndexingStatusInfo,
 }).annotate({ identifier: "VectorDatabaseEntry" })
 
@@ -79,7 +149,14 @@ export const VectorDatabaseListResponse = Schema.Struct({
   workspacePath: Schema.String,
   lancedbDirectory: Schema.String,
   totalDiskBytes: Schema.Finite,
+  workspaceDiskBytes: Schema.optional(Schema.Finite),
+  snapshotDiskBytes: Schema.optional(Schema.Finite),
+  externalDiskBytes: Schema.optional(Schema.Finite),
+  reclaimableBytes: Schema.optional(Schema.Finite),
   databases: Schema.Array(VectorDatabaseEntrySchema),
+  fleet: Schema.optional(Schema.Array(FleetJobSchema)),
+  activeMaintenanceCount: Schema.optional(Schema.Finite),
+  maintenance: Schema.optional(MaintenanceQueueSchema),
 }).annotate({ identifier: "VectorDatabaseListResponse" })
 
 export const VectorDatabaseCreatePayload = Schema.Struct({
@@ -103,10 +180,32 @@ export const VectorDatabaseMergePayload = Schema.Struct({
   mode: Schema.Literals(["virtual", "physical"]),
 })
 
+export const FleetVectorDatabasesPayload = Schema.Struct({
+  action: Schema.Literals(["index", "rescan", "compact", "prune", "clean", "cancel", "pause"]),
+  includePaths: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
+  priorityPaths: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
+  provider: Schema.optional(EmbedderProviderSchema),
+  model: Schema.optional(Schema.NullOr(Schema.String)),
+  dimension: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
+  includeRootFallback: Schema.optional(Schema.Boolean),
+  jobId: Schema.optional(Schema.String),
+})
+
 export const VectorDatabaseMutationResponse = Schema.Struct({
   ok: Schema.Boolean,
   message: Schema.String,
   databases: Schema.Array(VectorDatabaseEntrySchema),
+  workspacePath: Schema.optional(Schema.String),
+  lancedbDirectory: Schema.optional(Schema.String),
+  totalDiskBytes: Schema.optional(Schema.Finite),
+  workspaceDiskBytes: Schema.optional(Schema.Finite),
+  snapshotDiskBytes: Schema.optional(Schema.Finite),
+  externalDiskBytes: Schema.optional(Schema.Finite),
+  reclaimableBytes: Schema.optional(Schema.Finite),
+  fleet: Schema.optional(Schema.Array(FleetJobSchema)),
+  activeMaintenanceCount: Schema.optional(Schema.Finite),
+  maintenance: Schema.optional(MaintenanceQueueSchema),
+  job: Schema.optional(FleetJobSchema),
 }).annotate({ identifier: "VectorDatabaseMutationResponse" })
 
 export const IndexingPaths = {
@@ -118,6 +217,7 @@ export const IndexingPaths = {
   databases: `${root}/databases`,
   databaseAction: `${root}/databases/action`,
   databaseMerge: `${root}/databases/merge`,
+  databaseFleet: `${root}/databases/fleet`,
 } as const
 
 export const IndexingApi = HttpApi.make("indexing")
@@ -220,7 +320,22 @@ export const IndexingApi = HttpApi.make("indexing")
           OpenApi.annotations({
             identifier: "indexing.mergeDatabases",
             summary: "Merge vector databases",
-            description: "Merge two or more vector databases into a virtual collection or physical snapshot copy while keeping originals intact.",
+            description:
+              "Merge two or more vector databases into a virtual collection or physical snapshot copy while keeping originals intact.",
+          }),
+        ),
+      )
+      .add(
+        HttpApiEndpoint.post("fleetVectorDatabases", IndexingPaths.databaseFleet, {
+          query: WorkspaceRoutingQuery,
+          payload: FleetVectorDatabasesPayload,
+          success: described(VectorDatabaseMutationResponse, "Fleet vector database result"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "indexing.fleetVectorDatabases",
+            summary: "Run fleet vector database action",
+            description:
+              "Queue folder indexing, rescan, compaction, prune, or clean jobs, or cancel or pause the queue.",
           }),
         ),
       )

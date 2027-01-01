@@ -40,6 +40,7 @@ import {
 import { EmbeddingProblem } from "@kilocode/kilo-indexing/embedding-problem"
 import {
   DEFAULT_MAX_SEARCH_RESULTS,
+  DEFAULT_SEARCH_MIN_SCORE,
   normalizeIncludePaths,
   toIndexingConfigInput,
   type IndexingConfig,
@@ -70,6 +71,14 @@ import { indexingWarningKey, type IndexingWarning } from "./indexing-warning"
 import { IndexingWorker } from "./indexing-worker-client"
 import type { MaintainInput, MaintainResult } from "./indexing-worker-protocol"
 import { buildFleetTarget, createIndexingFleet, enumerateFleetTargets, type FleetBridge } from "./indexing-fleet"
+import {
+  mapPrefixToUnit,
+  planMembers,
+  planStores,
+  searchStores,
+  type FederationDeps,
+  type StorePlan,
+} from "./indexing-federation"
 import { LanceDBRuntime } from "./lancedb"
 import { indexingWithKiloDefault, type KiloIndexingAuth } from "./indexing-auth"
 import { primaryWorktree } from "./primary-worktree"
@@ -1067,23 +1076,6 @@ export namespace KiloIndexing {
     }
 
     return { units: resolvedUnits, missing: missingPaths }
-  }
-
-  function mapPrefixToUnit(
-    directoryPrefix: string | undefined,
-    unitRelPath: string,
-  ): { match: boolean; prefix?: string } {
-    if (!unitRelPath) return { match: true, prefix: directoryPrefix }
-    if (!directoryPrefix) return { match: true, prefix: undefined }
-    const norm = directoryPrefix
-      .replaceAll("\\", "/")
-      .replace(/^(?:\.\/)+/, "")
-      .replace(/\/+$/, "")
-    if (!norm || norm === ".") return { match: true, prefix: undefined }
-    if (norm === unitRelPath) return { match: true, prefix: undefined }
-    if (norm.startsWith(`${unitRelPath}/`)) return { match: true, prefix: norm.slice(unitRelPath.length + 1) }
-    if (unitRelPath.startsWith(`${norm}/`)) return { match: true, prefix: undefined }
-    return { match: false }
   }
 
   function aggregateStatuses(statuses: Status[], folderCount: number): Status {
@@ -2302,6 +2294,107 @@ export namespace KiloIndexing {
     return { collection: found, override }
   }
 
+  async function resolveOverrideForCollection(
+    instance: InstanceContext,
+    sessionID?: string,
+    inlineOverride?: SessionIndexingOverride | null,
+  ): Promise<SessionIndexingOverride | null> {
+    return inlineOverride !== undefined
+      ? parseSessionIndexing(inlineOverride)
+      : sessionID
+        ? await AppRuntime.runPromise(
+            resolveSessionIndexing(sessionID).pipe(Effect.provideService(InstanceRef, instance)),
+          ).catch(() => null)
+        : null
+  }
+
+  function canFederateScope(
+    effective: Awaited<ReturnType<typeof resolveEffectiveConfig>>,
+    override: SessionIndexingOverride | null,
+  ): boolean {
+    return (
+      effective.resolved.enabled &&
+      override?.enabled !== false &&
+      (effective.consented || override?.enabled === true) &&
+      (effective.resolved.vectorStoreProvider ?? "lancedb") === "lancedb" &&
+      !effective.managed &&
+      !effective.baseline &&
+      effective.resolved.embedderProvider !== "kilo"
+    )
+  }
+
+  function makeFederationSearcher(
+    instance: InstanceContext,
+    effective: Awaited<ReturnType<typeof resolveEffectiveConfig>>,
+    root: string,
+    profile: { provider: EmbedderProvider; modelId: string; dimension: number },
+  ): {
+    cfg: ReturnType<CodeIndexConfigManager["getConfig"]> & { searchMinScore: number; searchMaxResults: number }
+    deps: FederationDeps
+  } {
+    const configManager = new CodeIndexConfigManager(effective.resolved, effective.managed)
+    const cache = new CacheManager(root, instance.directory, profile)
+    const factory = new CodeIndexServiceFactory(configManager, instance.directory, cache, root)
+    const embedder = factory.createEmbedder()
+    const rawCfg = configManager.getConfig()
+    return {
+      cfg: {
+        ...rawCfg,
+        searchMinScore: rawCfg.searchMinScore ?? DEFAULT_SEARCH_MIN_SCORE,
+        searchMaxResults: rawCfg.searchMaxResults ?? DEFAULT_SEARCH_LIMIT,
+      },
+      deps: {
+        embed: async (q) => (await embedder.createEmbeddings([q])).embeddings[0],
+        searchVector: (input, opts) => IndexingWorker.searchVector(input, opts),
+      },
+    }
+  }
+
+  function constituentRelPaths(
+    col: VectorDatabaseCollection,
+    rows: VectorDatabaseInfo[],
+    workspaceDir: string,
+  ): string[] {
+    const set = new Set<string>()
+    for (const row of rows) {
+      const rel = relPosixOf(workspaceDir, path.resolve(row.workspacePath))
+      if (rel) set.add(rel)
+    }
+    if (!col.sourceIds?.length && col.includePaths.length > 0) {
+      for (const u of resolveSubfolderUnits(workspaceDir, col.includePaths).units) {
+        if (u.relPath.length > 0) set.add(u.relPath)
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b))
+  }
+
+  function toUnitPlans(
+    rows: VectorDatabaseInfo[],
+    workspaceDir: string,
+    directoryPrefix: string | undefined,
+    maxResults: number,
+    profile: { provider: EmbedderProvider; modelId: string; dimension: number },
+  ): StorePlan[] {
+    const out: StorePlan[] = []
+    for (const row of rows) {
+      const rel = relPosixOf(workspaceDir, path.resolve(row.workspacePath))
+      if (!rel || !row.dbPath) continue
+      const mapped = mapPrefixToUnit(directoryPrefix, rel)
+      if (!mapped.match) continue
+      out.push({
+        dbPath: row.dbPath,
+        unitDir: path.resolve(row.workspacePath),
+        relPath: rel,
+        kind: "folder",
+        complete: row.complete,
+        maxResults: Math.min(Math.max(maxResults * 2, 30), 120),
+        ...(mapped.prefix ? { mappedPrefix: mapped.prefix } : {}),
+        profile,
+      })
+    }
+    return out.sort((a, b) => a.relPath.localeCompare(b.relPath))
+  }
+
   export async function current(
     sessionID?: string,
     inlineOverride?: SessionIndexingOverride | null,
@@ -2333,6 +2426,51 @@ export namespace KiloIndexing {
         totalFiles: 1,
         percent: 100,
       }
+    }
+
+    const virtualOverride = await resolveOverrideForCollection(instance, sessionID, inlineOverride)
+    if (virtualOverride?.collectionId && virtualOverride.enabled !== false) {
+      const root = path.join(Global.Path.state, "indexing")
+      const col = (await readCollections(root)).find(
+        (c) => c.id === virtualOverride.collectionId && c.kind === "virtual",
+      )
+      if (!col) return disabledIndexingStatus("Collection not found.")
+      const effective = await resolveEffectiveConfig(
+        instance,
+        virtualOverride,
+        instance.directory,
+        undefined,
+        "",
+        sessionID,
+        undefined,
+        opts?.readOnly === true,
+      )
+      const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+      const workspaceDir = path.resolve(instance.directory)
+      const discovered = await discoverVectorDatabases({
+        cacheDirectory: root,
+        lancedbDirectory: lancedbDir,
+        workspacePath: workspaceDir,
+        runningUnitPaths: runningUnitPathSet(),
+      })
+      const members = planMembers({ col, discovered, workspaceDir, lancedbDir })
+      const dirs = constituentRelPaths(col, members.rows, workspaceDir).map((rel) => path.resolve(workspaceDir, rel))
+      const dirSet = new Set(dirs)
+      const profile = { provider: col.provider, modelId: col.modelId, dimension: col.dimension }
+      const live = [...units.values()].filter(
+        (u) =>
+          !u.disposed &&
+          dirSet.has(path.resolve(u.unitDir)) &&
+          cacheMatchesProfile(u, profile) &&
+          u.entry?.current().state !== "Disabled",
+      )
+      const statuses = dirs.map((dir) => {
+        const u = live.find((item) => path.resolve(item.unitDir) === dir)
+        if (u) return u.entry?.current() ?? pending()
+        const row = members.rows.find((m) => path.resolve(m.workspacePath) === dir)
+        return row ? nonLiveStatusParts(row).status : disabledIndexingStatus("Not indexed yet.")
+      })
+      return aggregateStatuses(statuses, Math.max(dirs.length, 1))
     }
 
     const { caches, missing, unconsented } = await resolveTargets(sessionID, inlineOverride, opts)
@@ -2385,6 +2523,63 @@ export namespace KiloIndexing {
     const workspaceDir = path.resolve(instance.directory)
     const root = path.join(Global.Path.state, "indexing")
     const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+
+    if (override?.collectionId && override.enabled !== false) {
+      const col = (await readCollections(root)).find((c) => c.id === override.collectionId && c.kind === "virtual")
+      if (!col) return disabledIndexingStatus("Collection not found.")
+      const discovered = await discoverVectorDatabases({
+        cacheDirectory: root,
+        lancedbDirectory: lancedbDir,
+        workspacePath: workspaceDir,
+        runningUnitPaths: runningUnitPathSet(),
+      })
+      const members = planMembers({ col, discovered, workspaceDir, lancedbDir })
+      const relPaths = constituentRelPaths(col, members.rows, workspaceDir)
+      const profile = resolveEmbeddingProfile(col.provider, col.modelId, col.dimension) ?? {
+        provider: col.provider,
+        modelId: col.modelId,
+        dimension: col.dimension,
+      }
+      const targets = relPaths
+        .map((relPath) =>
+          buildFleetTarget({
+            workspaceRoot: workspaceDir,
+            relPath,
+            profile,
+            lancedbDir,
+            cacheDirectory: root,
+            baseline: effective.baseline,
+          }),
+        )
+        .filter((t) => t.relPath.length > 0 && !t.isRootFallback)
+      if (targets.length === 0) {
+        return disabledIndexingStatus("No workspace folders found to rescan for this collection.")
+      }
+      const coordinator = getOrCreateFleetCoordinator({
+        instance,
+        workspaceDir,
+        storageRoot: root,
+        lancedbDir,
+        profile,
+        baseline: effective.baseline,
+        autoMaintenance: false,
+      })
+      const job = await coordinator.startJob({
+        action: "rescan",
+        trigger: "manual",
+        targets,
+        priorityPaths: relPaths,
+        includeRootFallback: false,
+      })
+      return {
+        state: "In Progress",
+        message: `Queued rescan for ${job.totalFolders} folders.`,
+        processedFiles: 0,
+        totalFiles: 0,
+        percent: 0,
+      }
+    }
+
     if (canFleetRescan && normalizedPaths.length === 0) {
       const profile = resolveEmbeddingProfile(
         effective.resolved.embedderProvider,
@@ -2502,9 +2697,12 @@ export namespace KiloIndexing {
     return false
   }
 
-  export async function available(sessionID?: string): Promise<boolean> {
+  export async function available(
+    sessionID?: string,
+    inlineOverride?: SessionIndexingOverride | null,
+  ): Promise<boolean> {
     const instance = Instance.current
-    const physical = await resolvePhysicalCollectionOverride(instance, sessionID)
+    const physical = await resolvePhysicalCollectionOverride(instance, sessionID, inlineOverride)
     if (physical) {
       const root = path.join(Global.Path.state, "indexing")
       const effective = await resolveEffectiveConfig(
@@ -2518,7 +2716,34 @@ export namespace KiloIndexing {
       const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
       return pathExists(path.join(lancedbDir, physical.collection.dbName!))
     }
-    const { caches } = await resolveTargets(sessionID)
+    const override = await resolveOverrideForCollection(instance, sessionID, inlineOverride)
+    if (override?.collectionId && override.enabled !== false) {
+      const root = path.join(Global.Path.state, "indexing")
+      const col = (await readCollections(root)).find((c) => c.id === override.collectionId && c.kind === "virtual")
+      if (!col) return false
+      const effective = await resolveEffectiveConfig(
+        instance,
+        override,
+        instance.directory,
+        undefined,
+        "",
+        sessionID,
+        undefined,
+        true,
+      )
+      const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+      const workspaceDir = path.resolve(instance.directory)
+      const discovered = await discoverVectorDatabases({
+        cacheDirectory: root,
+        lancedbDirectory: lancedbDir,
+        workspacePath: workspaceDir,
+        runningUnitPaths: runningUnitPathSet(),
+      })
+      const members = planMembers({ col, discovered, workspaceDir, lancedbDir })
+      const present = members.rows.filter((m) => Boolean(m.dbPath) && existsSync(m.dbPath!))
+      return present.length > 0 && present.reduce((sum, m) => sum + (m.chunkCount ?? 0), 0) > 0
+    }
+    const { caches } = await resolveTargets(sessionID, inlineOverride)
     if (caches.length === 0) return false
     const entries = await Promise.all(caches.map((item) => item.ready))
     for (const entry of entries) entry.scope(WorkspaceContext.workspaceID)
@@ -2529,9 +2754,10 @@ export namespace KiloIndexing {
     query: string,
     directoryPrefix?: string,
     sessionID?: string,
+    inlineOverride?: SessionIndexingOverride | null,
   ): Promise<VectorStoreSearchResult[]> {
     const instance = Instance.current
-    const physical = await resolvePhysicalCollectionOverride(instance, sessionID)
+    const physical = await resolvePhysicalCollectionOverride(instance, sessionID, inlineOverride)
     if (physical) {
       const root = path.join(Global.Path.state, "indexing")
       const effective = await resolveEffectiveConfig(
@@ -2578,7 +2804,153 @@ export namespace KiloIndexing {
       }
     }
 
-    const { caches, maxResults } = await resolveTargets(sessionID)
+    const override = await resolveOverrideForCollection(instance, sessionID, inlineOverride)
+    if (override?.collectionId && override.enabled !== false) {
+      const root = path.join(Global.Path.state, "indexing")
+      const col = (await readCollections(root)).find((c) => c.id === override.collectionId && c.kind === "virtual")
+      if (!col) return []
+      const colOverride: SessionIndexingOverride = {
+        ...override,
+        collectionId: undefined,
+        enabled: true,
+        provider: col.provider,
+        model: col.modelId,
+        dimension: col.dimension,
+        includePaths: col.includePaths.length > 0 ? col.includePaths : null,
+      }
+      const colEffective = await resolveEffectiveConfig(
+        instance,
+        colOverride,
+        instance.directory,
+        undefined,
+        "",
+        sessionID,
+      )
+      const colLancedbDir = colEffective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+      const workspaceDir = path.resolve(instance.directory)
+      const discovered = await discoverVectorDatabases({
+        cacheDirectory: root,
+        lancedbDirectory: colLancedbDir,
+        workspacePath: workspaceDir,
+        runningUnitPaths: runningUnitPathSet(),
+      })
+      const members = planMembers({ col, discovered, workspaceDir, lancedbDir: colLancedbDir })
+      const profile = { provider: col.provider, modelId: col.modelId, dimension: col.dimension }
+      const colCanFed =
+        colEffective.resolved.enabled &&
+        (colEffective.consented || override?.enabled === true) &&
+        (colEffective.resolved.vectorStoreProvider ?? "lancedb") === "lancedb" &&
+        !colEffective.managed &&
+        !colEffective.baseline &&
+        col.provider !== "kilo"
+      if (colCanFed) {
+        if (members.rows.length === 0) return []
+        await LanceDBRuntime.ensure("lancedb")
+        const { cfg, deps } = makeFederationSearcher(instance, colEffective, root, profile)
+        const stores = toUnitPlans(members.rows, workspaceDir, directoryPrefix, cfg.searchMaxResults, profile)
+        return await searchStores(
+          query,
+          {
+            stores,
+            minScore: cfg.searchMinScore,
+            maxResults: cfg.searchMaxResults,
+            fileExtensions: cfg.fileExtensions,
+            ...(directoryPrefix ? { directoryPrefix } : {}),
+          },
+          deps,
+        )
+      }
+      const memberRels = constituentRelPaths(col, members.rows, workspaceDir)
+      if (
+        memberRels.length === 0 ||
+        !colEffective.resolved.enabled ||
+        (!colEffective.consented && override?.enabled !== true)
+      ) {
+        return []
+      }
+      const { caches, maxResults } = await resolveTargets(
+        sessionID,
+        {
+          ...override,
+          collectionId: undefined,
+          includePaths: memberRels,
+          enabled: true,
+          provider: col.provider,
+          model: col.modelId,
+          dimension: col.dimension,
+        },
+        { readOnly: true },
+      )
+      return searchCaches(caches, maxResults, query, directoryPrefix)
+    }
+
+    const effective = await resolveEffectiveConfig(instance, override, undefined, undefined, undefined, sessionID)
+    const rawInlineInclude = Array.isArray(inlineOverride?.includePaths) ? inlineOverride.includePaths : undefined
+    if (rawInlineInclude && rawInlineInclude.length > 0 && !normalizeIncludePaths(rawInlineInclude)?.length) {
+      return []
+    }
+    const rawIncludePaths = override?.includePaths?.length ? override.includePaths : effective.resolved.includePaths
+
+    if (canFederateScope(effective, override)) {
+      const profile = resolveEmbeddingProfile(
+        effective.resolved.embedderProvider,
+        effective.resolved.modelId,
+        effective.resolved.modelDimension,
+      )
+      if (profile) {
+        const root = path.join(Global.Path.state, "indexing")
+        const lancedbDir = effective.resolved.lancedbVectorStoreDirectory ?? path.join(root, "lancedb")
+        const workspaceDir = path.resolve(instance.directory)
+        const discovered = await discoverVectorDatabases({
+          cacheDirectory: root,
+          lancedbDirectory: lancedbDir,
+          workspacePath: workspaceDir,
+          runningUnitPaths: runningUnitPathSet(),
+        }).catch((err) => {
+          log.debug("federation discovery failed; falling back to legacy search", { err })
+          return undefined
+        })
+        if (discovered) {
+          const plan = planStores({
+            discovered,
+            workspaceDir,
+            lancedbDir,
+            profile,
+            includePaths: rawIncludePaths ?? undefined,
+            ...(directoryPrefix ? { directoryPrefix } : {}),
+            maxResults: effective.resolved.searchMaxResults ?? DEFAULT_SEARCH_LIMIT,
+          })
+          if (plan.mode === "empty") return []
+          if (plan.mode === "federate") {
+            await LanceDBRuntime.ensure("lancedb")
+            const { cfg, deps } = makeFederationSearcher(instance, effective, root, profile)
+            return await searchStores(
+              query,
+              {
+                stores: plan.stores,
+                minScore: cfg.searchMinScore,
+                maxResults: cfg.searchMaxResults,
+                fileExtensions: cfg.fileExtensions,
+                ...(plan.includePaths ? { includePaths: plan.includePaths } : {}),
+                ...(directoryPrefix ? { directoryPrefix } : {}),
+              },
+              deps,
+            )
+          }
+        }
+      }
+    }
+
+    const { caches, maxResults } = await resolveTargets(sessionID, inlineOverride)
+    return searchCaches(caches, maxResults, query, directoryPrefix)
+  }
+
+  async function searchCaches(
+    caches: Cache[],
+    maxResults: number,
+    query: string,
+    directoryPrefix?: string,
+  ): Promise<VectorStoreSearchResult[]> {
     if (caches.length === 0) return []
 
     // Single whole-workspace unit fast path
