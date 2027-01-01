@@ -132,6 +132,63 @@ test("headless goal command failures set a nonzero exit code", async () => {
   }
 })
 
+test("headless btw dispatches the command and prints notice text", async () => {
+  const calls: unknown[] = []
+  const events: unknown[] = []
+  const printed: string[] = []
+  const part = { id: "part_btw", messageID: "msg_btw", sessionID: "ses_btw", type: "text", text: "BTW started" }
+  const sdk = KiloRunDrain.scope(
+    client(async (request) => {
+      const url = new URL(request.url)
+      calls.push({ path: url.pathname, directory: request.headers.get("x-kilo-directory"), body: await request.json() })
+      return Response.json({ parts: [part] })
+    }),
+    "/btw owner",
+  )
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    printed.push(String(chunk))
+    return true
+  }) as typeof process.stdout.write
+
+  try {
+    await KiloRun.btw(sdk, "ses_btw", "why does X fail?", (type, data) => {
+      events.push({ type, ...data })
+      return true
+    })
+    await KiloRun.btw(sdk, "ses_btw", "print this", () => false)
+
+    expect(calls).toEqual(
+      ["why does X fail?", "print this"].map((text) => ({
+        path: "/prefix/session/ses_btw/command",
+        directory: encodeURIComponent("/btw owner"),
+        body: { command: "btw", arguments: text },
+      })),
+    )
+    expect(events).toEqual([{ type: "text", part }])
+    expect(printed).toEqual(["BTW started\n"])
+  } finally {
+    process.stdout.write = write
+  }
+})
+
+test("headless btw command failures set a nonzero exit code", async () => {
+  const code = process.exitCode
+  const events: string[] = []
+  const sdk = client(async () => Response.json({ message: "BTW unavailable" }, { status: 400 }))
+
+  try {
+    await KiloRun.btw(sdk, "ses_btw", "question", (type) => {
+      events.push(type)
+      return true
+    })
+    expect(events).toEqual(["error"])
+    expect(process.exitCode).toBe(1)
+  } finally {
+    process.exitCode = code ?? 0
+  }
+})
+
 test.each([
   () => new Response("<html>old server</html>", { headers: { "content-type": "text/html" } }),
   () => Response.json({ paths: {} }),

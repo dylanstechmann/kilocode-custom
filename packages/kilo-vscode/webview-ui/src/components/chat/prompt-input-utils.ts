@@ -388,3 +388,15 @@ export function isPathMention(text: string): boolean {
 export function memoryRest(cmd: ParsedMemoryCommand): string {
   return "rest" in cmd ? (cmd.rest ?? "") : ""
 }
+
+/**
+ * The trimmed question of a `/btw` side question, or `undefined` when the draft
+ * is not a `/btw` submission. Requires whitespace or end-of-text after `btw`, so
+ * `/btwfoo` is never intercepted. When the slash list has resolved a selected
+ * command, only the command named `btw` may be intercepted.
+ */
+export function parseBtwCommand(draft: string, matched?: { name?: string }): string | undefined {
+  if (!/^\/btw(?=\s|$)/.test(draft)) return undefined
+  if (matched && matched.name !== "btw") return undefined
+  return draft.slice(4).trim()
+}

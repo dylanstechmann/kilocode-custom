@@ -1,0 +1,75 @@
+Create a comprehensive implementation plan using Cline's four-step workflow, then either hand it off for approval (default) or carry it out in the same turn when an implement flag is present.
+
+User input and arguments:
+$ARGUMENTS
+
+## Argument Parsing and Mode Selection (do first, silently)
+- Standalone flag tokens --implement (canonical), --now, --implement-now, or --auto-implement select Implement mode. (Ignore flag words merely mentioned inside quoted prose or code when the user is clearly asking about the flag itself.)
+- Remove those flag tokens from the input to get task_text (trimmed); keep all other words verbatim.
+- Mode:
+  - Plan-only (default): no implement flag. Do NOT create or modify source code, run mutating commands, or implement in this turn. The ONLY file you may write or edit is the plan file below.
+  - Implement: --implement (or alias) present. Write the plan FIRST, then implement every step and verify it in this SAME turn.
+- Plan path (both modes): implementation_plan.md in the workspace root (git worktree root if in a git repository, otherwise current working directory), unless the user explicitly named a different plan path in task_text (then use that exact path everywhere).
+- If task_text is empty after trimming flags, infer the task from current conversation context; if none is identifiable, ask what they want planned and stop.
+
+Thorough investigation is required: understand the existing codebase completely before making recommendations.
+
+## STEP 1: Silent Investigation
+- Write no code or non-plan files. Research quietly without step-by-step narration or progress updates: call read, grep, glob, and read-only bash commands directly without explaining what you are doing, and do NOT announce mode or plan path here. Only speak up during Step 1 to ask an essential blocking question.
+- Check project structure, build/test setup, languages, existing types, classes, functions, imports, dependency manifests, call sites, TODO/FIXME markers, and AGENTS.md.
+- Exclude node_modules, vendor, .venv, venv, dist, build, and .git from searches; keep command output concise; use bash only for read-only commands (git status/diff/log, ls, etc.).
+- For large scopes you may call task with subagent_type "explore" for parallel read-only reconnaissance (never "general" or primary agents). Give explicit questions and synthesis instructions — subagents return only final text reports and cannot ask the user questions — and tell them to stay strictly read-only.
+
+## STEP 2: Discussion and Questions
+- Plan-only (default):
+  - Ask ONLY about ambiguities or competing design choices that materially affect the plan: unclear requirements, multiple equally valid approaches, unconfirmed assumptions about system behavior/constraints, or technical preferences affecting implementation.
+  - If essential questions exist, group them in ONE message via the question tool (concrete options with brief trade-offs) or a single numbered chat list if question is unavailable. Include one line in that message: Mode: plan-only (default) | Plan file: <exact plan path>. Then STOP and wait for answers — do NOT write the plan or proceed to Step 3 until answered. Incorporate answers and go to Step 3 once replied.
+  - If no essential questions remain, go straight to Step 3 without pausing.
+- Implement mode:
+  - Do NOT stop for optional questions. Make safe, well-reasoned default choices, note them briefly in the plan, and continue to Step 3 unless blocked by a missing secret or a destructive/irreversible action needing explicit authorization.
+
+## STEP 3: Create Implementation Plan Document
+- Write the plan to the chosen plan path (default: implementation_plan.md in workspace root) with write, or edit it if refining that same file.
+- Cover the goal, the steps, the risks, and how you will check the result.
+- Use these exact section labels verbatim (square brackets included, this exact order, all eight sections present — write "None" with a one-line reason for any section with no changes):
+
+# Implementation Plan
+
+[Overview]
+Single sentence describing the overall goal, followed by paragraphs outlining scope, context, risks/trade-offs, and high-level approach.
+
+[Types]
+Type system changes: type definitions, interfaces, enums, or data structures with complete specifications.
+
+[Files]
+File modifications: new files (full paths and purpose), existing files to modify (specific changes), files to delete or move, configuration updates.
+
+[Functions]
+Function modifications: new functions (name, signature, file path, purpose), modified functions (name, file path, required changes), removed functions (name, file path, migration strategy).
+
+[Classes]
+Class modifications: new classes (name, file path, key methods, inheritance), modified classes (name, file path, specific modifications), removed classes (name, file path, replacement strategy).
+
+[Dependencies]
+Dependency modifications: new packages, version changes, and integration requirements.
+
+[Testing]
+Testing approach: test file requirements, existing test modifications, exact test/typecheck/lint/build commands to run, and validation strategies.
+
+[Implementation Order]
+Numbered steps showing the logical order of changes to minimize conflicts and ensure successful integration.
+
+## STEP 4: Hand Off for Implementation (or Carry Out in Implement Mode)
+- Plan-only (default):
+  - Re-read the saved plan file to verify all eight sections are specific and consistent.
+  - Reply with a concise plan summary, state Mode: plan-only (default) and the exact plan path on their own line (for example `Mode: plan-only (default) — Plan file: implementation_plan.md`), cite the saved plan path as an inline code span so it can be opened, and ask whether to proceed with implementation.
+  - Do NOT edit source files in this turn. Implementation starts only when the user explicitly confirms or runs this command with --implement.
+- Implement mode:
+  - Do NOT pause for plan approval. Cover the goal, the steps, the risks, and how you will check the result. Then implement every step in [Implementation Order] using edit and write (bash for tests/checks and dependency installs only when required and safe).
+  - Do not stop for optional questions. Continue until the work is done or you are blocked by a missing secret or a destructive action. Run every check in [Testing] via bash and fix failures until green.
+  - If reality required a justified deviation, update the plan file with edit while keeping all eight sections.
+  - Report clearly: Mode: implement (--implement), exact plan file path in inline code, files/components changed, exact verification commands and results, and any justified deviations or remaining blockers.
+
+## Quality Standards
+- Use exact file paths, function names, class names, and type signatures. Be comprehensive, concrete, and practical about edge cases, error handling, and migration risks.
+- Another developer must be able to execute the plan without additional investigation.

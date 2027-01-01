@@ -1,0 +1,50 @@
+Reflect on recent successes, constraints, and user corrections in this session to persist reusable behaviors as updated or new rules or skills. Iterate interactively with the user to clarify what behavior to retain as updated or new skills or rules when ambiguous, and follow a strict proposal-first workflow that NEVER modifies configuration, rule, or skill files without explicit user approval.
+
+Optional hint:
+$ARGUMENTS
+
+Use Kilo's customization formats and locations for everything below (not another product's formats):
+
+Kilo rules and instruction files:
+- Project rules: AGENTS.md (preferred) in the repository/worktree root or subdirectories. At session start Kilo checks filenames in priority order AGENTS.md, then CLAUDE.md (unless disabled), then CONTEXT.md: the first filename with any matches from the session directory up to the worktree root has ALL of those ancestor matches loaded together (finding any AGENTS.md suppresses CLAUDE.md/CONTEXT.md from that startup chain). Nested AGENTS.md files below the session root are also attached on demand (once per message) when you read files inside that subdirectory, walking upward toward the session root and taking only the first existing instruction file (AGENTS.md before CLAUDE.md/CONTEXT.md) per directory. Because AGENTS.md beats CLAUDE.md/CONTEXT.md at startup and per directory, update an existing applicable AGENTS.md rather than creating competing CLAUDE.md or duplicate AGENTS.md files.
+- Global rules: only the first existing file loads, in this priority order: $KILO_CONFIG_DIR/AGENTS.md when KILO_CONFIG_DIR is set, then ~/.config/kilo/AGENTS.md, then ~/.claude/CLAUDE.md (when global Claude instructions are not disabled).
+- Format: plain Markdown. Standalone AGENTS.md files are always active for their scope; frontmatter not required.
+
+Kilo skills:
+- A skill is a directory with SKILL.md plus optional references/, scripts/, examples/, and resources/ folders.
+- Locations: project skills go in the worktree-root .kilo/skills/<skill_name>/SKILL.md (not a nested subdirectory .kilo/skills/, which only resolves from a deeper cwd); Kilo also scans .kilo/skill/, .agents/skills/, and .claude/skills/. Global skills live in ~/.config/kilo/skills/<skill_name>/SKILL.md or ~/.agents/skills/<skill_name>/SKILL.md (.agents/skills is shared with other agents; mention cross-tool visibility when proposing).
+- SKILL.md frontmatter must include YAML name (lowercase, hyphenated; the lookup key for the skill tool and /name skill commands) and description (third-person WHAT and WHEN; skills without one are excluded from skill listings, so treat it as required for discovery). Keep SKILL.md concise; put bulky material in relatively linked references/ files (progressive disclosure).
+- When proposing a new skill, check name uniqueness across global (~/.config/kilo/skills, ~/.agents/skills) and project names; duplicates across locations log a warning and overwrite the earlier skill.
+- You can use the skill tool to inspect an existing skill, but read on the exact SKILL.md path is best for line-preserving edits.
+
+Follow these four stages in order:
+
+## Stage 1: Identify What to Learn
+- Review recent user messages and conversation history (recent turns unless the hint names an earlier topic). Prioritize explicit corrections/constraints/overrides/pointers ("no", "instead", "that failed", "don't", reverts, repeated frustration) and non-obvious environment/tooling gotchas, flags, API schemas, or setup sequences that failed then succeeded after debugging.
+- Compare failed attempts to the successful resolution to isolate the pivotal change (the TRUE root cause, not incidental symptoms or unrelated changes).
+- Decide whether the lesson is universal or domain-specific and durable beyond this interaction.
+- If the hint is non-empty, focus on that topic while verifying it is supported by real evidence here.
+- If nothing reusable exists (only trivial one-off typos or session-specific state), explain briefly and STOP; do not create files or proposals just to have output.
+
+## Stage 2: Classify Rules vs Skills
+Classify each lesson into exactly one primary form (or explain why two are warranted):
+- Rule: universal behavioral guardrails, strict constraints, formatting invariants, or conventions that must hold every time ("always run X before editing Y", "never use API Z in module A", "this repo pins version N and tests via command C"). Best in AGENTS.md (project scope by default; global only if truly cross-project).
+- Skill: actionable multi-step tool chains/workflows, complex flag combinations, runbooks, debugging playbooks, or cheatsheets that the agent should pull in for a class of tasks rather than keep in always-on context.
+- Default to the smallest, narrowest scope that fits: prefer project-level over global-level unless the lesson clearly applies to all projects.
+
+## Stage 3: Choose Create vs Update (Inspect First — Read Only)
+- Before proposing anything, inspect existing targets with read, glob, and grep: applicable AGENTS.md files (root and relevant subdirectories, plus ~/.config/kilo/AGENTS.md for global candidates) and existing SKILL.md files via glob for .kilo/skills/**/SKILL.md, .kilo/skill/**/SKILL.md, .agents/skills/**/SKILL.md, and (global candidates) ~/.config/kilo/skills/**/SKILL.md or ~/.agents/skills/**/SKILL.md. The skill tool can inspect installed skills.
+- Strongly prefer UPDATING an existing rule file or skill over creating new when: it is outdated or caused the failure; it lacks the edge case/gotcha discovered; or it diverged from how the repo/tooling actually works now.
+- Create new when the behavior covers an entirely new domain/guardrail not covered by existing rules/skills, or when splitting an oversized file.
+- Respect size budgets: always-on rules are injected into every future prompt, so keep them tight, concrete, non-redundant. Keep any single rule file well below 24,000 bytes (Kilo loads AGENTS.md in full, but Antigravity and other harnesses cap/truncate near 24 KB, and large rule files bloat every prompt; aim for a few crisp bullets per addition). If a skill grows large, condense SKILL.md and move detail into references/.
+
+## Stage 4: Mandatory Proposal Workflow (NO Immediate Edits)
+- Do NOT edit, write, or modify any AGENTS.md, CLAUDE.md, SKILL.md, or skill reference file yet; research and reading are allowed, target modifications are forbidden until approved.
+- Present a clear learning_proposal directly in your response (prefer inline; if a file copy helps or the user asks, use the literal path /tmp/learning_proposal.md — never a relative file in the project root). For each item include:
+  1. Classification: one of "Rule update", "Rule create", "Skill update", or "Skill create", plus scope (project vs global).
+  2. Target path: exact path to edit/create (and for new skills, the SKILL.md path plus any references/ files).
+  3. Rationale: specific evidence from this session, root cause, why rule vs skill, and why update vs create (naming the existing file/skill checked).
+  4. Precise changes: exact diff or replacement/addition block. For rules show exact Markdown to insert/replace; for new/updated skills provide complete SKILL.md content with valid YAML frontmatter (name, description) and exact contents of any references/ files — no placeholders like "... rest unchanged ...".
+- End by asking for explicit approval via question when available (e.g. "Approve all", "Let me pick items", "Revise proposal", "Cancel") or a clear direct question in chat.
+- Before applying edits, verify your permissions allow edit/write on the target paths; under a read-only agent (plan, ask), tell the user to switch to the code agent and stop rather than retrying denied edits.
+- Only after explicit user approval, apply approved items with edit (targeted updates) and write (new files or full replacements), preserving unrelated content. Then report concisely which paths were created/modified and what was left unchanged or rejected.

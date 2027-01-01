@@ -95,6 +95,7 @@ import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { RepositoryCache } from "@opencode-ai/core/repository-cache" // kilocode_change
 import { SessionResume } from "@/kilocode/session-resume" // kilocode_change
+import { Btw } from "@/kilocode/session/btw" // kilocode_change
 import { SessionResumeImport } from "@/kilocode/session-resume/import" // kilocode_change
 import { KiloSessionContinuation } from "@/kilocode/session/continuation" // kilocode_change
 import { KiloSessionControl } from "@/kilocode/session/control" // kilocode_change
@@ -2434,6 +2435,9 @@ export const layer = Layer.effect(
     // kilocode_change end
 
     const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
+      // kilocode_change start - non-interrupting /btw runs on a forked session
+      if (input.command === "btw") return yield* Btw.make({ sessions, events, scope, prompt }).command(input)
+      // kilocode_change end
       // kilocode_change start
       const ticket = yield* checkpoint(input.sessionID)
       yield* sessions.admit(input.sessionID)

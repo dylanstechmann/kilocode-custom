@@ -1074,6 +1074,10 @@ export const RunCommand = effectCmd({
           await KiloRun.goal(client, sessionID, message, emit)
           return
         }
+        if (args.command === "btw") {
+          await KiloRun.btw(client, sessionID, message, emit)
+          return
+        }
         // kilocode_change end
 
         // Validate agent if specified

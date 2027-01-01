@@ -54,6 +54,25 @@ export namespace KiloRun {
     }
   }
 
+  export async function btw(
+    sdk: KiloClient,
+    sessionID: string,
+    text: string,
+    emit: (type: string, data: Record<string, unknown>) => boolean,
+  ) {
+    try {
+      const result = await sdk.session.command({ sessionID, command: "btw", arguments: text }, { throwOnError: true })
+      for (const part of result.data.parts) {
+        if (part.type !== "text") continue
+        if (!emit("text", { part })) process.stdout.write(part.text + "\n")
+      }
+    } catch (err) {
+      const error = FormatError(err) ?? (err instanceof Error ? err.message : FormatUnknownError(err))
+      if (!emit("error", { error })) UI.error(error)
+      process.exitCode = 1
+    }
+  }
+
   export async function runBuiltin(
     sdk: KiloClient,
     sessionID: string,

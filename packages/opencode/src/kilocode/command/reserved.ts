@@ -1,15 +1,15 @@
 // kilocode_change - new file
-// SessionPrompt.command intercepts `/goal` before it looks a command up, so a command
-// registered under that name can never run under that name. Rather than dropping it,
-// expose it as `name:command` -- the same source-suffix convention skills (`:skill`) and
-// MCP prompts (`:mcp`) already use -- so the workflow stays reachable.
+// SessionPrompt.command intercepts `/goal` and `/btw` before it looks a command up, so a
+// command registered under those names can never run under those names. Rather than
+// dropping it, expose it as `name:command` -- the same source-suffix convention skills
+// (`:skill`) and MCP prompts (`:mcp`) already use -- so the workflow stays reachable.
 //
-// `goal` is the only such name. The other built-in session commands (`compact`,
-// `summarize`) are resolved through the registry rather than intercepted, so a command
-// may legitimately use those names. MCP prompts cannot clash either: McpCatalog keys
-// them as `<client>:<prompt>`, which never equals a bare command name.
+// `goal` and `btw` are the only such names. The other built-in session commands
+// (`compact`, `summarize`) are resolved through the registry rather than intercepted, so
+// a command may legitimately use those names. MCP prompts cannot clash either:
+// McpCatalog keys them as `<client>:<prompt>`, which never equals a bare command name.
 export function reserved(name: string) {
-  return name === "goal"
+  return name === "goal" || name === "btw"
 }
 
 export function alias(name: string) {
@@ -30,8 +30,9 @@ type Entry = {
  * nothing to register.
  *
  * Undefined when the entry has no `template`: that is a partial override (it only tweaks
- * fields on an existing command), and there is no existing `goal:command` target to apply
- * it to.
+ * fields on an existing command). `/goal` is dispatched natively, and the seeded
+ * `goal:command` alias is not that native `/goal` dispatch target, so a template-less
+ * partial `command.goal` override is intentionally not applied to it.
  *
  * Undefined when an explicit `name:command` entry already defines its own `template`: that
  * entry owns the alias, so the auto-registered one must not replace it. Checked against the

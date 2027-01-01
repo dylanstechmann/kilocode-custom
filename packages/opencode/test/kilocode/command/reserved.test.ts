@@ -32,8 +32,9 @@ const plugin = testEffect(
 )
 
 describe("reserved command names", () => {
-  test("reserves only the name that is intercepted before command lookup", () => {
+  test("reserves only the names that are intercepted before command lookup", () => {
     expect(Reserved.reserved("goal")).toBe(true)
+    expect(Reserved.reserved("btw")).toBe(true)
     expect(Reserved.reserved("review")).toBe(false)
     // Resolved through the registry rather than intercepted, so they stay available.
     for (const name of ["compact", "summarize"]) expect(Reserved.reserved(name)).toBe(false)
@@ -144,7 +145,12 @@ describe("reserved command names", () => {
         const command = yield* Command.Service
         const list = yield* command.list()
 
-        expect(list.map((item) => item.name)).not.toContain("goal:command")
+        // The ported goal:command is always seeded, so a template-less override has no
+        // alias of its own to hide it behind; Kilo's alias stays untouched.
+        expect(list.map((item) => item.name)).toContain("goal:command")
+        const seeded = yield* command.get("goal:command")
+        expect(seeded).toMatchObject({ source: "command", hints: ["$ARGUMENTS"] })
+        expect(yield* Effect.promise(async () => seeded!.template)).toContain("You are given an explicit objective")
         expect(yield* command.get("goal")).toMatchObject({ source: "command", template: "$ARGUMENTS" })
 
         const warnings = yield* Config.Service.use((svc) => svc.warnings())

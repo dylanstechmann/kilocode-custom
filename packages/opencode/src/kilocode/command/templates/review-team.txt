@@ -1,0 +1,60 @@
+Run a coordinated multi-reviewer code review with parallel read-only subagents, then aggregate and deduplicate findings.
+
+User arguments (scope, mode, and optional reviewer selection):
+$ARGUMENTS
+
+## 1. Determine Mode, Scope, and Reviewer Selection
+- Mode defaults to single. Use iterate mode ONLY when the user explicitly asks to iterate, keep fixing, run until clean, or loop until reviewers stop finding issues. Generic review requests are single mode.
+- Target scope comes from the arguments (PR number, branch comparison, commit range, or paths). If none, review the current uncommitted changes (git status, git diff, git diff --cached) using read-only bash git commands. If there are no local changes, ask what to review and stop.
+- For a PR target, fetch metadata and diff yourself with bash (`gh pr view <n>`, `gh pr diff <n>`) before dispatch: explore reviewers cannot run gh, pipes, redirects, or find. If gh fails or is unavailable, report it and ask for a local diff or branch range.
+- Reviewer selection is binary: full team or broad review of a large change (the default without lane narrowing) launches all 11 reviewers; a narrow request launches only the lanes covering it.
+- Reviewer lanes: rubric files live in reviewers/ of the installed review-team skill (roots: project .kilo/skills, .agents/skills, .claude/skills; global ~/.config/kilo/skills, ~/.agents/skills, ~/.claude/skills; here: /home/vscode/.agents/skills/review-team/reviewers/).
+  - correctness-reviewer.md — logic, control flow, edge cases, regressions, weak tests.
+  - security-abuse-reviewer.md — auth, injection, secrets, trust boundaries, privacy, abuse.
+  - architecture-reviewer.md — boundaries, layering, coupling, ownership, extension points.
+  - code-quality-conventions-reviewer.md — readability, conventions, duplication, idioms.
+  - simplicity-scope-reviewer.md — complexity, blast radius, speculative abstraction, scope creep.
+  - product-ux-accessibility-reviewer.md — product requirement, UI states, copy, keyboard, a11y.
+  - performance-reliability-reviewer.md — hot paths, I/O, concurrency, cancellation, memory, failures.
+  - telemetry-observability-reviewer.md — logs, metrics, traces, events: usefulness, safety, cost.
+  - testing-strategy-reviewer.md — test level, missing coverage, flakiness, behavior assertions.
+  - api-compatibility-reviewer.md — breaking changes, contract drift, migrations, stored data, defaults.
+  - documentation-dx-reviewer.md — docs, examples, error messages, developer workflow.
+
+## 2. Assemble Reviewer Context Up Front (Orchestrator Only; Mandatory)
+- You are the coordinator; reviewers never run tests or mutating commands. Prepare shared context before dispatch:
+  - The user request and PR/issue context (what changed and why).
+  - Repo root path and base/head refs or commit range.
+  - Include the diff when reasonably sized; for large diffs, save it to a readable path under /tmp and include the changed-file list plus exact read-only commands reviewers may run (`git diff <base> -- <paths>`, `git show`, `git status`, `read`, `grep`). Explore reviewers cannot run gh, `find`, pipes, redirects, tests, linters, typechecks, or python scripts.
+  - Pre-fetched test, lint, and typecheck results you ran via bash (exact commands, pass/fail summary, key errors), relevant logs, and screenshots/paths for UI review. If you did not run tests, say so plainly.
+  - Project conventions (AGENTS.md) and test/lint configuration excerpts.
+- Read the selected rubric files with read now so you can paste each one verbatim into its reviewer prompt.
+
+## 3. Launch Reviewers Independently in Parallel
+- Dispatch all selected reviewers in ONE message as parallel foreground task calls with subagent_type "explore". Never use "general": explore is permission-enforced read-only and blocks gh, tests, linters, pipes, redirects, and find, so the fleet cannot mutate the shared worktree. Omit `background` (or leave it false) so all reports return in one deterministic wave; foreground waves keep aggregation deterministic.
+- Do not ask multiple reviewers to solve the same broad task the same way; each reviewer's rubric and lane are its boundary.
+- Every task prompt MUST contain, in this order:
+  1. This exact independence wrapper, verbatim:
+     You are one reviewer in a fleet of independent code review agents. You cannot see the other reviewers. Stay strictly within your assigned role. Return only concrete, actionable findings with file and line references. If you find no issues in your area, say so clearly. Do not provide general commentary, praise, summaries, or duplicate concerns outside your mandate.
+     You may add one short housekeeping sentence after the wrapper: "Work read-only: do not edit or write files, run tests or commands, or spawn subagents."
+  2. The complete, verbatim text of that reviewer's rubric file, pasted in full (not a path-only reference). If a rubric file cannot be found, review that lane using its definition in Section 1 and the four-field output format (Severity, Location, Issue, lane impact, Suggested fix), state plainly that the rubric file was unavailable, and do not invent the rubric's format.
+  3. The shared context from Section 2: request/PR/issue context, repo root, base/head refs, diff or precise changed-file instructions, test/lint results, logs, screenshots.
+  4. This output instruction: Use the output format from your rubric's `## Output Format` section verbatim (Severity, Location, Issue, the rubric's exact fourth field label, such as Failure scenario, Attack or leak scenario, Long-term impact, Maintenance impact, Cost, User impact, Production scenario, Operational impact, Regression risk, Affected consumers, or Developer impact, and Suggested fix), and follow that section's no-issues instruction when you find no concrete issues in your lane. Do not replace the rubric format with a generic template and do not require a `Clean:` sentinel line.
+
+## 4. Aggregate Findings (Both Modes)
+- Merge duplicates for the same defect or location.
+- Drop findings that lack a concrete failure mode, user impact, security risk, compatibility break, or real maintenance cost.
+- Resolve reviewer conflicts using the codebase, tests, and stated requirements as evidence; cite it.
+- Rank remaining findings by severity (Critical, High, Medium, Low) and practical importance. Present findings first, each with file:line, concise issue, role-specific impact, and suggested fix.
+
+## 5. Finish by Mode
+- Single mode (default):
+  - Present the consolidated, severity-ranked review now, findings first with file and line references. Note reviewers run, scope/tests checked, and residual risks or unreviewed areas. Do not edit code in single mode.
+  - Do NOT expose raw reviewer transcripts or paste subagent output unless the user explicitly asks.
+- Iterate mode (only when explicitly requested):
+  - Fix accepted material findings with edit (write only for a genuinely new file), keeping changes minimal and scoped.
+  - Run the project's tests, typechecks, and linters via bash and verify they pass.
+  - Rerun only the reviewers relevant to the changed areas or unresolved findings using fresh parallel task calls (resuming a prior reviewer via task_id is optional for continuity; fresh reviewers avoid anchoring).
+  - Post a brief progress update between iterations: what you are fixing, what checks you run, which reviewers you rerun.
+  - Stop as soon as a re-review round surfaces no material new actionable findings (do not use up all passes unnecessarily), and stop on diminishing returns or remaining items that are non-material tradeoffs or need a human product decision; bound passes (for example 3) so a loop cannot run forever.
+  - Final report lists: fixes applied, verification commands and results, which reviewers were rerun, and remaining findings classified as out of scope, false positives, accepted tradeoffs, or deferred. Do not expose raw reviewer transcripts unless the user asks.

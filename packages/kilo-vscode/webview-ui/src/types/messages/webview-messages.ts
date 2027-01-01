@@ -411,6 +411,12 @@ export interface SendCommandRequest {
   tabSettings?: SessionTabSettings | null
 }
 
+export interface SendBtwMessage {
+  type: "sendBtw"
+  sessionID?: string
+  text: string
+}
+
 export interface RemoveSkillMessage {
   type: "removeSkill"
   location: string
@@ -1919,6 +1925,7 @@ export type WebviewMessage =
   | RequestSkillsMessage
   | RequestCommandsMessage
   | SendCommandRequest
+  | SendBtwMessage
   | RemoveSkillMessage
   | RemoveModeMessage
   | RemoveMcpMessage

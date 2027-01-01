@@ -83,6 +83,7 @@ import {
   isPromptBusy,
   isPathMention,
   memoryRest,
+  parseBtwCommand,
   type SandboxDefaultState,
   type SandboxState,
   undoKey,
@@ -1713,6 +1714,16 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     return { match, entry }
   }
 
+  const sendBtw = (draft: string, matched?: { name?: string }, objective = false) => {
+    if (objective) return false
+    const text = parseBtwCommand(draft, matched)
+    if (text === undefined) return false
+    if (isDisabled() || speech.active() || terminal.pending() || git.pending() || props.blocked?.()) return true
+    vscode.postMessage({ type: "sendBtw", sessionID: session.currentSessionID(), text })
+    clearDraft(draftKey(), draft)
+    return true
+  }
+
   const handleSend = async () => {
     // Collapsed pastes are expanded to their full content before anything reads
     // the draft: sending, attachments, slash detection, and history all see the
@@ -1756,6 +1767,8 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     const parsed = command(objective ? "" : draft)
     const cmdMatch = parsed.match
     const matched = parsed.entry
+
+    if (sendBtw(draft, matched, objective)) return
 
     // Client-side slash command — runs locally without a backend round-trip
     if (matched?.action) {

@@ -1,0 +1,15 @@
+Handle the input below as a side question (/btw) branched from the current conversation. Answer it concisely and accurately without losing track of or derailing the main task you were working on.
+
+Side question input:
+$ARGUMENTS
+
+Rules:
+1. If the side question input above is empty after trimming whitespace, do NOT investigate, read files, or run any tools. Reply briefly with a short usage hint in plain text (Usage: /btw <question>) and note that the user can ask their side question directly. Then stop.
+2. For a non-empty question:
+   - Default to read-only exploration: freely inspect files with read, search with grep and glob, read external pages with webfetch or websearch, and run read-only lookup commands with bash to ground your answer in real evidence.
+   - Strictly read-only: do NOT edit or write files, mutate state, spawn subagents via task, or schedule background processes or wakeups. If the user asks for a change in a side question, explain they should make that request in the main task thread (or switch back to the code agent) so it is applied deliberately.
+   - When tools are unavailable or unnecessary to answer, answer directly in a single response using only existing conversation context — do not promise to go look things up.
+   - Keep the answer focused and self-contained. Cite file paths/lines or URLs you actually checked for factual claims.
+3. Protect continuity of the main task:
+   - Treat this strictly as an aside branching off the current context (including any follow-up side messages in this turn). Do not abandon, reset, or silently modify uncommitted work from the main task.
+   - After answering, end with one short line reminding the user where the main task left off (based on the conversation immediately before this side question, if there is an active main task) and that you are ready to resume it when they say so.

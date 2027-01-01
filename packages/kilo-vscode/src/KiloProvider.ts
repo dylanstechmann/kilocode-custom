@@ -1653,6 +1653,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           )
           break
         }
+        case "sendBtw": {
+          await this.handleSendBtw(message.sessionID, message.text)
+          break
+        }
         case "abort":
           this.cancelRetry(message.sessionID ?? "")
           await this.handleAbort(message.sessionID, message.scope)
@@ -6129,6 +6133,114 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
         review,
         browserFeedback,
       })
+    }
+  }
+
+  private async handleSendBtw(sessionID: string | undefined, text: string): Promise<void> {
+    const question = text.trim()
+    if (!question) {
+      await this.listBtwSessions(sessionID)
+      return
+    }
+    const client = this.client
+    if (!client) {
+      void vscode.window.showErrorMessage("Not connected to CLI backend")
+      return
+    }
+    const sourceID = sessionID || this.currentSession?.id
+    if (!sourceID) {
+      void vscode.window.showErrorMessage("No active session available for /btw")
+      return
+    }
+    let fork: { id: string } | undefined
+    let target: string | undefined
+    try {
+      const resolved = await this.resolveSession(sourceID)
+      if (!resolved) {
+        void vscode.window.showErrorMessage("No active session available for /btw")
+        return
+      }
+      const { sid, dir } = resolved
+      target = dir
+      const forked = (await client.session.fork({ sessionID: sid, directory: dir }, { throwOnError: true })).data
+      if (!forked) throw new Error("No session returned from fork")
+      fork = forked
+
+      const metadata = { ...((forked.metadata ?? {}) as Record<string, unknown>) }
+      delete metadata["kilo.goal"]
+      metadata["kilo.btw"] = true
+
+      const summary = Array.from(question.replace(/\s+/g, " ").trim()).slice(0, 60).join("")
+      const title = `BTW: ${summary}`
+      await client.session.update({ sessionID: forked.id, directory: dir, title, metadata }, { throwOnError: true })
+
+      await vscode.commands.executeCommand("kilo-code.new.openSubAgentViewer", forked.id, title, dir)
+
+      const sidePrompt = [
+        "You are answering a side question (/btw) branched from the main conversation. Answer concisely and accurately, grounded in the forked context and read-only evidence.",
+        "You are in read-only ask mode: use read, grep, glob, read-only bash, webfetch, or websearch if needed to verify facts, and cite exact file paths/lines or URLs you actually checked. Do not modify files, mutate state, or attempt to spawn subagents.",
+        "",
+        "Side question:",
+        question,
+      ].join("\n")
+
+      await client.session.promptAsync(
+        {
+          sessionID: forked.id,
+          directory: dir,
+          agent: "ask",
+          parts: [{ type: "text", text: sidePrompt }],
+        },
+        { throwOnError: true },
+      )
+    } catch (error) {
+      console.error("[Kilo New] KiloProvider: Failed to start /btw:", error)
+      if (fork && target) {
+        try {
+          await client.session.delete({ sessionID: fork.id, directory: target }, { throwOnError: true })
+        } catch (cleanup) {
+          console.error("[Kilo New] KiloProvider: Failed to clean up /btw fork:", cleanup)
+        }
+      }
+      void vscode.window.showErrorMessage(getErrorMessage(error) || "Failed to start /btw side question")
+    }
+  }
+
+  private async listBtwSessions(sessionID: string | undefined): Promise<void> {
+    const client = this.client
+    if (!client) {
+      void vscode.window.showErrorMessage("Not connected to CLI backend")
+      return
+    }
+    try {
+      const directory = this.getWorkspaceDirectory(sessionID ?? this.currentSession?.id)
+      const result = await client.session.list({ directory }, { throwOnError: true })
+      const sessions = (result.data ?? [])
+        .filter((item) => item.metadata?.["kilo.btw"] === true)
+        .sort((a, b) => b.time.updated - a.time.updated)
+      if (sessions.length === 0) {
+        void vscode.window.showInformationMessage("No /btw side questions yet.")
+        return
+      }
+      const picked = await vscode.window.showQuickPick(
+        sessions.map((item) => ({
+          label: item.title || "BTW",
+          description: new Date(item.time.updated).toLocaleString(),
+          detail: item.id,
+          session: item,
+        })),
+        { placeHolder: "Open a recent /btw side question" },
+      )
+      if (!picked) return
+      await vscode.commands.executeCommand(
+        "kilo-code.new.openSubAgentViewer",
+        picked.session.id,
+        picked.session.title,
+        picked.session.directory || this.getWorkspaceDirectory(picked.session.id),
+      )
+    } catch (error) {
+      console.error("[Kilo New] KiloProvider: Failed to list /btw side questions:", error)
+      void vscode.window.showErrorMessage(getErrorMessage(error) || "Failed to list /btw side questions")
     }
   }
 

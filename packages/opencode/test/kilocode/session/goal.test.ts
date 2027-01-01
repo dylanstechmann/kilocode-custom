@@ -2038,9 +2038,11 @@ for (const override of [
       expect(goals.at(0)?.template).toBe("$ARGUMENTS")
       expect(yield* commands.get("goal")).toMatchObject({ source: "command", template: "$ARGUMENTS" })
 
-      // A template-less override has nothing to alias; a full template is reachable as
-      // goal:command instead of being dropped.
-      expect(list.map((item) => item.name).includes("goal:command")).toBe(aliased)
+      // The ported goal:command is always seeded. A template-less override has nothing to
+      // alias, so the seeded workflow stays reachable; a full template is reachable there
+      // instead of being dropped.
+      expect(list.map((item) => item.name)).toContain("goal:command")
+      if (!aliased) expect(yield* commands.get("goal:command")).toMatchObject({ source: "command", agent: "code" })
 
       // Dispatch still reaches Kilo's own goal, on the dispatched model, and never
       // renders the override's template.

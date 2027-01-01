@@ -19,6 +19,7 @@ import { MessageID, PartID, SessionID } from "@/session/schema"
 import { Suggestion } from "@/kilocode/suggestion"
 import { KiloSessionControl } from "../control"
 import { GoalState } from "./state"
+import { Notice } from "../notice"
 import { GoalLink } from "./link"
 import { GoalPolicy } from "./policy"
 import { GoalInstructions } from "./instructions"
@@ -686,30 +687,15 @@ export namespace Goal {
             if (!valid()) return yield* Effect.interrupt
             const { model, agent } = runTarget(session, user)
             const ctx = yield* InstanceState.context
-            const now = Date.now()
-            const info: SessionV1.Assistant = {
-              id: MessageID.ascending(),
+            const info = Notice.assistant({
               sessionID: id,
               parentID: user?.id ?? input.messageID ?? MessageID.ascending(),
-              role: "assistant",
-              mode: agent,
               agent,
-              providerID: model.providerID,
-              modelID: model.modelID,
-              variant: model.variant,
+              model,
               path: { cwd: ctx.directory, root: ctx.worktree },
-              cost: 0,
-              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-              time: { created: now, completed: now },
-              finish: "stop",
-            }
-            const part: SessionV1.TextPart = {
-              id: PartID.ascending(),
-              messageID: info.id,
-              sessionID: id,
-              type: "text",
-              text: notice,
-            }
+              time: Date.now(),
+            })
+            const part = Notice.text({ sessionID: id, messageID: info.id, text: notice })
             if (starting) {
               if (!valid()) return yield* Effect.interrupt
               yield* sessions.updateMessage(info)

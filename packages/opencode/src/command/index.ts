@@ -13,6 +13,7 @@ import * as Reserved from "@/kilocode/command/reserved" // kilocode_change
 import PROMPT_INITIALIZE from "./template/initialize.txt"
 import { LegacyEvent } from "@opencode-ai/schema/legacy-event"
 import { SessionResume } from "@/kilocode/session-resume" // kilocode_change
+import { portCommands } from "@/kilocode/command/port-commands" // kilocode_change
 
 type State = {
   commands: Record<string, Info>
@@ -126,6 +127,20 @@ const layer = Layer.effect(
       }
       commands["resume-claude"] = SessionResume.resumeClaude
       commands["resume-codex"] = SessionResume.resumeCodex
+      // kilocode_change end
+
+      // kilocode_change start - ported slash commands
+      for (const item of portCommands()) {
+        commands[item.name] = {
+          name: item.name,
+          description: item.description,
+          agent: item.agent,
+          source: "command",
+          template: item.template,
+          subtask: item.subtask,
+          hints: hints(item.template),
+        }
+      }
       // kilocode_change end
 
       // kilocode_change start - defer partial overrides until all command sources are registered

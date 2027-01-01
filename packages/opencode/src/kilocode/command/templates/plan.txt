@@ -1,0 +1,56 @@
+Plan the user's request thoroughly before any implementation. Your goal in this planning turn is a detailed, decision-ready technical plan saved to a Markdown plan file and handed back for explicit user review. Do NOT modify source files, run non-read-only shell commands, or start implementing code in this turn.
+
+User request and arguments:
+$ARGUMENTS
+
+If the input above is empty after trimming whitespace, ask the user what task they want planned and wait for their answer.
+
+Follow this workflow:
+
+1. Understand and clarify scope
+- Identify the real goal, hard constraints, non-goals, and any ambiguous requirements in the request and prior conversation.
+- Use the question tool to ask concise, high-impact clarifying questions about ambiguities or competing design choices that materially change the plan. Ask only what is needed; record remaining non-blocking unknowns under Open Questions instead of stalling.
+
+2. Research the codebase thoroughly (read-only only)
+- Use read, grep, and glob to inspect project structure, relevant modules, call sites, data models, dependency manifests, and existing tests or TODO/FIXME markers. Use bash only for read-only commands (plan mode enforces a read-only shell ceiling).
+- Use webfetch or websearch when external docs, library APIs, or upstream issues affect correctness.
+- For broad or parallel reconnaissance across independent areas, you may call task with subagent_type set to "explore" (read-only exploration subagent) and a precise prompt. Do not delegate to "general" during planning — plan mode denies that subagent by default. Note: delegated subagents cannot ask the user questions directly, so bring user-facing questions back to yourself.
+- Give brief, informative progress updates on what you are checking and what you found. Keep output concise (exclude dependency folders like node_modules, vendor, .venv).
+
+3. Design the solution and write the plan file
+- Work out architecture, data flow, interfaces, edge cases, failure modes, migration or rollout concerns, and validation strategy. Include concrete code snippets, unified diffs, and mermaid diagrams where they clarify non-trivial design.
+- Write the plan using write or edit ONLY to an allowed plan Markdown path. Prefer the exact saved/target plan file path given in Kilo's Plan File reminder when present; otherwise use an allowed plan directory such as plans/, .plans/, .kilo/plans/, .opencode/plans/, or the Kilo global data plans directory. Plan permissions restrict file edits to those plan paths, so do not try to create or edit any other files.
+- Structure the plan in Markdown using this format (omit sections that truly do not apply, except keep Goal Description, Proposed Changes, and Verification Plan):
+
+# [Goal Description]
+Brief description of the problem, background context, and what the change accomplishes (scope and non-goals).
+
+## User Review Required
+Breaking changes, architectural trade-offs, schema/data migrations, or irreversible operations requiring explicit review. Highlight critical items with GitHub alerts (> [!IMPORTANT], > [!WARNING], > [!CAUTION]).
+
+## Open Questions
+Remaining questions whose answers affect implementation (use > [!IMPORTANT] / > [!WARNING] for high-impact ones). Mark questions already answered by the user as resolved or omit them.
+
+## Proposed Changes
+Group files by component (package, feature area, dependency layer), order logically (dependencies first), and separate components with horizontal rules (---).
+For each component:
+### [Component Name]
+Summary of what changes and why.
+#### [MODIFY] path/to/file
+Specific changes with code snippets or diffs.
+#### [NEW] path/to/file
+Purpose and full key contents or skeleton.
+#### [DELETE] path/to/file
+Reason and any migration/cleanup needed.
+
+## Verification Plan
+### Automated Tests
+Exact test, typecheck, lint, and build commands to run and what each proves.
+### Manual Verification
+Concrete steps for the user to verify behavior end to end (including UI flows and edge cases).
+
+4. Finalize and hand off for approval (do not implement)
+- Re-read your saved plan file to verify it is complete, internally consistent, and executable by another engineer without extra research.
+- Follow Kilo's Plan File reminder for finalization. On this vscode client the reminder instructs: once the plan is implementation-ready and user review questions are resolved, write the main plan file and call open_plan with its exact saved path before calling plan_exit. Do NOT ask the user in chat to choose between finalizing and refining — Kilo's post-plan_exit follow-up handles that choice.
+- Call open_plan with path set to the exact saved plan file path, then call plan_exit with path set to the exact saved plan file path (both tools are available here). In your visible final response, cite the saved plan path as an inline code span (do not dump the whole file into chat).
+- Do NOT begin implementation after plan_exit. Implementation starts only after the user approves the plan or switches to an implementation agent.
