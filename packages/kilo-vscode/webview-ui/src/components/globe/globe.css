@@ -515,3 +515,369 @@ body.vscode-high-contrast-light .globe-btn-danger {
     min-height: 44px;
   }
 }
+
+/* Wave 3: append-only fleet bar, badges, tooltips and touch target sizing. */
+.globe-fleet-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border-base, var(--vscode-panel-border));
+  border-radius: 8px;
+  background: var(--surface-base, var(--vscode-sideBar-background));
+}
+
+.globe-fleet-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  min-width: 0;
+}
+
+.globe-fleet-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.globe-fleet-caret {
+  font-size: var(--kilo-font-size-12);
+  line-height: 1;
+}
+
+.globe-fleet-header-meta {
+  font-size: var(--kilo-font-size-11);
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.globe-fleet-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  min-width: 0;
+  max-width: 100%;
+  border-top: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+}
+
+.globe-fleet-body[hidden] {
+  display: none !important;
+}
+
+.globe-fleet-totals {
+  font-size: var(--kilo-font-size-11);
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.globe-fleet-priority {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+}
+
+.globe-fleet-priority [data-component="input"],
+.globe-fleet-priority [data-slot="input-wrapper"],
+.globe-fleet-priority input {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.globe-fleet-priority-reset {
+  display: flex;
+  min-width: 0;
+}
+
+.globe-fleet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.globe-fleet-actions > [data-component="tooltip-trigger"],
+.globe-card-actions > [data-component="tooltip-trigger"] {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.globe-card-actions button,
+.globe-fleet-bar button,
+.globe-banner button {
+  height: auto !important;
+  min-height: 28px !important;
+  min-width: 28px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.globe-card-actions button,
+.globe-fleet-bar button {
+  min-width: 28px !important;
+}
+
+.globe-fleet-maint {
+  font-size: var(--kilo-font-size-12);
+  color: var(--text-base, var(--vscode-foreground));
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.globe-fleet-job {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+  border-radius: 6px;
+  background: var(--background-base, var(--vscode-editor-background));
+}
+
+.globe-fleet-job-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.globe-fleet-job-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--kilo-font-size-12);
+}
+
+.globe-fleet-counts {
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+}
+
+.globe-fleet-job-lines {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+  font-size: var(--kilo-font-size-11);
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+}
+
+.globe-fleet-line {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.globe-fleet-profile {
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.globe-fleet-pill,
+.globe-reclaimable-pill,
+.globe-activity-pill,
+.globe-external-pill {
+  display: inline-block;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: var(--kilo-font-size-11);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.globe-fleet-pill,
+.globe-activity-pill {
+  background: color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 40%, transparent);
+  color: var(--text-base, var(--vscode-foreground));
+}
+
+.globe-fleet-pill--root {
+  background: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 16%, transparent);
+  border-color: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 45%, transparent);
+}
+
+.globe-fleet-pill--reclaim,
+.globe-reclaimable-pill {
+  background: color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 14%, transparent);
+  border-color: color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 40%, transparent);
+  color: var(--text-base, var(--vscode-foreground));
+}
+
+.globe-fleet-pill--error {
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 14%, transparent);
+  border-color: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 45%, transparent);
+  color: var(--text-base, var(--vscode-foreground));
+}
+
+.globe-external-pill {
+  background: var(
+    --vscode-inputValidation-warningBackground,
+    color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 14%, transparent)
+  );
+  border: 1px solid
+    var(
+      --vscode-inputValidation-warningBorder,
+      color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 45%, transparent)
+    );
+  color: var(--text-base, var(--vscode-foreground));
+}
+
+.globe-card-path {
+  font-size: var(--kilo-font-size-11);
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+  font-family: var(--vscode-editor-font-family, monospace);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.globe-meta > span,
+.globe-profile-text {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.globe-status-detail,
+.globe-banner > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.globe-external-note {
+  font-size: var(--kilo-font-size-11);
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.globe-folder-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.globe-fleet-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--kilo-font-size-11);
+}
+
+.globe-fleet-error-line {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  color: var(--text-base, var(--vscode-foreground));
+}
+
+.globe-fleet-hint {
+  color: var(--text-weak-base, var(--vscode-descriptionForeground));
+}
+
+.globe-fleet-finished {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--kilo-font-size-12);
+}
+
+.globe-fleet-finished--success {
+  background: color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 35%, transparent);
+}
+
+.globe-fleet-finished--warning {
+  background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #8a5300) 40%, transparent);
+}
+
+.globe-fleet-finished--muted {
+  background: var(--surface-raised-base, var(--vscode-badge-background));
+  border: 1px solid var(--border-weak-base, var(--vscode-panel-border));
+}
+
+.globe-fleet-finished-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-base, var(--vscode-foreground));
+}
+
+@media (pointer: coarse) {
+  .globe-card-actions button,
+  .globe-fleet-bar button,
+  .globe-banner button {
+    min-height: 44px !important;
+    min-width: 44px !important;
+  }
+}
+
+/* Wave 3 follow-up polish: compact horizontal status row, chip row, and full-bleed external note. */
+.globe-card-status {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  margin-left: 0;
+}
+
+.globe-status-detail {
+  flex: 0 1 auto;
+  text-align: left;
+}
+
+.globe-fleet-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.globe-external-note {
+  flex: 1 1 100%;
+}

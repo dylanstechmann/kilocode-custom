@@ -223,7 +223,9 @@ import type { KiloProviderOptions } from "./kilo-provider/options"
 import { watchRestore } from "./kilo-provider/prompt-focus"
 import type { ProjectRef, SessionRef, WorktreeRef } from "./agent-manager/project/route"
 import { indexingConsentStore, registeredProjects } from "./indexing-consent"
-import { readVectorDbCache, writeVectorDbCache } from "./kilo-provider/vector-db-cache"
+import { readVectorDbCache, writeVectorDbCache, computeVectorDbTotals } from "./kilo-provider/vector-db-cache"
+import { buildFleetRequestBody, scheduleVectorDbRefresh } from "./kilo-provider/vector-db-fleet"
+import type { FleetJobSnapshot, MaintenanceQueueSnapshot } from "../webview-ui/src/types/messages/extension-messages"
 import { fetchKiloEmbeddingModelCatalog } from "@kilocode/kilo-gateway"
 import { fetchImageModels } from "./image-generation/models"
 import { fetchSpeechToTextModels } from "./speech-to-text/catalog"
@@ -724,6 +726,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
   private vectorDbPollInFlight: Promise<void> | null = null
   private vectorDbCacheSeeded = false
   private vectorDbHasFresh = false
+  private vectorDbRefreshTimers = new Set<ReturnType<typeof setTimeout>>()
   private lastVectorDbMeta: { workspacePath: string; lancedbDirectory: string } = {
     workspacePath: "",
     lancedbDirectory: "",
@@ -1141,6 +1144,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     this.vectorDbPollInFlight = null
     this.vectorDbCacheSeeded = false
     this.vectorDbHasFresh = false
+    this.clearVectorDbRefreshTimers()
     this.view = webviewView
     this.panel = undefined
     this.webview = webviewView.webview
@@ -1180,6 +1184,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     this.vectorDbPollInFlight = null
     this.vectorDbCacheSeeded = false
     this.vectorDbHasFresh = false
+    this.clearVectorDbRefreshTimers()
     this.panel = panel
     this.view = undefined
     this.webview = panel.webview
@@ -3413,6 +3418,9 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       case "vectorDatabaseAction":
         await this.handleVectorDatabaseAction(String(message.id ?? ""), String(message.action ?? ""))
         return true
+      case "vectorDatabaseFleet":
+        await this.handleVectorDatabaseFleet(message)
+        return true
       case "mergeVectorDatabases":
         await this.handleMergeVectorDatabases(
           String(message.name ?? ""),
@@ -3451,27 +3459,49 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
 
   private postVectorDatabaseMutationResult(
     root: string,
-    result: { ok: boolean; message: string; databases?: unknown[] },
+    result: {
+      ok: boolean
+      message: string
+      databases?: unknown[]
+      workspacePath?: unknown
+      lancedbDirectory?: unknown
+      fleet?: unknown
+      activeMaintenanceCount?: unknown
+      maintenance?: unknown
+      job?: unknown
+    },
   ): boolean {
     if (!Array.isArray(result.databases)) return false
-    const totalDiskBytes = result.databases.reduce<number>((sum, item) => {
-      const rec = item as { kind?: unknown; diskBytes?: unknown }
-      if (rec?.kind === "virtual") return sum
-      return sum + (typeof rec?.diskBytes === "number" && Number.isFinite(rec.diskBytes) ? rec.diskBytes : 0)
-    }, 0)
+    const totals = computeVectorDbTotals(result.databases)
+    const lancedbDirectory =
+      typeof result.lancedbDirectory === "string" && result.lancedbDirectory
+        ? result.lancedbDirectory
+        : this.lastVectorDbMeta.lancedbDirectory
+    const workspacePath =
+      typeof result.workspacePath === "string" && result.workspacePath
+        ? result.workspacePath
+        : this.lastVectorDbMeta.workspacePath || root
+    this.lastVectorDbMeta = { workspacePath, lancedbDirectory }
     this.vectorDbRequestSeq += 1
     this.vectorDbHasFresh = true
+    const text = result.message || (result.ok ? "Vector database action completed." : "Vector database action failed.")
     this.postMessage({
       type: "vectorDatabasesLoaded",
-      workspacePath: this.lastVectorDbMeta.workspacePath || root,
-      lancedbDirectory: this.lastVectorDbMeta.lancedbDirectory,
-      totalDiskBytes,
+      workspacePath,
+      lancedbDirectory,
+      ...totals,
       databases: result.databases,
-      ...(result.ok ? { message: result.message } : { error: result.message }),
+      ...(Array.isArray(result.fleet) ? { fleet: result.fleet } : {}),
+      ...(typeof result.activeMaintenanceCount === "number" && Number.isFinite(result.activeMaintenanceCount)
+        ? { activeMaintenanceCount: result.activeMaintenanceCount }
+        : {}),
+      ...(result.maintenance && typeof result.maintenance === "object" ? { maintenance: result.maintenance } : {}),
+      ...(result.job && typeof result.job === "object" ? { job: result.job } : {}),
+      ...(result.ok ? { message: text } : { error: text }),
     })
     if (result.ok && this.extensionContext) {
       void writeVectorDbCache(this.extensionContext.globalState, root, {
-        lancedbDirectory: this.lastVectorDbMeta.lancedbDirectory,
+        lancedbDirectory,
         databases: result.databases,
       })
     }
@@ -3507,6 +3537,9 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           this.postMessage({
             type: "vectorDatabasesLoaded",
             ...cached,
+            fleet: [],
+            activeMaintenanceCount: 0,
+            maintenance: { queued: 0, running: 0, items: [] },
             cached: true,
           })
         }
@@ -3535,7 +3568,14 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           workspacePath: string
           lancedbDirectory: string
           totalDiskBytes: number
+          workspaceDiskBytes?: number
+          snapshotDiskBytes?: number
+          externalDiskBytes?: number
+          reclaimableBytes?: number
           databases: unknown[]
+          fleet?: FleetJobSnapshot[]
+          activeMaintenanceCount?: number
+          maintenance?: MaintenanceQueueSnapshot
         }
         if (seq !== this.vectorDbRequestSeq) return
         this.vectorDbHasFresh = true
@@ -3543,12 +3583,18 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           workspacePath: data.workspacePath || target.root,
           lancedbDirectory: data.lancedbDirectory || "",
         }
+        const totals = computeVectorDbTotals(data.databases)
         this.postMessage({
           type: "vectorDatabasesLoaded",
-          workspacePath: data.workspacePath,
-          lancedbDirectory: data.lancedbDirectory,
-          totalDiskBytes: data.totalDiskBytes,
+          workspacePath: data.workspacePath || target.root,
+          lancedbDirectory: data.lancedbDirectory || "",
+          ...totals,
           databases: data.databases,
+          ...(Array.isArray(data.fleet) ? { fleet: data.fleet } : {}),
+          ...(typeof data.activeMaintenanceCount === "number" && Number.isFinite(data.activeMaintenanceCount)
+            ? { activeMaintenanceCount: data.activeMaintenanceCount }
+            : {}),
+          ...(data.maintenance && typeof data.maintenance === "object" ? { maintenance: data.maintenance } : {}),
           ...(notice?.message ? { message: notice.message } : {}),
           ...(notice?.error ? { error: notice.error } : {}),
         })
@@ -3686,6 +3732,59 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
     } catch (error) {
       await this.handleRequestVectorDatabases({ error: getErrorMessage(error) || "Failed to merge vector databases" })
     }
+  }
+
+  private async handleVectorDatabaseFleet(message: Record<string, unknown>): Promise<void> {
+    const target = await this.resolveVectorDbRoot()
+    if (!target) {
+      this.postVectorDatabaseNotConnected("Server is not connected yet.")
+      return
+    }
+    this.vectorDbRequestSeq += 1
+    const body = buildFleetRequestBody(message)
+    if (!body) {
+      await this.handleRequestVectorDatabases({ error: "Unsupported vector database fleet action." })
+      return
+    }
+    try {
+      const res = await fetch(`${target.baseUrl}/indexing/databases/fleet`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${target.auth}`,
+          "x-kilo-directory": encodeURIComponent(target.root),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!res.ok) throw new Error(await this.parseIndexingHttpError(res, "Fleet database action failed"))
+      const result = (await res.json()) as {
+        ok: boolean
+        message: string
+        databases?: unknown[]
+        workspacePath?: unknown
+        lancedbDirectory?: unknown
+        fleet?: unknown
+        activeMaintenanceCount?: unknown
+        maintenance?: unknown
+        job?: unknown
+      }
+      if (!this.postVectorDatabaseMutationResult(target.root, result)) {
+        await this.handleRequestVectorDatabases(
+          result.ok
+            ? { message: result.message || "Fleet database action completed." }
+            : { error: result.message || "Fleet database action failed." },
+        )
+      }
+      scheduleVectorDbRefresh(this.vectorDbRefreshTimers, () => this.handleRequestVectorDatabases())
+    } catch (error) {
+      await this.handleRequestVectorDatabases({ error: getErrorMessage(error) || "Fleet database action failed" })
+    }
+  }
+
+  private clearVectorDbRefreshTimers(): void {
+    for (const timer of this.vectorDbRefreshTimers) clearTimeout(timer)
+    this.vectorDbRefreshTimers.clear()
   }
 
   private hasDefaultIndexingIncludePaths(): boolean {
@@ -8222,6 +8321,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       clearTimeout(this.defaultIndexingRefreshTimer)
       this.defaultIndexingRefreshTimer = undefined
     }
+    this.clearVectorDbRefreshTimers()
     this.latch?.dispose()
     this.latch = undefined
     this.catalogRetry.dispose()

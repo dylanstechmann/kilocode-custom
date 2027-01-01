@@ -4,7 +4,7 @@ import type { IndexingProvider, IndexingStatus } from "../../webview-ui/src/type
 
 export const VECTOR_DB_CACHE_KEY = "kilo.globe.vectorDatabases.v1"
 
-const VERSION = 1
+const VERSION = 2
 const MAX_ROOTS = 16
 const MAX_DBS = 512
 const MAX_PATHS = 128
@@ -33,6 +33,10 @@ interface CachedListing {
   workspacePath: string
   lancedbDirectory: string
   totalDiskBytes: number
+  workspaceDiskBytes: number
+  snapshotDiskBytes: number
+  externalDiskBytes: number
+  reclaimableBytes: number
   databases: VectorDatabaseEntry[]
 }
 
@@ -61,7 +65,36 @@ function bytes(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null
 }
 
-function statusFor(complete: boolean, chunkCount: number, fileCount: number): IndexingStatus {
+function versionOk(value: unknown): boolean {
+  return value === 1 || value === VERSION
+}
+
+export function computeVectorDbTotals(databases: readonly unknown[]) {
+  const byKey = new Map<string, Record<string, unknown>>()
+  for (let i = 0; i < databases.length; i++) {
+    const r = rec(databases[i])
+    if (!r || r.kind === "virtual") continue
+    const dbPath = text(r.dbPath, 4096)
+    const key = dbPath ? path.resolve(dbPath) : typeof r.id === "string" ? r.id : `row:${i}`
+    if (!byKey.has(key)) byKey.set(key, r)
+  }
+  let totalDiskBytes = 0
+  let workspaceDiskBytes = 0
+  let snapshotDiskBytes = 0
+  let externalDiskBytes = 0
+  let reclaimableBytes = 0
+  for (const d of byKey.values()) {
+    const size = bytes(d.diskBytes) ?? 0
+    totalDiskBytes += size
+    if (d.inWorkspace === false) externalDiskBytes += size
+    else if (d.kind === "physical") snapshotDiskBytes += size
+    else workspaceDiskBytes += size
+    if (d.kind === "unit" && d.inWorkspace !== false) reclaimableBytes += bytes(d.reclaimableBytes) ?? 0
+  }
+  return { totalDiskBytes, workspaceDiskBytes, snapshotDiskBytes, externalDiskBytes, reclaimableBytes }
+}
+
+function statusFor(complete: boolean, chunkCount: number, fileCount: number, incompleteFiles?: number): IndexingStatus {
   if (complete) {
     return {
       state: "Complete",
@@ -72,9 +105,13 @@ function statusFor(complete: boolean, chunkCount: number, fileCount: number): In
     }
   }
   if (chunkCount > 0) {
+    const failed = incompleteFiles && incompleteFiles > 0 ? incompleteFiles : 0
     return {
       state: "Standby",
-      message: `Partial index (${chunkCount.toLocaleString()} chunks, resumable)`,
+      message:
+        failed > 0
+          ? `Partial index (${chunkCount.toLocaleString()} chunks, ${failed.toLocaleString()} failed to embed, resumable)`
+          : `Partial index (${chunkCount.toLocaleString()} chunks, resumable)`,
       processedFiles: fileCount,
       totalFiles: fileCount,
       percent: 0,
@@ -139,43 +176,93 @@ function base(r: Record<string, unknown>) {
   }
 }
 
-function optional(
-  source: Record<string, unknown>,
-): Pick<VectorDatabaseEntry, "watcherMode" | "dbName" | "dbPath" | "cachePath" | "sourceIds"> {
+type OptionalFields = Pick<
+  VectorDatabaseEntry,
+  | "watcherMode"
+  | "dbName"
+  | "dbPath"
+  | "cachePath"
+  | "sourceIds"
+  | "constituentIds"
+  | "partialReason"
+  | "incompleteFiles"
+  | "lastScanError"
+  | "hashCacheCount"
+  | "reclaimableBytes"
+  | "lastCompactedAt"
+  | "lastReclaimedBytes"
+>
+
+function stringList(value: unknown, maxLen: number): string[] | null {
+  return Array.isArray(value) ? paths(value.slice(0, MAX_PATHS), maxLen) : null
+}
+
+function optionalStrings(source: Record<string, unknown>): OptionalFields {
   const watcherMode = source.watcherMode === "live" || source.watcherMode === "manual" ? source.watcherMode : undefined
   const dbName = text(source.dbName, 1024) ?? undefined
   const dbPath = text(source.dbPath, 4096) ?? undefined
   const cachePath = text(source.cachePath, 4096) ?? undefined
-  const sourceIds = Array.isArray(source.sourceIds) ? paths(source.sourceIds.slice(0, MAX_PATHS), 512) : null
+  const sourceIds = stringList(source.sourceIds, 512)
+  const constituentIds = stringList(source.constituentIds, 512)
   return {
     ...(watcherMode ? { watcherMode } : {}),
     ...(dbName !== undefined ? { dbName } : {}),
     ...(dbPath !== undefined ? { dbPath } : {}),
     ...(cachePath !== undefined ? { cachePath } : {}),
     ...(sourceIds && sourceIds.length > 0 ? { sourceIds } : {}),
+    ...(constituentIds && constituentIds.length > 0 ? { constituentIds } : {}),
   }
 }
 
-function db(value: unknown): VectorDatabaseEntry | null {
+function optionalMetrics(source: Record<string, unknown>): OptionalFields {
+  const partialReason = text(source.partialReason, 300)?.trim() || undefined
+  const lastScanError = text(source.lastScanError, 300)?.trim() || undefined
+  const incompleteFiles = count(source.incompleteFiles) ?? undefined
+  const hashCacheCount = count(source.hashCacheCount) ?? undefined
+  const reclaimableBytes = bytes(source.reclaimableBytes) ?? undefined
+  const lastCompactedAt = bytes(source.lastCompactedAt) ?? undefined
+  const lastReclaimedBytes = bytes(source.lastReclaimedBytes) ?? undefined
+  return {
+    ...(partialReason ? { partialReason } : {}),
+    ...(lastScanError ? { lastScanError } : {}),
+    ...(incompleteFiles !== undefined ? { incompleteFiles } : {}),
+    ...(hashCacheCount !== undefined ? { hashCacheCount } : {}),
+    ...(reclaimableBytes !== undefined ? { reclaimableBytes } : {}),
+    ...(lastCompactedAt !== undefined ? { lastCompactedAt } : {}),
+    ...(lastReclaimedBytes !== undefined ? { lastReclaimedBytes } : {}),
+  }
+}
+
+function db(value: unknown, fallbackUpdatedAt = 0): VectorDatabaseEntry | null {
   const r = rec(value)
   if (!r) return null
   const fields = base(r)
   if (!fields) return null
-  const updatedAt = typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt) ? r.updatedAt : 0
-  const modifiedAt = typeof r.modifiedAt === "number" && Number.isFinite(r.modifiedAt) ? r.modifiedAt : updatedAt
+  const extra = { ...optionalStrings(r), ...optionalMetrics(r) }
+  const updatedAt = bytes(r.updatedAt) ?? fallbackUpdatedAt
+  const modifiedAt = bytes(r.modifiedAt) ?? updatedAt
+  const isWholeWorkspace =
+    typeof r.isWholeWorkspace === "boolean"
+      ? r.isWholeWorkspace
+      : fields.kind === "unit" && fields.includePaths.length === 0
+  const inWorkspace = typeof r.inWorkspace === "boolean" ? r.inWorkspace : true
   return {
     ...fields,
-    ...optional(r),
+    ...extra,
     modifiedAt,
+    updatedAt,
+    isWholeWorkspace,
+    inWorkspace,
     running: false,
-    status: statusFor(fields.complete, fields.chunkCount, fields.fileCount),
+    workerLoaded: false,
+    status: statusFor(fields.complete, fields.chunkCount, fields.fileCount, extra.incompleteFiles),
   }
 }
 
-function list(value: unknown): VectorDatabaseEntry[] {
+function list(value: unknown, fallbackUpdatedAt: number): VectorDatabaseEntry[] {
   if (!Array.isArray(value)) return []
   return value.slice(0, MAX_DBS).flatMap((item) => {
-    const entry = db(item)
+    const entry = db(item, fallbackUpdatedAt)
     return entry ? [entry] : []
   })
 }
@@ -184,10 +271,10 @@ function clean(key: string, value: unknown): StoredEntry | null {
   const r = rec(value)
   if (!r || r.root !== key || typeof r.lancedbDirectory !== "string" || !Array.isArray(r.databases)) return null
   if (r.databases.length > MAX_DBS) return null
-  const databases = list(r.databases)
+  const savedAt = typeof r.savedAt === "number" && Number.isFinite(r.savedAt) ? r.savedAt : 0
+  const databases = list(r.databases, savedAt)
   if (r.databases.length > 0 && databases.length === 0) return null
   if (JSON.stringify(databases).length > MAX_ROOT_CHARS) return null
-  const savedAt = typeof r.savedAt === "number" && Number.isFinite(r.savedAt) ? r.savedAt : 0
   return {
     root: key,
     savedAt,
@@ -201,19 +288,16 @@ export function readVectorDbCache(store: Store, root: string): CachedListing | n
   const key = path.resolve(root)
   try {
     const raw = rec(store.get(VECTOR_DB_CACHE_KEY))
-    if (!raw || raw.version !== VERSION) return null
+    if (!raw || !versionOk(raw.version)) return null
     const roots = rec(raw.roots)
     if (!roots || !Object.prototype.hasOwnProperty.call(roots, key)) return null
     const entry = clean(key, roots[key])
     if (!entry) return null
-    const totalDiskBytes = entry.databases.reduce(
-      (sum, item) => (item.kind === "virtual" ? sum : sum + item.diskBytes),
-      0,
-    )
+    const totals = computeVectorDbTotals(entry.databases)
     return {
       workspacePath: key,
       lancedbDirectory: entry.lancedbDirectory,
-      totalDiskBytes,
+      ...totals,
       databases: entry.databases,
     }
   } catch {
@@ -229,18 +313,19 @@ export async function writeVectorDbCache(
 ): Promise<void> {
   if (!store || typeof root !== "string" || !root.trim() || !Array.isArray(input.databases)) return
   const key = path.resolve(root)
-  const databases = list(input.databases)
+  const savedAt = Date.now()
+  const databases = list(input.databases, savedAt)
   if (input.databases.length > 0 && databases.length === 0) return
   const next: StoredEntry = {
     root: key,
-    savedAt: Date.now(),
+    savedAt,
     lancedbDirectory: (text(input.lancedbDirectory) ?? "").slice(0, 4096),
     databases,
   }
 
   try {
     const raw = rec(store.get(VECTOR_DB_CACHE_KEY))
-    const roots = raw && raw.version === VERSION ? rec(raw.roots) : null
+    const roots = raw && versionOk(raw.version) ? rec(raw.roots) : null
     const others = roots
       ? Object.keys(roots).flatMap((name) => {
           if (name === key) return []
@@ -253,10 +338,10 @@ export async function writeVectorDbCache(
     let size = 0
     for (const entry of ranked) {
       if (Object.keys(kept).length >= MAX_ROOTS) break
-      const bytes = JSON.stringify(entry).length
-      if (bytes > MAX_ROOT_CHARS || size + bytes > MAX_STATE_CHARS) continue
+      const sizeBytes = JSON.stringify(entry).length
+      if (sizeBytes > MAX_ROOT_CHARS || size + sizeBytes > MAX_STATE_CHARS) continue
       kept[entry.root] = entry
-      size += bytes
+      size += sizeBytes
     }
     await store.update(VECTOR_DB_CACHE_KEY, { version: VERSION, roots: kept })
   } catch {

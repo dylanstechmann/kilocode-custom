@@ -25,16 +25,38 @@ import { useTabConfig } from "../../context/tab-config"
 import { useIndexing } from "../../context/indexing"
 import { COMPOSER } from "../../context/session-model-store"
 import { compactIndexingOverride } from "../../context/tab-config-utils"
-import type { ExtensionMessage, IndexingProvider, IndexingWatcherMode, VectorDatabaseEntry } from "../../types/messages"
+import type {
+  ExtensionMessage,
+  FleetDatabaseActionInput,
+  FleetJobSnapshot,
+  IndexingProvider,
+  IndexingWatcherMode,
+  MaintenanceQueueSnapshot,
+  VectorDatabaseEntry,
+} from "../../types/messages"
 import { INDEXING_PROVIDERS } from "../settings/indexing-providers"
 import {
   buildOverrideForDatabase,
   findAutoSlicePreview,
   formatDiskBytes,
+  formatDiskBytesTitle,
   globeStatusPresentation,
   isDatabaseActiveForTab,
   validateMergeSelection,
 } from "./globe-helpers"
+import {
+  EMPTY_MAINTENANCE,
+  cardActivityBadges,
+  cardScopePills,
+  isVirtualFolderActionBlocked,
+  kindLabelForDatabase,
+  profilePresentation,
+  reclaimablePill,
+  shouldPollFleet,
+  upsertFleetJob,
+} from "./globe-fleet"
+import GlobeFleetBar from "./GlobeFleetBar"
+import GlobeCardActions from "./GlobeCardActions"
 import "./globe.css"
 
 export interface GlobeViewProps {
@@ -61,7 +83,43 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
   const [hasFreshData, setHasFreshData] = createSignal(false)
   const [busyId, setBusyId] = createSignal<string | null>(null)
   const [databases, setDatabases] = createSignal<VectorDatabaseEntry[]>([])
-  const [totalDiskBytes, setTotalDiskBytes] = createSignal(0)
+  const [diskTotals, setDiskTotals] = createSignal<{
+    totalDiskBytes: number
+    workspaceDiskBytes?: number
+    snapshotDiskBytes?: number
+    externalDiskBytes?: number
+    reclaimableBytes?: number
+  }>({ totalDiskBytes: 0 })
+  const totalDiskBytes = createMemo(() => diskTotals().totalDiskBytes)
+  const [fleetJobs, setFleetJobs] = createSignal<FleetJobSnapshot[]>([])
+  const [activeMaintenanceCount, setActiveMaintenanceCount] = createSignal(0)
+  const [maintenanceSnap, setMaintenanceSnap] = createSignal<MaintenanceQueueSnapshot>(EMPTY_MAINTENANCE)
+  let busyTimer: ReturnType<typeof setTimeout> | undefined
+  const clearBusy = () => {
+    if (busyTimer !== undefined) {
+      clearTimeout(busyTimer)
+      busyTimer = undefined
+    }
+    setBusyId(null)
+  }
+  const markBusy = (id: string) => {
+    clearBusy()
+    setBusyId(id)
+    busyTimer = setTimeout(() => {
+      busyTimer = undefined
+      setBusyId(null)
+    }, 20_000)
+  }
+  const applyListTotals = (msg: Extract<ExtensionMessage, { type: "vectorDatabasesLoaded" }>) => {
+    setDatabases(msg.databases)
+    setDiskTotals({
+      totalDiskBytes: msg.totalDiskBytes,
+      workspaceDiskBytes: msg.workspaceDiskBytes,
+      snapshotDiskBytes: msg.snapshotDiskBytes,
+      externalDiskBytes: msg.externalDiskBytes,
+      reclaimableBytes: msg.reclaimableBytes,
+    })
+  }
   const [lancedbDirectory, setLancedbDirectory] = createSignal("")
   const [notice, setNotice] = createSignal<{ kind: "info" | "error"; text: string } | null>(null)
   const [confirmKey, setConfirmKey] = createSignal<string | null>(null)
@@ -139,6 +197,47 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     })
   })
 
+  const onCachedLoaded = (msg: Extract<ExtensionMessage, { type: "vectorDatabasesLoaded" }>) => {
+    if (!msg.error || msg.databases.length > 0) applyListTotals(msg)
+    setFleetJobs(msg.fleet ?? [])
+    setActiveMaintenanceCount(msg.activeMaintenanceCount ?? 0)
+    setMaintenanceSnap(msg.maintenance ?? EMPTY_MAINTENANCE)
+    if (msg.lancedbDirectory) setLancedbDirectory(msg.lancedbDirectory)
+  }
+
+  const onFreshLoaded = (msg: Extract<ExtensionMessage, { type: "vectorDatabasesLoaded" }>) => {
+    if (msg.message !== undefined || msg.error !== undefined) clearBusy()
+    if (!msg.error) setHasFreshData(true)
+    if (!msg.error || msg.databases.length > 0) applyListTotals(msg)
+    setFleetJobs((prev) => (msg.fleet ? msg.fleet : msg.job ? upsertFleetJob(prev, msg.job) : prev))
+    if (msg.activeMaintenanceCount !== undefined) setActiveMaintenanceCount(msg.activeMaintenanceCount)
+    if (msg.maintenance) setMaintenanceSnap(msg.maintenance)
+    if (msg.lancedbDirectory) setLancedbDirectory(msg.lancedbDirectory)
+    const submitted = pendingDrawer()
+    if (submitted) {
+      setPendingDrawer(null)
+      if (!msg.error) closeSubmittedDrawer(submitted)
+    }
+    if (msg.error) setNotice({ kind: "error", text: msg.error })
+    else if (msg.message) setNotice({ kind: "info", text: msg.message })
+  }
+
+  const closeSubmittedDrawer = (submitted: "create" | "merge") => {
+    if (submitted === "merge") {
+      setMergeName("")
+      setMergeSelectedIds([])
+      setShowMerge(false)
+      return
+    }
+    setCreateName("")
+    setCreatePaths([])
+    setCreateWholeWorkspace(false)
+    setCustomPath("")
+    setCustomPathError(undefined)
+    setCreateDimensionError(undefined)
+    setShowCreate(false)
+  }
+
   onMount(() => {
     seedCreateDefaults()
     indexing.refreshSubfolders(isRemoteSessionID(scopeId()) ? scopeId() : null)
@@ -147,44 +246,11 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     const unsubscribe = vscode.onMessage((msg: ExtensionMessage) => {
       if (msg.type !== "vectorDatabasesLoaded") return
       setLoading(false)
-      if (msg.cached) {
-        if (!msg.error || msg.databases.length > 0) {
-          setDatabases(msg.databases)
-          setTotalDiskBytes(msg.totalDiskBytes)
-        }
-        if (msg.lancedbDirectory) setLancedbDirectory(msg.lancedbDirectory)
-        return
-      }
-      setBusyId(null)
-      if (!msg.error) setHasFreshData(true)
-      if (!msg.error || msg.databases.length > 0) {
-        setDatabases(msg.databases)
-        setTotalDiskBytes(msg.totalDiskBytes)
-      }
-      if (msg.lancedbDirectory) setLancedbDirectory(msg.lancedbDirectory)
-      const submitted = pendingDrawer()
-      if (submitted) {
-        setPendingDrawer(null)
-        if (!msg.error) {
-          if (submitted === "create") {
-            setCreateName("")
-            setCreatePaths([])
-            setCreateWholeWorkspace(false)
-            setCustomPath("")
-            setCustomPathError(undefined)
-            setCreateDimensionError(undefined)
-            setShowCreate(false)
-          } else if (submitted === "merge") {
-            setMergeName("")
-            setMergeSelectedIds([])
-            setShowMerge(false)
-          }
-        }
-      }
-      if (msg.error) setNotice({ kind: "error", text: msg.error })
-      else if (msg.message) setNotice({ kind: "info", text: msg.message })
+      if (msg.cached) onCachedLoaded(msg)
+      else onFreshLoaded(msg)
     })
     onCleanup(unsubscribe)
+    onCleanup(() => clearBusy())
   })
 
   // Auto-reset two-step destructive confirmation after 6s or on Escape.
@@ -215,27 +281,31 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     ),
   )
 
-  // Auto-poll while any database is actively indexing, paused when tab is hidden or a mutation is in flight.
-  createEffect(() => {
-    const anyRunning = databases().some((db) => db.running && db.status.state === "In Progress")
-    if (!anyRunning) return
+  // Auto-poll every 4s while visible and indexing/fleet/maintenance is active; busyId never blocks polling.
+  onMount(() => {
+    if (typeof document === "undefined") return
     const tick = () => {
-      if (typeof document !== "undefined" && document.hidden) return
-      if (busyId() !== null) return
-      vscode.postMessage({ type: "requestVectorDatabases" })
+      if (
+        shouldPollFleet({
+          databases: databases(),
+          fleet: fleetJobs(),
+          activeMaintenanceCount: activeMaintenanceCount(),
+          maintenance: maintenanceSnap(),
+          visibilityState: document.visibilityState || "visible",
+          hidden: document.hidden,
+        })
+      ) {
+        vscode.postMessage({ type: "requestVectorDatabases" })
+      }
     }
-    const timer = setInterval(tick, 3000)
+    const timer = setInterval(tick, 4000)
     const onVisibility = () => {
-      if (typeof document !== "undefined" && !document.hidden) tick()
+      if (!document.hidden && document.visibilityState !== "hidden") tick()
     }
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibility)
-    }
+    document.addEventListener("visibilitychange", onVisibility)
     onCleanup(() => {
       clearInterval(timer)
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibility)
-      }
+      document.removeEventListener("visibilitychange", onVisibility)
     })
   })
 
@@ -296,7 +366,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     }
     const dim = validateDimensionInput(createDimension())
     if (dim === null) return
-    setBusyId("__create__")
+    markBusy("__create__")
     setPendingDrawer("create")
     setNotice(null)
     vscode.postMessage({
@@ -313,7 +383,24 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
 
   const mergeValidation = createMemo(() => validateMergeSelection(databases(), mergeSelectedIds(), mergeMode()))
 
+  // Drop selected IDs that disappeared or became external so the merge drawer can never trap external rows.
+  createEffect(
+    on(
+      databases,
+      (list) => {
+        const allowed = new Set(list.filter((d) => d.inWorkspace !== false).map((d) => d.id))
+        setMergeSelectedIds((prev) =>
+          prev.every((id) => allowed.has(id)) ? prev : prev.filter((id) => allowed.has(id)),
+        )
+      },
+      { defer: true },
+    ),
+  )
+
   const toggleMergeSource = (id: string) => {
+    const db = databases().find((d) => d.id === id)
+    if (!db) return
+    if (db.inWorkspace === false && !mergeSelectedIds().includes(id)) return
     setMergeSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
   }
 
@@ -328,7 +415,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
       setNotice({ kind: "error", text: "Enter a name for the merged database." })
       return
     }
-    setBusyId("__merge__")
+    markBusy("__merge__")
     setPendingDrawer("merge")
     setNotice(null)
     vscode.postMessage({
@@ -339,7 +426,20 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     })
   }
 
+  const submitFleet = (input: FleetDatabaseActionInput) => {
+    if (!server.isConnected()) {
+      setNotice({ kind: "error", text: "Server is not connected yet." })
+      return
+    }
+    markBusy("__fleet__")
+    setNotice(null)
+    vscode.postMessage({ type: "vectorDatabaseFleet", ...input })
+  }
+
   const runAction = (id: string, action: "start" | "pause" | "rescan" | "compact" | "prune" | "clear" | "delete") => {
+    const targetDb = databases().find((d) => d.id === id)
+    if (!targetDb || targetDb.inWorkspace === false) return
+    if (isVirtualFolderActionBlocked(targetDb, action)) return
     if (action === "clear" || action === "delete") {
       const key = `${id}:${action}`
       if (confirmKey() !== key) {
@@ -350,12 +450,25 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     } else {
       setConfirmKey(null)
     }
-    setBusyId(id)
+    if (
+      targetDb.kind === "virtual" &&
+      targetDb.includePaths.length > 0 &&
+      (action === "start" || action === "rescan")
+    ) {
+      submitFleet({
+        action: action === "start" ? "index" : "rescan",
+        includePaths: [...targetDb.includePaths],
+        includeRootFallback: false,
+      })
+      return
+    }
+    markBusy(id)
     setNotice(null)
     vscode.postMessage({ type: "vectorDatabaseAction", id, action })
   }
 
   const useInCurrentTab = (db: VectorDatabaseEntry) => {
+    if (db.inWorkspace === false) return
     const id = scopeId()
     const next = compactIndexingOverride(buildOverrideForDatabase(db, currentTabOverride()))
     session.setSessionIndexing(next, id)
@@ -372,8 +485,7 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
     })
   }
 
-  const kindLabel = (kind: VectorDatabaseEntry["kind"]) =>
-    kind === "unit" ? "Folder DB" : kind === "virtual" ? "Virtual Merge" : "Physical Snapshot"
+  const tabIncludePaths = createMemo(() => currentTabOverride()?.includePaths ?? [])
 
   return (
     <div class="globe-view">
@@ -386,7 +498,9 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
           </Show>
           <Icon name="globe" size="small" />
           <h2 class="globe-title">Globe — Vector Databases</h2>
-          <span class="globe-storage-pill">{formatDiskBytes(totalDiskBytes())}</span>
+          <span class="globe-storage-pill" title={formatDiskBytesTitle(totalDiskBytes())}>
+            {formatDiskBytes(totalDiskBytes())}
+          </span>
         </div>
         <div class="globe-header-actions">
           <Button
@@ -451,6 +565,19 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
             </div>
           )}
         </Show>
+
+        <GlobeFleetBar
+          databases={databases}
+          subfolders={indexing.subfolders}
+          tabIncludePaths={tabIncludePaths}
+          fleet={fleetJobs}
+          maintenance={maintenanceSnap}
+          activeMaintenanceCount={activeMaintenanceCount}
+          totals={diskTotals}
+          busy={() => busyId() === "__fleet__"}
+          onFleetAction={submitFleet}
+          onNotice={(text) => setNotice({ kind: "info", text })}
+        />
 
         {/* Create Vector Database Drawer */}
         <Show when={showCreate()}>
@@ -708,6 +835,14 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                         type="button"
                         aria-pressed={checked()}
                         class={`globe-folder-chip ${checked() ? "globe-folder-chip--selected" : ""}`}
+                        disabled={db.inWorkspace === false && !checked()}
+                        title={
+                          db.inWorkspace === false
+                            ? checked()
+                              ? "External workspace database — click to remove from selection"
+                              : "External workspace database — cannot be merged"
+                            : `${db.name} (${db.provider}/${db.modelId || "default"})`
+                        }
                         onClick={() => toggleMergeSource(db.id)}
                       >
                         {checked() ? "✓ " : ""}
@@ -783,16 +918,24 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                 {(db) => {
                   const active = () => isDatabaseActiveForTab(db, currentTabOverride())
                   const busy = () => busyId() === db.id
+                  const external = () => db.inWorkspace === false
                   const badge = () => globeStatusPresentation(db)
-                  const clearConfirming = () => confirmKey() === `${db.id}:clear`
-                  const deleteConfirming = () => confirmKey() === `${db.id}:delete`
+                  const scopes = () => cardScopePills(db)
+                  const badges = () => cardActivityBadges(db, { fleet: fleetJobs(), maintenance: maintenanceSnap() })
+                  const pill = () => reclaimablePill(db)
+                  const prof = () => profilePresentation(db)
 
                   return (
                     <div class={`globe-card ${active() ? "globe-card--active" : ""}`}>
                       <div class="globe-card-top">
                         <div class="globe-card-title-row">
                           <span class="globe-card-name">{db.name}</span>
-                          <span class={`globe-badge globe-badge--${db.kind}`}>{kindLabel(db.kind)}</span>
+                          <span class={`globe-badge globe-badge--${db.kind}`}>{kindLabelForDatabase(db)}</span>
+                          <Show when={external()}>
+                            <span class="globe-external-pill" title={`Outside current workspace: ${db.workspacePath}`}>
+                              External workspace
+                            </span>
+                          </Show>
                           <Show when={active()}>
                             <span class="globe-badge globe-badge--active">Active in this tab</span>
                           </Show>
@@ -811,18 +954,23 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                       </div>
 
                       <div class="globe-scopes">
-                        <Show
-                          when={db.includePaths.length > 0}
-                          fallback={<span class="globe-scope-pill">Whole Workspace</span>}
-                        >
-                          <For each={db.includePaths}>{(sub) => <span class="globe-scope-pill">{sub}</span>}</For>
+                        <For each={scopes()}>{(sub) => <span class="globe-scope-pill">{sub}</span>}</For>
+                        <Show when={pill()}>
+                          {(p) => (
+                            <span class="globe-reclaimable-pill" title={p().title}>
+                              {p().label}
+                            </span>
+                          )}
                         </Show>
+                        <For each={badges()}>{(b) => <span class="globe-activity-pill">{b}</span>}</For>
+                      </div>
+                      <div class="globe-card-path" title={db.workspacePath}>
+                        {db.workspacePath}
                       </div>
 
                       <div class="globe-meta">
-                        <span>
-                          {db.provider} / {db.modelId || "default"}
-                          {db.dimension > 0 ? ` (${db.dimension}d)` : ""}
+                        <span class="globe-profile-text" title={prof().title}>
+                          {prof().text}
                         </span>
                         <span>{db.chunkCount.toLocaleString()} chunks</span>
                         <span>{db.fileCount.toLocaleString()} files</span>
@@ -848,111 +996,15 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
                         </div>
                       </Show>
 
-                      <div class="globe-card-actions">
-                        <Button
-                          size="small"
-                          variant={active() ? "secondary" : "primary"}
-                          disabled={busy()}
-                          onClick={() => useInCurrentTab(db)}
-                        >
-                          {active() ? "Active in This Tab" : "Use in This Tab"}
-                        </Button>
-
-                        <Show when={db.kind !== "physical"}>
-                          <Show
-                            when={db.running}
-                            fallback={
-                              <Button
-                                size="small"
-                                variant="secondary"
-                                disabled={busy()}
-                                onClick={() => runAction(db.id, "start")}
-                              >
-                                Start
-                              </Button>
-                            }
-                          >
-                            <Button
-                              size="small"
-                              variant="secondary"
-                              disabled={busy()}
-                              onClick={() => runAction(db.id, "pause")}
-                            >
-                              Pause
-                            </Button>
-                          </Show>
-
-                          <Button
-                            size="small"
-                            variant="ghost"
-                            disabled={busy()}
-                            onClick={() => runAction(db.id, "rescan")}
-                          >
-                            Re-scan
-                          </Button>
-                        </Show>
-
-                        <Tooltip value="Vacuum old LanceDB versions & reclaim disk space" placement="top">
-                          <Button
-                            size="small"
-                            variant="ghost"
-                            disabled={busy() || db.diskBytes === 0}
-                            onClick={() => runAction(db.id, "compact")}
-                          >
-                            Compact
-                          </Button>
-                        </Tooltip>
-
-                        <Tooltip
-                          value="Remove deleted files, lockfiles, and ignored paths, then compact"
-                          placement="top"
-                        >
-                          <Button
-                            size="small"
-                            variant="ghost"
-                            disabled={busy() || db.chunkCount === 0}
-                            onClick={() => runAction(db.id, "prune")}
-                          >
-                            Prune
-                          </Button>
-                        </Tooltip>
-
-                        <Show when={db.kind !== "physical"}>
-                          <Button
-                            size="small"
-                            variant="ghost"
-                            class={clearConfirming() ? "globe-btn-danger" : undefined}
-                            disabled={busy() || db.diskBytes === 0}
-                            onClick={() => runAction(db.id, "clear")}
-                          >
-                            {clearConfirming() ? "Confirm Clear?" : "Clear"}
-                          </Button>
-                          <Show when={clearConfirming()}>
-                            <Button size="small" variant="ghost" onClick={() => setConfirmKey(null)}>
-                              Cancel
-                            </Button>
-                          </Show>
-                        </Show>
-
-                        <Button
-                          size="small"
-                          variant="ghost"
-                          class={deleteConfirming() ? "globe-btn-danger" : undefined}
-                          disabled={busy()}
-                          onClick={() => runAction(db.id, "delete")}
-                        >
-                          {deleteConfirming()
-                            ? db.kind === "virtual"
-                              ? "Confirm Remove?"
-                              : "Confirm Delete?"
-                            : "Delete"}
-                        </Button>
-                        <Show when={deleteConfirming()}>
-                          <Button size="small" variant="ghost" onClick={() => setConfirmKey(null)}>
-                            Cancel
-                          </Button>
-                        </Show>
-                      </div>
+                      <GlobeCardActions
+                        db={db}
+                        active={active}
+                        busy={busy}
+                        confirmKey={confirmKey}
+                        onRun={runAction}
+                        onUse={useInCurrentTab}
+                        onCancelConfirm={() => setConfirmKey(null)}
+                      />
                     </div>
                   )
                 }}

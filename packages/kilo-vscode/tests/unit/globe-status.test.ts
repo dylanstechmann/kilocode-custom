@@ -5,7 +5,7 @@ import { globeStatusPresentation } from "../../webview-ui/src/components/globe/g
 import { formatIndexingLabel, indexingTone } from "../../webview-ui/src/context/indexing-utils"
 import { fixture } from "../fixtures/run"
 
-function status(state: "Standby" | "Complete" | "In Progress" | "Disabled", message: string) {
+function status(state: "Standby" | "Complete" | "In Progress" | "Disabled" | "Error", message: string) {
   return { state, message, processedFiles: 3, totalFiles: 10, percent: 30 }
 }
 
@@ -44,7 +44,7 @@ describe("globeStatusPresentation", () => {
     expect(view.title).toBe(view.detail)
   })
 
-  it("keeps complete inactive, zero-chunk inactive, and live standby labels unchanged", () => {
+  it("keeps complete inactive, zero-chunk inactive, and complete live standby labels unchanged", () => {
     const complete = globeStatusPresentation({
       running: false,
       complete: true,
@@ -57,7 +57,7 @@ describe("globeStatusPresentation", () => {
 
     const standby = globeStatusPresentation({
       running: true,
-      complete: false,
+      complete: true,
       chunkCount: 200,
       status: status("Standby", "Watcher active"),
     })
@@ -73,6 +73,31 @@ describe("globeStatusPresentation", () => {
     })
     expect(empty.label).toBe("IDX Disabled")
     expect(empty.detail).toBeUndefined()
+  })
+
+  it("labels partial regardless of running and Error with short IDX Error label while leaving global labels untouched", () => {
+    const partialLive = globeStatusPresentation({
+      running: true,
+      complete: false,
+      chunkCount: 200,
+      status: status("Standby", "Watcher active"),
+    })
+    expect(partialLive.label).toBe("IDX Partial")
+    expect(partialLive.tone).toBe("warning")
+    expect(partialLive.detail).toBe("Watcher active")
+
+    const err = globeStatusPresentation({
+      running: false,
+      complete: false,
+      chunkCount: 50,
+      status: status("Error", "Request timed out after 30000ms"),
+    })
+    expect(err.label).toBe("IDX Error")
+    expect(err.tone).toBe("error")
+    expect(err.detail).toBe("Request timed out after 30000ms")
+    expect(err.title).toBe("Request timed out after 30000ms")
+
+    expect(formatIndexingLabel(status("Error", "Request timed out after 30000ms"))).toContain("Request timed out")
   })
 
   it("does not change global indexing label or tone semantics", () => {

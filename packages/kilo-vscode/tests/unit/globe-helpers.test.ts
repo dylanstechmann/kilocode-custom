@@ -3,7 +3,10 @@ import {
   buildOverrideForDatabase,
   findAutoSlicePreview,
   formatDiskBytes,
+  formatDiskBytesTitle,
+  globeStatusPresentation,
   isDatabaseActiveForTab,
+  isRootUnitDatabase,
   validateMergeSelection,
 } from "../../webview-ui/src/components/globe/globe-helpers"
 import { createAgentManagerSettingsState } from "../../webview-ui/agent-manager/settings-state"
@@ -34,9 +37,14 @@ describe("Globe Vector Database Manager helpers", () => {
   it("formats disk sizes cleanly", () => {
     expect(formatDiskBytes(0)).toBe("0 B")
     expect(formatDiskBytes(512)).toBe("512 B")
-    expect(formatDiskBytes(2048)).toBe("2.0 KB")
-    expect(formatDiskBytes(5 * 1024 * 1024)).toBe("5.0 MB")
-    expect(formatDiskBytes(2.5 * 1024 * 1024 * 1024)).toBe("2.50 GB")
+    expect(formatDiskBytes(2048)).toBe("2.0 KiB")
+    expect(formatDiskBytes(5 * 1024 * 1024)).toBe("5.0 MiB")
+    expect(formatDiskBytes(2.5 * 1024 * 1024 * 1024)).toBe("2.50 GiB")
+    expect(formatDiskBytes(3 * 1024 ** 4)).toBe("3.00 TiB")
+    expect(formatDiskBytes(Number.NaN)).toBe("0 B")
+    expect(formatDiskBytesTitle(2.5 * 1024 ** 3)).toBe(
+      `${Math.round(2.5 * 1024 ** 3).toLocaleString()} bytes · 2.50 GiB (2.68 GB decimal)`,
+    )
   })
 
   it("builds and detects active tab overrides for unit, virtual, and physical databases", () => {
@@ -55,12 +63,20 @@ describe("Globe Vector Database Manager helpers", () => {
     expect(unitOverride.scannerBatchConcurrency).toBe(20)
     expect(isDatabaseActiveForTab(unitDb, unitOverride)).toBe(true)
     expect(isDatabaseActiveForTab(physicalDb, unitOverride)).toBe(false)
+    expect(isDatabaseActiveForTab(unitDb, { ...unitOverride, collectionId: "other" })).toBe(false)
 
     const physicalOverride = buildOverrideForDatabase(physicalDb, unitOverride)
     expect(physicalOverride.collectionId).toBe("snap-1")
     expect(physicalOverride.watcherMode).toBe("manual")
     expect(isDatabaseActiveForTab(physicalDb, physicalOverride)).toBe(true)
     expect(isDatabaseActiveForTab(unitDb, physicalOverride)).toBe(false)
+
+    const virtualDb = makeDb({ id: "virt-1", name: "Virt", kind: "virtual", includePaths: ["projA"] })
+    const virtualOverride = buildOverrideForDatabase(virtualDb, unitOverride)
+    expect(virtualOverride.collectionId).toBe("virt-1")
+    expect(isDatabaseActiveForTab(virtualDb, virtualOverride)).toBe(true)
+    expect(isDatabaseActiveForTab({ ...virtualDb, id: "virt-2" }, virtualOverride)).toBe(false)
+    expect(isDatabaseActiveForTab(unitDb, virtualOverride)).toBe(false)
   })
 
   it("validates merge selections for count, model compatibility, and virtual-vs-physical constraints", () => {
@@ -183,6 +199,215 @@ describe("Globe Vector Database Manager helpers", () => {
         includePaths: ["projB"],
         provider: "openai-compatible",
         modelId: "Qwen/Qwen3-Embedding-8B",
+        dimension: 4096,
+      }),
+    ).toBeNull()
+  })
+})
+
+describe("Wave 3 Globe helper rules", () => {
+  const status = (state: VectorDatabaseEntry["status"]["state"], message: string): VectorDatabaseEntry["status"] => ({
+    state,
+    message,
+    processedFiles: 10,
+    totalFiles: 20,
+    percent: 50,
+  })
+
+  it("maps Error to short IDX Error label with full message in title and detail", () => {
+    const longMsg = `Request failed with 429 ${"x".repeat(200)}`
+    const out = globeStatusPresentation({
+      running: true,
+      complete: false,
+      chunkCount: 50,
+      status: status("Error", longMsg),
+    })
+    expect(out.label).toBe("IDX Error")
+    expect(out.tone).toBe("error")
+    expect(out.detail).toBeTruthy()
+    expect(out.detail!.length).toBeLessThanOrEqual(120)
+    expect(out.title).toBe(longMsg)
+  })
+
+  it("maps !complete && chunkCount > 0 to IDX Partial even when running/In Progress, honoring partialReason", () => {
+    const livePartial = globeStatusPresentation({
+      running: true,
+      complete: false,
+      chunkCount: 200,
+      partialReason: "HTTP 429 rate limit",
+      status: status("In Progress", "Indexing files"),
+    })
+    expect(livePartial.label).toBe("IDX Partial")
+    expect(livePartial.tone).toBe("warning")
+    expect(livePartial.detail).toBe("HTTP 429 rate limit")
+    expect(livePartial.title).toContain("Indexing files")
+
+    const standbyPartial = globeStatusPresentation({
+      running: true,
+      complete: false,
+      chunkCount: 200,
+      status: status("Standby", "Watcher active"),
+    })
+    expect(standbyPartial.label).toBe("IDX Partial")
+    expect(standbyPartial.detail).toBe("Watcher active")
+  })
+
+  it("labels complete with 0 chunks as IDX Complete, never Not indexed yet", () => {
+    const out = globeStatusPresentation({
+      running: false,
+      complete: true,
+      chunkCount: 0,
+      status: status("Complete", "Indexed (0 chunks)"),
+    })
+    expect(out.label).toBe("IDX Complete")
+    expect(out.tone).toBe("success")
+    expect(out.title).toBe("Indexed (0 chunks)")
+  })
+
+  it("identifies root unit DB vs folder DB vs external DB accurately", () => {
+    expect(isRootUnitDatabase(makeDb({ isWholeWorkspace: true, includePaths: [] }))).toBe(true)
+    expect(isRootUnitDatabase(makeDb({ isWholeWorkspace: false, includePaths: ["projA"] }))).toBe(false)
+    expect(isRootUnitDatabase(makeDb({ isWholeWorkspace: false, includePaths: [] }))).toBe(false)
+    expect(isRootUnitDatabase(makeDb({ kind: "virtual", isWholeWorkspace: true, includePaths: [] }))).toBe(false)
+    expect(isRootUnitDatabase(makeDb({ isWholeWorkspace: true, includePaths: [], inWorkspace: false }))).toBe(false)
+  })
+
+  it("rejects external databases in validateMergeSelection even when profile matches", () => {
+    const a = makeDb({ id: "a" })
+    const b = makeDb({ id: "b", workspacePath: "/other/b", inWorkspace: false, isWholeWorkspace: false })
+    const res = validateMergeSelection([a, b], ["a", "b"], "virtual")
+    expect(res.ok).toBe(false)
+    expect(res.reason).toContain("External")
+    expect(validateMergeSelection([a, b], ["a"], "virtual").ok).toBe(false)
+    expect(validateMergeSelection([a, b], ["a", "b"], "physical").ok).toBe(false)
+  })
+
+  it("uses only complete in-workspace sources for findAutoSlicePreview", () => {
+    const partialWhole = makeDb({
+      id: "pw",
+      includePaths: [],
+      isWholeWorkspace: true,
+      complete: false,
+      chunkCount: 500,
+    })
+    expect(
+      findAutoSlicePreview({
+        databases: [partialWhole],
+        includePaths: ["apps/web"],
+        provider: "openrouter",
+        modelId: "qwen/qwen3-embedding-8b",
+        dimension: 4096,
+      }),
+    ).toBeNull()
+
+    const externalWhole = makeDb({
+      id: "ew",
+      includePaths: [],
+      isWholeWorkspace: false,
+      inWorkspace: false,
+      complete: true,
+    })
+    expect(
+      findAutoSlicePreview({
+        databases: [externalWhole],
+        includePaths: ["apps/web"],
+        provider: "openrouter",
+        modelId: "qwen/qwen3-embedding-8b",
+        dimension: 4096,
+      }),
+    ).toBeNull()
+
+    const completeWhole = makeDb({
+      id: "cw",
+      includePaths: [],
+      isWholeWorkspace: true,
+      complete: true,
+      chunkCount: 500,
+    })
+    const preview = findAutoSlicePreview({
+      databases: [partialWhole, externalWhole, completeWhole],
+      includePaths: ["apps/web"],
+      provider: "openrouter",
+      modelId: "qwen/qwen3-embedding-8b",
+      dimension: 4096,
+    })
+    expect(preview).not.toBeNull()
+    expect(preview!.sourceNames).toEqual([completeWhole.name])
+    expect(preview!.sliceableCount).toBe(1)
+  })
+
+  it("isDatabaseActiveForTab never marks external databases active even with empty includePaths override", () => {
+    const extUnit = makeDb({ id: "ext-1", inWorkspace: false, isWholeWorkspace: false, includePaths: [] })
+    expect(isDatabaseActiveForTab(extUnit, { enabled: true })).toBe(false)
+    expect(isDatabaseActiveForTab(extUnit, { enabled: true, includePaths: [] })).toBe(false)
+    const inUnit = makeDb({ id: "in-1", inWorkspace: true, isWholeWorkspace: true, includePaths: [] })
+    expect(isDatabaseActiveForTab(inUnit, { enabled: true, includePaths: [] })).toBe(true)
+
+    const extVirt = makeDb({ id: "ext-v", kind: "virtual", inWorkspace: false, includePaths: [] })
+    expect(isDatabaseActiveForTab(extVirt, { enabled: true, collectionId: "ext-v" })).toBe(false)
+    expect(isDatabaseActiveForTab(extUnit, { enabled: false, includePaths: [] })).toBe(false)
+  })
+
+  it("findAutoSlicePreview treats 0-chunk incomplete target DBs as sliceable matching backend skip rule", () => {
+    const whole = makeDb({
+      id: "whole",
+      name: "Whole Workspace",
+      includePaths: [],
+      isWholeWorkspace: true,
+      complete: true,
+      chunkCount: 9000,
+    })
+    const emptyIncomplete = makeDb({
+      id: "target-empty",
+      includePaths: ["apps/web"],
+      complete: false,
+      chunkCount: 0,
+    })
+    const otherIndexed = makeDb({
+      id: "target-other",
+      includePaths: ["apps/other"],
+      complete: true,
+      chunkCount: 120,
+    })
+
+    const onlyEmpty = findAutoSlicePreview({
+      databases: [whole, emptyIncomplete, otherIndexed],
+      includePaths: ["apps/web"],
+      provider: "openrouter",
+      modelId: "qwen/qwen3-embedding-8b",
+      dimension: 4096,
+    })
+    expect(onlyEmpty).toEqual({
+      sourceNames: ["Whole Workspace"],
+      sliceableCount: 1,
+      alreadyIndexedCount: 0,
+    })
+
+    const mixed = findAutoSlicePreview({
+      databases: [whole, emptyIncomplete, otherIndexed],
+      includePaths: ["apps/web", "apps/other"],
+      provider: "openrouter",
+      modelId: "qwen/qwen3-embedding-8b",
+      dimension: 4096,
+    })
+    expect(mixed).toEqual({
+      sourceNames: ["Whole Workspace"],
+      sliceableCount: 1,
+      alreadyIndexedCount: 1,
+    })
+
+    const completeZeroChunk = makeDb({
+      id: "target-zero-complete",
+      includePaths: ["apps/empty"],
+      complete: true,
+      chunkCount: 0,
+    })
+    expect(
+      findAutoSlicePreview({
+        databases: [whole, completeZeroChunk],
+        includePaths: ["apps/empty"],
+        provider: "openrouter",
+        modelId: "qwen/qwen3-embedding-8b",
         dimension: 4096,
       }),
     ).toBeNull()

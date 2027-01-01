@@ -1534,7 +1534,7 @@ describe("KiloProvider indexing refresh", () => {
           })
         }
         const stored = mem.get(VECTOR_DB_CACHE_KEY) as { version: number; roots: Record<string, unknown> }
-        expect(stored.version).toBe(1)
+        expect(stored.version).toBe(2)
         expect(Object.keys(stored.roots)).toHaveLength(16)
         expect(Object.keys(stored.roots)).toContain(path.resolve("/repo-19"))
       })

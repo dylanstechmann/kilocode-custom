@@ -2,23 +2,59 @@ import { normalizeIncludePaths } from "@kilocode/kilo-indexing/config"
 import { formatIndexingLabel, indexingTone } from "../../context/indexing-utils"
 import type { SessionIndexingOverride, VectorDatabaseEntry } from "../../types/messages"
 
+function shortLine(text: string, max = 120): string {
+  const clean = text.replace(/\s+/g, " ").trim()
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean
+}
+
 export function globeStatusPresentation(
-  db: Pick<VectorDatabaseEntry, "running" | "complete" | "chunkCount" | "status">,
+  db: Pick<VectorDatabaseEntry, "running" | "complete" | "chunkCount" | "status"> &
+    Partial<Pick<VectorDatabaseEntry, "partialReason">>,
 ): { label: string; tone: "muted" | "warning" | "success" | "error"; detail?: string; title?: string } {
-  if (!db.running && !db.complete && db.chunkCount > 0) {
-    const detail = db.status.message.trim() || `Partial index (${db.chunkCount.toLocaleString()} chunks, resumable)`
-    return { label: "IDX Partial", tone: "warning", detail, title: detail }
+  const message = db.status.message.trim()
+  const reason = (db.partialReason ?? "").trim()
+  if (db.status.state === "Error") {
+    const detail = shortLine(reason || message || "Indexing error")
+    return { label: "IDX Error", tone: "error", detail, title: reason || message || detail }
   }
-  const title = db.status.message.trim() || undefined
-  return { label: formatIndexingLabel(db.status), tone: indexingTone(db.status), title }
+  if (!db.complete && db.chunkCount > 0) {
+    const detail = shortLine(reason || message || `Partial index (${db.chunkCount.toLocaleString()} chunks, resumable)`)
+    const title = reason && message && message !== reason ? `${reason}\n${message}` : reason || message || detail
+    return { label: "IDX Partial", tone: "warning", detail, title }
+  }
+  if (db.complete && db.chunkCount === 0) {
+    return { label: "IDX Complete", tone: "success", title: message || "Indexed (0 chunks)" }
+  }
+  return { label: formatIndexingLabel(db.status), tone: indexingTone(db.status), title: message || undefined }
 }
 
 export function formatDiskBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B"
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`
+  if (bytes < 1024 ** 4) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`
+  return `${(bytes / 1024 ** 4).toFixed(2)} TiB`
+}
+
+export function formatDiskBytesTitle(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 bytes (0.00 GB decimal)"
+  const rounded = Math.round(bytes)
+  return `${rounded.toLocaleString()} bytes · ${formatDiskBytes(rounded)} (${(rounded / 1e9).toFixed(2)} GB decimal)`
+}
+
+export function isRootUnitDatabase(
+  db: Pick<VectorDatabaseEntry, "kind" | "includePaths" | "isWholeWorkspace" | "inWorkspace">,
+): boolean {
+  if (db.kind !== "unit" || db.inWorkspace === false) return false
+  return db.isWholeWorkspace ?? db.includePaths.length === 0
+}
+
+function matchesProfile(db: VectorDatabaseEntry, override: SessionIndexingOverride): boolean {
+  if (override.provider && db.provider && override.provider !== db.provider) return false
+  if (override.model && db.modelId && override.model !== db.modelId) return false
+  if (override.dimension && db.dimension && override.dimension !== db.dimension) return false
+  return true
 }
 
 export function isDatabaseActiveForTab(
@@ -26,7 +62,8 @@ export function isDatabaseActiveForTab(
   override: SessionIndexingOverride | null | undefined,
 ): boolean {
   if (!override || override.enabled !== true) return false
-  if (db.kind === "physical") {
+  if (db.inWorkspace === false) return false
+  if (db.kind === "virtual" || db.kind === "physical") {
     return override.collectionId === db.id
   }
   if (override.collectionId) return false
@@ -36,10 +73,7 @@ export function isDatabaseActiveForTab(
   for (let i = 0; i < tabPaths.length; i++) {
     if (tabPaths[i] !== dbPaths[i]) return false
   }
-  if (override.provider && db.provider && override.provider !== db.provider) return false
-  if (override.model && db.modelId && override.model !== db.modelId) return false
-  if (override.dimension && db.dimension && override.dimension !== db.dimension) return false
-  return true
+  return matchesProfile(db, override)
 }
 
 export function buildOverrideForDatabase(
@@ -53,9 +87,9 @@ export function buildOverrideForDatabase(
     provider: db.provider,
     model: db.modelId || null,
     dimension: db.dimension > 0 ? db.dimension : null,
-    includePaths: db.includePaths,
+    includePaths: db.kind === "unit" ? db.includePaths : [],
     watcherMode: db.kind === "physical" ? "manual" : (db.watcherMode ?? base.watcherMode ?? "live"),
-    collectionId: db.kind === "physical" ? db.id : null,
+    collectionId: db.kind === "unit" ? null : db.id,
   }
 }
 
@@ -64,6 +98,14 @@ export function validateMergeSelection(
   selectedIds: string[],
   mode: "virtual" | "physical",
 ): { ok: boolean; reason?: string } {
+  const hasExternal = selectedIds.some((id) => databases.find((d) => d.id === id)?.inWorkspace === false)
+  if (hasExternal) {
+    return {
+      ok: false,
+      reason:
+        "External workspace databases cannot be merged. Remove databases outside this workspace from the selection.",
+    }
+  }
   const selected = selectedIds
     .map((id) => databases.find((d) => d.id === id))
     .filter((d): d is VectorDatabaseEntry => Boolean(d))
@@ -97,8 +139,8 @@ export interface AutoSlicePreview {
 
 /**
  * Predicts whether creating a scoped subfolder database in Globe will auto-slice
- * locally from an existing matching-profile Whole Workspace or ancestor database
- * without re-embedding via the API.
+ * locally from an existing complete matching-profile Whole Workspace or ancestor
+ * database without re-embedding via the API.
  */
 export function findAutoSlicePreview(input: {
   databases: readonly VectorDatabaseEntry[]
@@ -118,14 +160,29 @@ export function findAutoSlicePreview(input: {
     return true
   }
 
-  const populatedUnits = input.databases.filter((db) => db.kind === "unit" && db.chunkCount > 0 && matchesProfile(db))
+  const populatedUnits = input.databases.filter(
+    (db) => db.kind === "unit" && db.complete && db.inWorkspace !== false && db.chunkCount > 0 && matchesProfile(db),
+  )
   const populatedWholeSources = input.databases.filter(
-    (db) => db.kind !== "virtual" && db.includePaths.length === 0 && db.chunkCount > 0 && matchesProfile(db),
+    (db) =>
+      db.kind !== "virtual" &&
+      db.inWorkspace !== false &&
+      db.includePaths.length === 0 &&
+      db.complete &&
+      db.chunkCount > 0 &&
+      matchesProfile(db),
   )
 
   const indexedUnitPaths = new Set<string>()
-  for (const unit of populatedUnits) {
-    if (unit.includePaths.length === 1) indexedUnitPaths.add(unit.includePaths[0]!)
+  for (const unit of input.databases) {
+    if (
+      unit.kind === "unit" &&
+      unit.inWorkspace !== false &&
+      unit.includePaths.length === 1 &&
+      (unit.chunkCount > 0 || unit.complete)
+    ) {
+      indexedUnitPaths.add(unit.includePaths[0]!)
+    }
   }
 
   let sliceableCount = 0

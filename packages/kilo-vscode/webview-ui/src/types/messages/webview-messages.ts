@@ -17,6 +17,7 @@ import type { RequestSessionBoardMessage, ResetSessionBoardMessage } from "./boa
 import type { Activity } from "../../utils/session-activity"
 import type { PRReactionContent } from "../../../agent-manager/pr/pr-types"
 import type { PRMergeRequest } from "../../../../src/shared/pr-comment-actions"
+import type { FleetDatabaseActionInput } from "./extension-messages"
 
 // ============================================
 // Messages FROM webview TO extension
@@ -687,6 +688,10 @@ export interface VectorDatabaseActionMessage {
   type: "vectorDatabaseAction"
   id: string
   action: "start" | "pause" | "rescan" | "compact" | "prune" | "clear" | "delete"
+}
+
+export interface VectorDatabaseFleetMessage extends FleetDatabaseActionInput {
+  type: "vectorDatabaseFleet"
 }
 
 export interface MergeVectorDatabasesMessage {
@@ -1966,6 +1971,7 @@ export type WebviewMessage =
   | RequestVectorDatabasesMessage
   | CreateVectorDatabaseMessage
   | VectorDatabaseActionMessage
+  | VectorDatabaseFleetMessage
   | MergeVectorDatabasesMessage
   | RequestIndexingSettingsMessage
   | SetIndexingConsentMessage

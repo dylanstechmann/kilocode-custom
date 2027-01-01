@@ -96,6 +96,7 @@ const initialRows = [
   row({
     id: "db-standby",
     name: "standby-project",
+    complete: true,
     chunkCount: 200,
     running: true,
     status: {
@@ -198,8 +199,17 @@ try {
   assert.equal(initial.get("standby-project")?.querySelector(".globe-status-detail"), null)
 
   const liveBadge = initial.get("active-project")?.querySelector(".indexing-status-badge")
-  assert.equal(liveBadge?.textContent, "IDX 25% 1/4")
-  assert.equal(initial.get("active-project")?.querySelector(".globe-status-detail"), null)
+  assert.equal(liveBadge?.textContent, "IDX Partial")
+  assert.equal(initial.get("active-project")?.querySelector(".globe-status-detail")?.textContent, "Indexing files")
+  assert.ok(btnByText(initial.get("active-project"), "Pause"))
+  assert.equal(
+    [...initial.get("complete-project")!.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Pause"),
+    false,
+  )
+  assert.equal(
+    initial.get("active-project")?.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow"),
+    "25",
+  )
 
   // A cached replay must not clear busy state, and fresh non-cached data stays authoritative.
   btnByText(initial.get("partial-project"), "Compact").click()
@@ -226,6 +236,7 @@ try {
     workspacePath: "/repo",
     lancedbDirectory: "/tmp/lance",
     totalDiskBytes: 16384,
+    message: "Compact queued",
     databases: [
       row({
         complete: true,

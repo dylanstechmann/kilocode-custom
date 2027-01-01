@@ -578,6 +578,78 @@ export interface WorkspaceSubfoldersLoadedMessage {
   root: string
 }
 
+// Structural mirror of packages/opencode/src/kilocode/indexing-fleet.ts snapshots (wire shapes).
+// Do not import cross-package source into the webview bundle; keep structurally identical here.
+type FleetProfile = {
+  provider: import("./config").IndexingProvider
+  modelId: string
+  dimension: number
+}
+
+type FleetAction = "index" | "rescan" | "compact" | "prune" | "clean"
+
+type FleetJobState = "running" | "completed" | "completed_with_errors" | "cancelled"
+
+export type FleetJobSnapshot = {
+  id: string
+  workspaceRoot: string
+  profile: FleetProfile
+  action: FleetAction
+  trigger: "manual" | "auto"
+  state: FleetJobState
+  startedAt: number
+  updatedAt: number
+  completedAt?: number
+  totalFolders: number
+  completedFolders: number
+  queuedPriority: number
+  queuedBackground: number
+  activeFolderCount: number
+  currentFolder?: string
+  active: Array<{
+    relPath: string
+    phase: "starting" | "scan" | "prune" | "compact"
+    processedFiles?: number
+    totalFiles?: number
+  }>
+  priorityPaths: string[]
+  reclaimedBytes: number
+  removedFiles: number
+  removedChunks: number
+  failed: number
+  errors: Array<{ relPath: string; message: string }>
+  deduped?: boolean
+  rootFallbackState?: "queued" | "running" | "completed" | "cancelled" | "error"
+  includeRootFallback: boolean
+}
+
+export type MaintenanceItemSnapshot = {
+  dbPath: string
+  kind: "compact" | "prune" | "clean"
+  state: "queued" | "running"
+  unitDir: string
+  deferrals?: number
+}
+
+export type MaintenanceQueueSnapshot = {
+  queued: number
+  running: number
+  current?: string
+  items: MaintenanceItemSnapshot[]
+}
+
+// Canonical mirror of KiloIndexing.FleetDatabaseActionInput in packages/opencode/src/kilocode/indexing.ts.
+export type FleetDatabaseActionInput = {
+  action: "index" | "rescan" | "compact" | "prune" | "clean" | "cancel" | "pause"
+  includePaths?: string[]
+  priorityPaths?: string[]
+  provider?: import("./config").IndexingProvider
+  model?: string | null
+  dimension?: number | null
+  includeRootFallback?: boolean
+  jobId?: string
+}
+
 export interface VectorDatabaseEntry {
   id: string
   name: string
@@ -595,10 +667,22 @@ export interface VectorDatabaseEntry {
   chunkCount: number
   fileCount: number
   complete: boolean
-  modifiedAt: number
+  modifiedAt?: number
   sourceIds?: string[]
   running: boolean
   status: IndexingStatus
+  updatedAt?: number
+  isWholeWorkspace?: boolean
+  inWorkspace?: boolean
+  workerLoaded?: boolean
+  partialReason?: string
+  incompleteFiles?: number
+  lastScanError?: string
+  hashCacheCount?: number
+  reclaimableBytes?: number
+  lastCompactedAt?: number
+  lastReclaimedBytes?: number
+  constituentIds?: string[]
 }
 
 export interface VectorDatabasesLoadedMessage {
@@ -606,7 +690,15 @@ export interface VectorDatabasesLoadedMessage {
   workspacePath: string
   lancedbDirectory: string
   totalDiskBytes: number
+  workspaceDiskBytes?: number
+  snapshotDiskBytes?: number
+  externalDiskBytes?: number
+  reclaimableBytes?: number
   databases: VectorDatabaseEntry[]
+  fleet?: FleetJobSnapshot[]
+  activeMaintenanceCount?: number
+  maintenance?: MaintenanceQueueSnapshot
+  job?: FleetJobSnapshot
   message?: string
   error?: string
   cached?: boolean
