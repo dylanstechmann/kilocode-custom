@@ -229,7 +229,7 @@ describe("Wave 3 Globe helper rules", () => {
     expect(out.title).toBe(longMsg)
   })
 
-  it("maps !complete && chunkCount > 0 to IDX Partial even when running/In Progress, honoring partialReason", () => {
+  it("keeps IDX Partial for non-live incomplete DBs only, and lets live scans fall through to live labels", () => {
     const livePartial = globeStatusPresentation({
       running: true,
       complete: false,
@@ -237,19 +237,43 @@ describe("Wave 3 Globe helper rules", () => {
       partialReason: "HTTP 429 rate limit",
       status: status("In Progress", "Indexing files"),
     })
-    expect(livePartial.label).toBe("IDX Partial")
+    expect(livePartial.label).toBe("IDX 50% 10/20")
     expect(livePartial.tone).toBe("warning")
-    expect(livePartial.detail).toBe("HTTP 429 rate limit")
-    expect(livePartial.title).toContain("Indexing files")
+    expect(livePartial.detail).toBe("Indexing files")
+    expect(livePartial.title).toBe("Indexing files")
 
-    const standbyPartial = globeStatusPresentation({
+    const liveStandby = globeStatusPresentation({
       running: true,
       complete: false,
       chunkCount: 200,
       status: status("Standby", "Watcher active"),
     })
-    expect(standbyPartial.label).toBe("IDX Partial")
-    expect(standbyPartial.detail).toBe("Watcher active")
+    expect(liveStandby.label).toBe("IDX Standby")
+    expect(liveStandby.tone).toBe("muted")
+    expect(liveStandby.detail).toBeUndefined()
+    expect(liveStandby.title).toBe("Watcher active")
+
+    const stoppedPartial = globeStatusPresentation({
+      running: false,
+      complete: false,
+      chunkCount: 200,
+      partialReason: "HTTP 429 rate limit",
+      status: status("Standby", "Indexing files"),
+    })
+    expect(stoppedPartial.label).toBe("IDX Partial")
+    expect(stoppedPartial.tone).toBe("warning")
+    expect(stoppedPartial.detail).toBe("HTTP 429 rate limit")
+    expect(stoppedPartial.title).toContain("Indexing files")
+
+    const cachedPartial = globeStatusPresentation({
+      running: false,
+      complete: false,
+      chunkCount: 200,
+      status: status("Complete", "Indexed (200 chunks)"),
+    })
+    expect(cachedPartial.label).toBe("IDX Partial")
+    expect(cachedPartial.tone).toBe("warning")
+    expect(cachedPartial.detail).toBe("Indexed (200 chunks)")
   })
 
   it("labels complete with 0 chunks as IDX Complete, never Not indexed yet", () => {

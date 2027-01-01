@@ -746,4 +746,84 @@ describe("CodeIndexOrchestrator telemetry", () => {
     watcher.onBatchProgressUpdate.fire({ processedInBatch: 1, totalInBatch: 1 })
     expect(orchestrator.state).toBe("Indexed")
   })
+
+  test("cancelled follow-up scan after a partial scan never marks the store complete", async () => {
+    const setupPartial = async () => {
+      const partialCalls: Array<{ failedFiles: number; message?: string }> = []
+      const store = new Store(true) as Store & IVectorStore & { state: string }
+      store.state = "complete"
+      store.markIndexingPartial = async (opts: { failedFiles: number; message?: string }) => {
+        partialCalls.push(opts)
+        store.state = "partial"
+      }
+      store.markIndexingComplete = async () => {
+        store.completeCount += 1
+        store.state = "complete"
+      }
+      store.markIndexingIncomplete = async () => {
+        store.incompleteCount += 1
+        store.state = "incomplete"
+      }
+      let mode: "partial" | "mid" | "idle" = "partial"
+      const scanner = {
+        isCancelled: false,
+        async scanDirectory() {
+          if (mode === "partial") {
+            return {
+              stats: { processed: 2, skipped: 0 },
+              totalBlockCount: 4,
+              failedEmbeddingFiles: 1,
+              firstEmbeddingError: new Error("embed failed"),
+            }
+          }
+          if (mode === "mid") {
+            this.isCancelled = true
+          }
+          return { stats: { processed: 0, skipped: 0 }, totalBlockCount: 0, failedEmbeddingFiles: 0 }
+        },
+        cancel() {},
+        updateBatchSegmentThreshold() {},
+      }
+      const stateManager = new CodeIndexStateManager()
+      const orchestrator = new CodeIndexOrchestrator(
+        createConfig(),
+        stateManager,
+        "/tmp/ws",
+        { async clearCacheFile() {}, async flush() {} } as unknown as CacheManager,
+        store,
+        scanner as unknown as DirectoryScanner,
+        new Watcher() as unknown as IFileWatcher,
+      )
+      await orchestrator.startIndexing("manual")
+      expect(partialCalls).toHaveLength(1)
+      expect(store.completeCount).toBe(0)
+      expect(store.state).toBe("partial")
+      return {
+        store,
+        scanner,
+        orchestrator,
+        setMode: (next: "mid" | "idle") => {
+          mode = next
+        },
+      }
+    }
+
+    // Subcase 1: cancelIndexing before the follow-up scan starts.
+    const beforeStart = await setupPartial()
+    const cancelled = beforeStart.orchestrator.startIndexing("manual")
+    beforeStart.orchestrator.cancelIndexing()
+    await cancelled
+    expect(beforeStart.store.completeCount).toBe(0)
+    expect(beforeStart.store.state).toBe("partial")
+    expect(beforeStart.orchestrator.state).toBe("Standby")
+
+    // Subcase 2: scanner sets isCancelled mid-scan and reports 0 processed files.
+    const midScan = await setupPartial()
+    midScan.scanner.isCancelled = false
+    midScan.setMode("mid")
+    await midScan.orchestrator.startIndexing("manual")
+    expect(midScan.store.completeCount).toBe(0)
+    expect(midScan.store.state).toBe("partial")
+    expect(midScan.orchestrator.state).toBe("Standby")
+  })
 })

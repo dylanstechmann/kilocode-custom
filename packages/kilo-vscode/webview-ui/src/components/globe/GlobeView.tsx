@@ -50,6 +50,7 @@ import {
   cardScopePills,
   isVirtualFolderActionBlocked,
   kindLabelForDatabase,
+  normalizeFleetProfile,
   profilePresentation,
   reclaimablePill,
   shouldPollFleet,
@@ -486,6 +487,17 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
   }
 
   const tabIncludePaths = createMemo(() => currentTabOverride()?.includePaths ?? [])
+  const activeProfile = createMemo(() => {
+    const base = tabConfig?.importedBaseConfig().indexing
+    const override = currentTabOverride()
+    const model = override != null && "model" in override ? override.model : base?.model
+    const dimension = override != null && "dimension" in override ? override.dimension : base?.dimension
+    return normalizeFleetProfile({
+      provider: override?.provider ?? base?.provider ?? undefined,
+      modelId: model ?? undefined,
+      dimension: dimension ?? undefined,
+    })
+  })
 
   return (
     <div class="globe-view">
@@ -569,6 +581,8 @@ const GlobeView: Component<GlobeViewProps> = (props) => {
         <GlobeFleetBar
           databases={databases}
           subfolders={indexing.subfolders}
+          subfoldersLoaded={indexing.subfoldersLoaded}
+          profile={activeProfile}
           tabIncludePaths={tabIncludePaths}
           fleet={fleetJobs}
           maintenance={maintenanceSnap}

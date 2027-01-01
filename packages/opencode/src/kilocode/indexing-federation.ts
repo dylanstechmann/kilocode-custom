@@ -72,6 +72,7 @@ export type BatchResult = {
   plan: StorePlan
   ok: boolean
   hits: VectorStoreSearchResult[]
+  timedOut?: boolean
 }
 
 export type MergeOptions = {
@@ -123,11 +124,8 @@ export function mapPrefixToUnit(
 ): { match: boolean; prefix?: string } {
   if (!unitRelPath) return { match: true, prefix: directoryPrefix }
   if (!directoryPrefix) return { match: true, prefix: undefined }
-  const norm = directoryPrefix
-    .replaceAll("\\", "/")
-    .replace(/^(?:\.\/)+/, "")
-    .replace(/\/+$/, "")
-  if (!norm || norm === ".") return { match: true, prefix: undefined }
+  const norm = cleanPrefix(directoryPrefix)
+  if (!norm) return { match: true, prefix: undefined }
   if (norm === unitRelPath) return { match: true, prefix: undefined }
   if (norm.startsWith(`${unitRelPath}/`)) return { match: true, prefix: norm.slice(unitRelPath.length + 1) }
   if (unitRelPath.startsWith(`${norm}/`)) return { match: true, prefix: undefined }
@@ -283,13 +281,17 @@ function rePrefix(hit: VectorStoreSearchResult, unitRel: string): VectorStoreSea
 
 export function mergeHits(batches: BatchResult[], opts: MergeOptions): VectorStoreSearchResult[] {
   const covered = [
-    ...new Set(batches.filter((b) => b.ok && b.plan.kind === "folder" && b.plan.relPath).map((b) => b.plan.relPath)),
+    ...new Set(
+      batches
+        .filter((b) => b.ok && b.plan.kind === "folder" && b.plan.relPath && b.plan.complete)
+        .map((b) => b.plan.relPath),
+    ),
   ]
   const prefix = cleanPrefix(opts.directoryPrefix)
   const incl = opts.includePaths && opts.includePaths.length > 0 ? opts.includePaths : undefined
   const exts = opts.fileExtensions ? new Set(opts.fileExtensions) : undefined
   const seen = new Map<string, { hit: VectorStoreSearchResult; complete: boolean; seq: number }>()
-  const seqBox = { next: 0 }
+  let seq = 0
 
   for (const batch of batches) {
     if (!batch.ok) continue
@@ -307,7 +309,7 @@ export function mergeHits(batches: BatchResult[], opts: MergeOptions): VectorSto
       const key = [filePath, item.payload.startLine, item.payload.endLine, item.payload.codeChunk].join("\0")
       const prev = seen.get(key)
       if (!prev) {
-        seen.set(key, { hit: item, complete: batch.plan.complete, seq: seqBox.next++ })
+        seen.set(key, { hit: item, complete: batch.plan.complete, seq: seq++ })
         continue
       }
       if (item.score > prev.hit.score || (item.score === prev.hit.score && batch.plan.complete && !prev.complete)) {
@@ -334,7 +336,12 @@ export async function searchStores(
   const perTimeout = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : timeoutMs
   const lanes = Math.max(1, Math.min(opts.concurrency ?? DEFAULT_CONCURRENCY, opts.stores.length))
   const slots: Array<BatchResult | undefined> = []
-  const cursor = { next: 0 }
+  let cursor = 0
+  log.debug("federation plan summary", {
+    mode: "federate",
+    stores: opts.stores.length,
+    includePaths: opts.includePaths,
+  })
 
   const queryOne = async (plan: StorePlan): Promise<BatchResult> => {
     const input: SearchVectorInput = {
@@ -365,7 +372,7 @@ export async function searchStores(
       const raced = await Promise.race([base, gate.promise])
       if (raced === "timeout") {
         log.debug("federation store search timed out", { dbPath: plan.dbPath, timeoutMs: perTimeout })
-        return { plan, ok: false, hits: [] }
+        return { plan, ok: false, hits: [], timedOut: true }
       }
       return { plan, ok: raced.ok, hits: raced.hits }
     } finally {
@@ -376,15 +383,23 @@ export async function searchStores(
   await Promise.all(
     Array.from({ length: lanes }, async () => {
       for (;;) {
-        const idx = cursor.next++
+        const idx = cursor++
         if (idx >= opts.stores.length) return
-        slots[idx] = await queryOne(opts.stores[idx])
+        const plan = opts.stores[idx]
+        if (!plan) return
+        slots[idx] = await queryOne(plan)
       }
     }),
   )
 
-  return mergeHits(
-    slots.filter((s): s is BatchResult => Boolean(s)),
-    opts,
-  )
+  const batches = slots.filter((s): s is BatchResult => Boolean(s))
+  const failed = batches.filter((b) => !b.ok)
+  if (failed.length > 0) {
+    log.warn("federation search degraded", {
+      failed: failed.length,
+      timedOut: failed.filter((b) => b.timedOut).length,
+      relPaths: failed.slice(0, 20).map((b) => b.plan.relPath || b.plan.unitDir),
+    })
+  }
+  return mergeHits(batches, opts)
 }

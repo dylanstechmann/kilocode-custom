@@ -75,16 +75,40 @@ describe("globeStatusPresentation", () => {
     expect(empty.detail).toBeUndefined()
   })
 
-  it("labels partial regardless of running and Error with short IDX Error label while leaving global labels untouched", () => {
+  it("shows live labels for live scans and keeps IDX Partial only for non-live incomplete DBs", () => {
     const partialLive = globeStatusPresentation({
+      running: true,
+      complete: false,
+      chunkCount: 200,
+      partialReason: "Paused",
+      status: status("In Progress", "Indexing files"),
+    })
+    expect(partialLive.label).toBe("IDX 30% 3/10")
+    expect(partialLive.tone).toBe("warning")
+    expect(partialLive.detail).toBe("Indexing files")
+    expect(partialLive.title).toBe("Indexing files")
+
+    const liveStandby = globeStatusPresentation({
       running: true,
       complete: false,
       chunkCount: 200,
       status: status("Standby", "Watcher active"),
     })
-    expect(partialLive.label).toBe("IDX Partial")
-    expect(partialLive.tone).toBe("warning")
-    expect(partialLive.detail).toBe("Watcher active")
+    expect(liveStandby.label).toBe("IDX Standby")
+    expect(liveStandby.tone).toBe("muted")
+    expect(liveStandby.detail).toBeUndefined()
+
+    const stoppedPartial = globeStatusPresentation({
+      running: false,
+      complete: false,
+      chunkCount: 200,
+      partialReason: "Paused",
+      status: status("Standby", "Watcher active"),
+    })
+    expect(stoppedPartial.label).toBe("IDX Partial")
+    expect(stoppedPartial.tone).toBe("warning")
+    expect(stoppedPartial.detail).toBe("Paused")
+    expect(stoppedPartial.title).toBe("Paused\nWatcher active")
 
     const err = globeStatusPresentation({
       running: false,

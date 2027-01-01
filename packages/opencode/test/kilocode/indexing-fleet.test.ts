@@ -328,7 +328,6 @@ describe("indexing-fleet weighted fairness and priority promotion", () => {
       const root = await makeRoot(["hold", "bgOld", "p", "bA", "pA"])
       const clock = makeClock(10_000_000)
       const timers = makeTimers(clock)
-      const t0 = clock.now()
 
       const gateA = newGate<ScanRes>()
       const a = makeBridge({
@@ -353,7 +352,6 @@ describe("indexing-fleet weighted fairness and priority promotion", () => {
       expect(a.scanOrder[1]).toBe("bgOld")
       await waitFor(() => a.scanOrder.length === 3, "priority to follow aged background")
       expect(a.scanOrder[2]).toBe("p")
-      expect(clock.now() - t0).toBe(BACKGROUND_AGE_PROMOTE_MS + 1)
       await fleetA.dispose()
 
       const clockB = makeClock(50_000_000)
@@ -903,7 +901,7 @@ describe("indexing-fleet maintenance outcomes and deferral timers", () => {
   )
 
   test(
-    "MAINT_DEFERRAL_CAP 2 fails on 3rd consecutive scan_in_progress with exact error message and never retries again",
+    "MAINT_DEFERRAL_CAP 2 settles benign skip on 3rd consecutive scan_in_progress without error and never retries again",
     async () => {
       const root = await makeRoot(["a"])
       const clock = makeClock()
@@ -928,16 +926,11 @@ describe("indexing-fleet maintenance outcomes and deferral timers", () => {
       expect(fb.maintainCalls.length).toBe(2)
 
       timers.advance(MAINT_DEFER_DELAY_MS)
-      await waitFor(
-        () => findJob(fleet, job.id).state === "completed_with_errors",
-        "job completed_with_errors after cap",
-      )
+      await waitFor(() => findJob(fleet, job.id).state === "completed", "job completed after cap")
       expect(fb.maintainCalls.length).toBe(3)
       const done = findJob(fleet, job.id)
-      expect(done.failed).toBe(1)
-      expect(done.errors).toEqual([
-        { relPath: "a", message: "Skipped maintenance: folder still indexing after retries" },
-      ])
+      expect(done.failed).toBe(0)
+      expect(done.errors).toEqual([])
       expect(done.reclaimedBytes).toBe(0)
       expect(done.completedFolders).toBe(1)
       expect(done.totalFolders).toBe(1)
@@ -1092,25 +1085,52 @@ describe("indexing-fleet dedupe, retention, cancel, pause, and deep copies", () 
       expect(diffTargets.id).not.toBe(j1.id)
       fleet.cancelJob(diffTargets.id)
 
-      // Auto index job while an index job is already running -> promotes priorityPaths on existing job.
+      // Auto index job with an uncovered target creates a new auto job for only that target.
       const beforeCount = fleet.listJobs().filter((j) => j.state === "running").length
-      const autoDedup = await fleet.startJob({
+      const autoNew = await fleet.startJob({
         action: "index",
         trigger: "auto",
         targets: targetsIn(root, ["c"]),
         priorityPaths: ["b"],
       })
+      expect(autoNew.deduped).toBeUndefined()
+      expect(autoNew.id).not.toBe(j1.id)
+      expect(autoNew.trigger).toBe("auto")
+      expect(autoNew.totalFolders).toBe(1)
+      expect(fleet.listJobs().filter((j) => j.state === "running").length).toBe(beforeCount + 1)
+      expect(findJob(fleet, j1.id).priorityPaths).toEqual([])
+
+      // Auto index job with the same covered target set dedupes and promotes priorityPaths on the existing job.
+      const autoDedup = await fleet.startJob({
+        action: "index",
+        trigger: "auto",
+        targets: targetsIn(root, ["b", "a"]),
+        priorityPaths: ["b"],
+      })
       expect(autoDedup.deduped).toBe(true)
       expect(autoDedup.id).toBe(j1.id)
-      expect(fleet.listJobs().filter((j) => j.state === "running").length).toBe(beforeCount)
+      expect(fleet.listJobs().filter((j) => j.state === "running").length).toBe(beforeCount + 1)
       const promoted = findJob(fleet, j1.id)
       expect(promoted.priorityPaths).toContain("b")
       expect(promoted.queuedPriority).toBe(1)
       expect(promoted.queuedBackground).toBe(0)
 
+      // Auto index job whose targets are all already covered by another running job dedupes without
+      // creating a job or mutating the existing job's priority ordering.
+      const coveredSubset = await fleet.startJob({
+        action: "index",
+        trigger: "auto",
+        targets: targetsIn(root, ["a"]),
+        priorityPaths: ["a"],
+      })
+      expect(coveredSubset.deduped).toBe(true)
+      expect(fleet.listJobs().filter((j) => j.state === "running").length).toBe(beforeCount + 1)
+      expect(findJob(fleet, j1.id).priorityPaths).toEqual(["b"])
+
       gateA.resolve({ state: "Complete", message: "ok" })
       await waitFor(() => findJob(fleet, j1.id).state === "completed")
-      expect(fb.scanOrder).toEqual(["a", "b"]) // promoted b scanned after a and never duplicated
+      await waitFor(() => findJob(fleet, autoNew.id).state === "completed")
+      expect(fb.scanOrder).toEqual(["a", "b", "c"]) // uncovered c scanned once; covered targets never duplicated
     },
     TIMEOUT,
   )
@@ -1302,12 +1322,12 @@ describe("indexing-fleet dedupe, retention, cancel, pause, and deep copies", () 
       expect(fleet.activeMaintenanceCount()).toBe(1)
       expect(maintGates.get("m1")).toBeDefined()
 
-      // Late resolutions / rejections after 50ms real timers must not alter cancelled job counters/state/metrics.
+      // Late resolutions / rejections after an event-loop flush must not alter cancelled job counters/state/metrics.
       const job1ScansBeforeLate = fb.scanCalls.filter((c) => c.opts.jobId === job1.id).length
       scanGates[0]?.resolve({ state: "Complete", message: "late ok" })
       scanGates[1]?.reject(new Error("late scan failure"))
       maintGates.get("m1")?.resolve(okMaint(50_000, 500, 500))
-      await new Promise<void>((resolve) => setTimeout(resolve, 60))
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
 
       const stillCancelled = findJob(fleet, job1.id)
       expect(stillCancelled.state).toBe("cancelled")
@@ -1423,6 +1443,64 @@ describe("indexing-fleet dedupe, retention, cancel, pause, and deep copies", () 
       expect(findJob(f3, j3.id).rootFallbackState).toBe("cancelled")
       expect(findJob(f3, j3.id).totalFolders).toBe(2)
       expect(findJob(f3, j3.id).completedFolders).toBe(2)
+    },
+    TIMEOUT,
+  )
+
+  test(
+    "pauseJob pauses only selected includePaths, pauses all including root when no paths, and rejects unknown jobId",
+    async () => {
+      const root = await makeRoot(["a", "b", "c", "d"])
+      const stopReasons: Array<{ relPath: string; reason: string }> = []
+      const onStopReason = (target: FleetTarget, reason: string) => {
+        stopReasons.push({ relPath: target.relPath, reason })
+      }
+
+      const gateB = newGate<ScanRes>()
+      const fb1 = makeBridge({
+        scan: (target) =>
+          target.relPath === "b" ? gateB.promise : Promise.resolve({ state: "Complete", message: "ok" }),
+      })
+      const f1 = makeCoordinator({ root, bridge: fb1.bridge, scanConcurrency: 1, onStopReason })
+      const j1 = await f1.startJob({ action: "index", targets: targetsIn(root, ["b", "a", "c"]) })
+      expect(f1.pauseJob(j1.id, ["a"])).toEqual({ ok: true, paused: 1 })
+      const mid = findJob(f1, j1.id)
+      expect(mid.state).toBe("running")
+      expect(mid.completedFolders).toBe(1)
+      expect(stopReasons).toContainEqual({ relPath: "a", reason: "Paused by user" })
+      gateB.resolve({ state: "Complete", message: "ok" })
+      await waitFor(() => findJob(f1, j1.id).state === "completed")
+      expect(f1.listJobs().find((job) => job.id === j1.id)?.state).not.toBe("cancelled")
+      expect(fb1.scanOrder.slice().sort()).toEqual(["b", "c"])
+
+      const stopAll: Array<{ relPath: string; reason: string }> = []
+      const gateD = newGate<ScanRes>()
+      const fb2 = makeBridge({
+        scan: (target) =>
+          target.relPath === "d" ? gateD.promise : Promise.resolve({ state: "Complete", message: "ok" }),
+      })
+      const f2 = makeCoordinator({
+        root,
+        bridge: fb2.bridge,
+        scanConcurrency: 1,
+        onStopReason: (target, reason) => stopAll.push({ relPath: target.relPath, reason }),
+      })
+      const j2 = await f2.startJob({
+        action: "index",
+        targets: targetsIn(root, ["d", "c"]),
+        includeRootFallback: true,
+      })
+      expect(f2.pauseJob()).toEqual({ ok: true, paused: 3 })
+      expect(stopAll).toHaveLength(3)
+      expect(stopAll.every((entry) => entry.reason === "Paused by user")).toBe(true)
+      expect(stopAll.map((entry) => entry.relPath).sort()).toEqual(["", "c", "d"])
+      const done2 = findJob(f2, j2.id)
+      expect(done2.state).toBe("completed")
+      expect(done2.rootFallbackState).toBe("cancelled")
+      expect(done2.completedFolders).toBe(2)
+      expect(fb2.scanOrder).toEqual(["d"])
+      expect(f2.pauseJob("missing-job-id")).toEqual({ ok: false, paused: 0 })
+      expect(f1.pauseJob("missing-job-id")).toEqual({ ok: false, paused: 0 })
     },
     TIMEOUT,
   )

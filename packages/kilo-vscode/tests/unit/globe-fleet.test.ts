@@ -148,6 +148,58 @@ describe("globe-fleet payloads and polling predicate", () => {
     })
   })
 
+  it("uses OR-health across duplicate folder rows, so a later complete row covers an earlier partial row", () => {
+    const partial = db({
+      id: "a-partial",
+      includePaths: ["a"],
+      complete: false,
+      chunkCount: 10,
+      status: { state: "Standby", message: "Partial", processedFiles: 5, totalFiles: 10, percent: 50 },
+    })
+    const complete = db({ id: "a-complete", includePaths: ["a"], complete: true })
+    expect(missingOrPartialFolderPaths([partial, complete], ["a"])).toEqual([])
+    expect(missingOrPartialFolderPaths([complete, partial], ["a"])).toEqual([])
+    expect(fleetIndexMissingInput([partial, complete], ["a"])).toBeNull()
+  })
+
+  it("filters folder coverage by active embedding profile while keeping partial profiles and unknown profiles safe", () => {
+    const profileA = { provider: "openrouter" as const, modelId: "qwen/qwen3-embedding-8b", dimension: 4096 }
+    const profileB = { provider: "openai" as const, modelId: "text-embedding-3-small", dimension: 1536 }
+    const rows = [
+      db({ id: "a-db", includePaths: ["a"], provider: profileA.provider, modelId: profileA.modelId, dimension: 4096 }),
+      db({ id: "b-db", includePaths: ["b"], provider: profileB.provider, modelId: profileB.modelId, dimension: 1536 }),
+    ]
+
+    expect(missingOrPartialFolderPaths(rows, ["a", "b"], profileA)).toEqual(["b"])
+    expect(missingOrPartialFolderPaths(rows, ["a", "b"], profileB)).toEqual(["a"])
+    expect(missingOrPartialFolderPaths(rows, ["a", "b"])).toEqual([])
+    expect(missingOrPartialFolderPaths(rows, ["a", "b"], {})).toEqual([])
+    expect(missingOrPartialFolderPaths(rows, ["a", "b"], { provider: "openai" })).toEqual(["a"])
+    expect(missingOrPartialFolderPaths(rows, ["a", "b"], { modelId: "text-embedding-3-small" })).toEqual(["a"])
+    expect(missingOrPartialFolderPaths(rows, ["a", "b"], { dimension: 4096 })).toEqual(["b"])
+    expect(
+      missingOrPartialFolderPaths(rows, ["a", "b"], { provider: "openrouter", modelId: "qwen/qwen3-embedding-8b" }),
+    ).toEqual(["b"])
+
+    expect(fleetIndexMissingInput([], ["b"], undefined, profileB)).toEqual({
+      action: "index",
+      includePaths: ["b"],
+      includeRootFallback: false,
+      provider: "openai",
+      model: "text-embedding-3-small",
+      dimension: 1536,
+    })
+    expect(fleetIndexMissingInput(rows, ["a", "b"], ["a"], profileA)).toEqual({
+      action: "index",
+      includePaths: ["b"],
+      includeRootFallback: false,
+      provider: "openrouter",
+      model: "qwen/qwen3-embedding-8b",
+      dimension: 4096,
+      priorityPaths: ["a"],
+    })
+  })
+
   it("returns null for Index Missing when nothing is missing/partial and builds canonical payloads for others", () => {
     const complete = [db({ includePaths: ["a"] })]
     expect(fleetIndexMissingInput(complete, ["a"])).toBeNull()
@@ -155,6 +207,21 @@ describe("globe-fleet payloads and polling predicate", () => {
     expect(fleetIndexAllInput([])).toEqual({ action: "index", includeRootFallback: false })
     expect(fleetIndexAllInput(["z"])).toEqual({ action: "index", includeRootFallback: false, priorityPaths: ["z"] })
     expect(fleetCleanAllInput()).toEqual({ action: "clean" })
+    const profile = { provider: "openai" as const, modelId: "text-embedding-3-small", dimension: 1536 }
+    expect(fleetIndexAllInput(undefined, profile)).toEqual({
+      action: "index",
+      includeRootFallback: false,
+      provider: "openai",
+      model: "text-embedding-3-small",
+      dimension: 1536,
+    })
+    expect(fleetCleanAllInput(profile)).toEqual({
+      action: "clean",
+      provider: "openai",
+      model: "text-embedding-3-small",
+      dimension: 1536,
+    })
+    expect(fleetIndexAllInput(["a"], {})).toEqual({ action: "index", includeRootFallback: false, priorityPaths: ["a"] })
   })
 
   it("shouldPollFleet polls iff visible and any In Progress card, running job, or maintenance count > 0", () => {

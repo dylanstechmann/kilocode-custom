@@ -3745,11 +3745,16 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       return
     }
     this.vectorDbRequestSeq += 1
-    const body = buildFleetRequestBody(message)
-    if (!body) {
+    const built = buildFleetRequestBody(message)
+    if (!built) {
       await this.handleRequestVectorDatabases({ error: "Unsupported vector database fleet action." })
       return
     }
+    if (!built.ok) {
+      await this.handleRequestVectorDatabases({ error: built.error })
+      return
+    }
+    const body = built.body
     try {
       const res = await fetch(`${target.baseUrl}/indexing/databases/fleet`, {
         method: "POST",
@@ -3759,7 +3764,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
           "Content-Type": "application/json",
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(60_000),
       })
       if (!res.ok) throw new Error(await this.parseIndexingHttpError(res, "Fleet database action failed"))
       const result = (await res.json()) as {
@@ -3782,6 +3787,7 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       }
       scheduleVectorDbRefresh(this.vectorDbRefreshTimers, () => this.handleRequestVectorDatabases())
     } catch (error) {
+      console.warn("[Kilo New] KiloProvider: fleet database action request failed:", error)
       await this.handleRequestVectorDatabases({ error: getErrorMessage(error) || "Fleet database action failed" })
     }
   }
@@ -6177,8 +6183,10 @@ export class KiloProvider implements vscode.WebviewViewProvider, TelemetryProper
       await vscode.commands.executeCommand("kilo-code.new.openSubAgentViewer", forked.id, title, dir)
 
       const sidePrompt = [
-        "You are answering a side question (/btw) branched from the main conversation. Answer concisely and accurately, grounded in the forked context and read-only evidence.",
-        "You are in read-only ask mode: use read, grep, glob, read-only bash, webfetch, or websearch if needed to verify facts, and cite exact file paths/lines or URLs you actually checked. Do not modify files, mutate state, or attempt to spawn subagents.",
+        "You are answering a side question (/btw) branched from the main conversation.",
+        "Answer it concisely and accurately, grounded in the forked conversation and read-only evidence.",
+        "You are in read-only ask mode: inspect files or search when useful, cite exact file paths/lines or URLs you checked, and do not edit, write, mutate state, or spawn subagents.",
+        "After answering, end with one short line reminding the user where the main task left off and that you are ready to resume it.",
         "",
         "Side question:",
         question,

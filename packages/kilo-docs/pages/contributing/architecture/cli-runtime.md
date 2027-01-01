@@ -312,6 +312,10 @@ Source development can serve built Console assets from package output or build t
 | Empty VS Code window | Extension sets `KILO_DISABLE_CODEBASE_INDEXING=vscode-no-workspace`; bridge reports disabled status |
 | Embeddings | Supports Kilo, OpenAI, Ollama, OpenAI-compatible, Gemini, Mistral, Vercel AI Gateway, Bedrock, OpenRouter, and Voyage configuration |
 | Vector stores | Supports Qdrant and LanceDB |
+| Fleet coordinator | `indexing-fleet.ts` queues folder jobs with priority and background lanes, keeps the root fallback last, and runs deferrable maintenance |
+| Federation planner | `indexing-federation.ts` maps query prefixes to folder stores, plans search targets, and merges hits |
+| Maintenance RPCs | `indexing-worker-protocol.ts` defines compact, prune, and clean worker operations that reclaim space without retiring databases |
+| Database endpoints | `/indexing/databases` lists and creates databases; `/indexing/databases/action`, `/indexing/databases/merge`, and `/indexing/databases/fleet` mutate them; destructive indexing mutations require auth even when global auth is optional |
 
 ## Source map
 

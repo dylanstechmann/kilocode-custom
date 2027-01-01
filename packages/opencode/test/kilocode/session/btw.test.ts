@@ -131,6 +131,7 @@ it.instance(
 
     const result = yield* run.btw(question)
     expect(result.info.role).toBe("assistant")
+    expect(result.info.agent).toBe("ask")
     expect(result.info.sessionID).toBe(run.session.id)
     const notice = result.parts.find((part) => part.type === "text")
     expect(notice?.type === "text" && notice.text).toContain("BTW started in a separate forked session")
@@ -154,6 +155,7 @@ it.instance(
     const sideRequest = JSON.stringify(hits[1].body.messages)
     expect(sideRequest).toContain("Side question:")
     expect(sideRequest).toContain(question)
+    expect(sideRequest).toContain("ready to resume it")
 
     const answer = yield* pollWithTimeout(
       run.sessions.messages({ sessionID: fork.id }).pipe(

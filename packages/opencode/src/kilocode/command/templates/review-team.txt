@@ -8,7 +8,7 @@ $ARGUMENTS
 - Target scope comes from the arguments (PR number, branch comparison, commit range, or paths). If none, review the current uncommitted changes (git status, git diff, git diff --cached) using read-only bash git commands. If there are no local changes, ask what to review and stop.
 - For a PR target, fetch metadata and diff yourself with bash (`gh pr view <n>`, `gh pr diff <n>`) before dispatch: explore reviewers cannot run gh, pipes, redirects, or find. If gh fails or is unavailable, report it and ask for a local diff or branch range.
 - Reviewer selection is binary: full team or broad review of a large change (the default without lane narrowing) launches all 11 reviewers; a narrow request launches only the lanes covering it.
-- Reviewer lanes: rubric files live in reviewers/ of the installed review-team skill (roots: project .kilo/skills, .agents/skills, .claude/skills; global ~/.config/kilo/skills, ~/.agents/skills, ~/.claude/skills; here: /home/vscode/.agents/skills/review-team/reviewers/).
+- Reviewer lanes: rubric files live in reviewers/ of the installed review-team skill (roots: project .kilo/skills, .agents/skills, .claude/skills; global ~/.config/kilo/skills, ~/.agents/skills, ~/.claude/skills, including ~/.agents/skills/review-team/reviewers/).
   - correctness-reviewer.md — logic, control flow, edge cases, regressions, weak tests.
   - security-abuse-reviewer.md — auth, injection, secrets, trust boundaries, privacy, abuse.
   - architecture-reviewer.md — boundaries, layering, coupling, ownership, extension points.

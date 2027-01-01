@@ -269,6 +269,7 @@ function load(fleet: FleetJobSnapshot[] = [runningJob, finishedJob]) {
 const tabOverrides: Array<{ override: Record<string, unknown> | null | undefined; scopeId: string }> = []
 const [connected] = createSignal(true)
 const [tabPaths, setTabPaths] = createSignal(["packages/opencode"])
+const [tabProfile, setTabProfile] = createSignal<Record<string, unknown>>({})
 const root = document.createElement("div")
 document.body.appendChild(root)
 
@@ -326,7 +327,7 @@ try {
                 {
                   currentSessionID: () => "ses_1",
                   draftSessionID: () => undefined,
-                  sessionIndexing: () => ({ enabled: true, includePaths: tabPaths() }),
+                  sessionIndexing: () => ({ enabled: true, includePaths: tabPaths(), ...tabProfile() }),
                   sessions: () => [{ id: "ses_1", title: "Main tab" }],
                   setSessionIndexing: (override: Record<string, unknown> | null | undefined, scopeId: string) =>
                     tabOverrides.push({ override, scopeId }),
@@ -346,6 +347,22 @@ try {
 
   await Promise.resolve()
   load()
+  await Promise.resolve()
+
+  // Fleet bar loading state: folder catalog not loaded yet disables Index Missing & Partial.
+  const loadingBar = root.querySelector(".globe-fleet-bar") as HTMLElement
+  assert.ok(loadingBar)
+  const loadingMissing = btn(loadingBar, "Index Missing & Partial")
+  assert.equal(loadingMissing.disabled, true, "missing action disabled while workspace folders load")
+  loadingMissing.disabled = false
+  loadingMissing.click()
+  loadingMissing.disabled = true
+  await Promise.resolve()
+  assert.ok(
+    root.querySelector(".globe-banner")?.textContent?.includes("Loading workspace folders"),
+    "loading notice shown instead of completion claim",
+  )
+
   post({
     type: "workspaceSubfoldersLoaded",
     root: "/repo",
@@ -365,7 +382,7 @@ try {
   assert.equal(hasBtn(cardByName("live-partial-folder"), "Start"), false)
   assert.equal(hasBtn(cardByName("idle-partial-folder"), "Pause"), false)
   assert.equal(hasBtn(cardByName("root-fallback-db"), "Pause"), false)
-  assert.equal(cardByName("live-partial-folder").querySelector(".indexing-status-badge")?.textContent, "IDX Partial")
+  assert.equal(cardByName("live-partial-folder").querySelector(".indexing-status-badge")?.textContent, "IDX 25% 1/4")
   assert.equal(
     cardByName("idle-partial-folder").querySelector(".globe-status-detail")?.textContent,
     "Paused by user after timeout",
@@ -814,6 +831,21 @@ try {
     false,
     "Cancel closes merge drawer",
   )
+
+  // Active tab embedding profile flows from GlobeView into fleet actions.
+  sent.length = 0
+  setTabProfile({ provider: "openai", model: "other-embed", dimension: 1024 })
+  await Promise.resolve()
+  const profiledMissing = btn(fleetBar, "Index Missing & Partial")
+  assert.equal(profiledMissing.disabled, false, "profile mismatch re-enables Index Missing & Partial")
+  profiledMissing.click()
+  await Promise.resolve()
+  const profiledMsg = fleetMessages().at(-1)!
+  assert.equal(profiledMsg.action, "index")
+  assert.equal(profiledMsg.provider, "openai")
+  assert.equal(profiledMsg.model, "other-embed")
+  assert.equal(profiledMsg.dimension, 1024)
+  assert.ok(profiledMsg.includePaths?.includes("packages/opencode"))
 
   dispose()
   assert.equal(intervals.size, 0, "poll interval cleaned up on unmount")

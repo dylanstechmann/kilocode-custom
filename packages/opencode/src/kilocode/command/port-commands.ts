@@ -82,6 +82,7 @@ export function portCommands(): PortedCommand[] {
       description: "Ask a side question without interrupting the current task",
       agent: "ask",
       subtask: NO_SUBTASK,
+      // Template is a fallback/display only: SessionPrompt.command intercepts /btw server-side (owner-required fallback, do not delete).
       template: BTW,
     },
     {

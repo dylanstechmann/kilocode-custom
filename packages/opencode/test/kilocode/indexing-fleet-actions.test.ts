@@ -1287,7 +1287,7 @@ describe("Wave 2A KiloIndexing fleet bridge, actions, and discovery integration"
     }
   }, 30_000)
 
-  test("fleet cancel protects session-referenced units from cancelUnit and dispose", async () => {
+  test("fleet cancel requests cancelUnit for session-referenced unit while keeping it loaded and undisposed", async () => {
     const fx = await makeFixture({ folders: ["app", "other"], files: ["app/a.ts", "other/b.ts"] })
     await using _lanceTmp = fx.lanceTmp
     await using tmp = fx.tmp
@@ -1344,13 +1344,12 @@ describe("Wave 2A KiloIndexing fleet bridge, actions, and discovery integration"
           expect(cancelled.ok).toBe(true)
           expect(KiloIndexing.listFleetJobs().find((j) => j.id === jobId)?.state).toBe("cancelled")
 
-          // Bounded 100ms window for observer abort + lease release to propagate.
-          const deadline = Date.now() + 110
-          while (Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 20))
-          }
+          await poll(
+            async () => (cancelKeys.includes(appKey) ? true : undefined),
+            "referenced unit cancelUnit request never fired",
+          )
 
-          expect(cancelKeys).not.toContain(appKey)
+          expect(cancelKeys).toContain(appKey)
           expect(fake.disposeOf(appDir)).toBe(0)
           const protectedRow = must(
             (await KiloIndexing.listDatabases()).databases.find((d) => d.kind === "unit" && d.workspacePath === appDir),
@@ -1376,7 +1375,7 @@ describe("Wave 2A KiloIndexing fleet bridge, actions, and discovery integration"
             async () => (cancelKeys.includes(otherKey) ? true : undefined),
             "non-protected unit cancelUnit control call never fired",
           )
-          expect(cancelKeys).not.toContain(appKey)
+          expect(cancelKeys).toContain(appKey)
           expect(fake.disposeOf(appDir)).toBe(0)
         },
       })
@@ -1804,6 +1803,45 @@ describe("Wave 2A KiloIndexing fleet bridge, actions, and discovery integration"
       })
     } finally {
       spy.mockRestore()
+      await cleanupArtifacts()
+    }
+  }, 30_000)
+
+  test("fleet cancel/pause actions report unknown jobs and idle queues; invalid includePaths fails closed without queueing", async () => {
+    const fx = await makeFixture({ folders: ["app"], files: ["app/a.ts"] })
+    await using _lanceTmp = fx.lanceTmp
+    await using tmp = fx.tmp
+    const dir = tmp.path
+    try {
+      await provideTestInstance({
+        directory: dir,
+        fn: async () => {
+          const unknownCancel = await KiloIndexing.fleetDatabaseAction({ action: "cancel", jobId: "missing" })
+          expect(unknownCancel.ok).toBe(false)
+          expect(unknownCancel.message).toBe("Fleet job not found.")
+          const unknownPause = await KiloIndexing.fleetDatabaseAction({ action: "pause", jobId: "missing" })
+          expect(unknownPause.ok).toBe(false)
+          expect(unknownPause.message).toBe("Fleet job not found.")
+          const idleCancel = await KiloIndexing.fleetDatabaseAction({ action: "cancel" })
+          expect(idleCancel.ok).toBe(true)
+          expect(idleCancel.message).toBe("No running fleet jobs to cancel.")
+          const idlePause = await KiloIndexing.fleetDatabaseAction({ action: "pause" })
+          expect(idlePause.ok).toBe(true)
+          expect(idlePause.message).toBe("No running fleet jobs to pause.")
+
+          const before = KiloIndexing.listFleetJobs().length
+          const badIndex = await KiloIndexing.fleetDatabaseAction({ action: "index", includePaths: ["../outside"] })
+          expect(badIndex.ok).toBe(false)
+          expect(badIndex.message).toBe("No matching folders for the selected includePaths.")
+          expect(badIndex.job).toBeUndefined()
+          const badMaint = await KiloIndexing.fleetDatabaseAction({ action: "compact", includePaths: ["../outside"] })
+          expect(badMaint.ok).toBe(false)
+          expect(badMaint.message).toBe("No matching folders for the selected includePaths.")
+          expect(badMaint.job).toBeUndefined()
+          expect(KiloIndexing.listFleetJobs().length).toBe(before)
+        },
+      })
+    } finally {
       await cleanupArtifacts()
     }
   }, 30_000)

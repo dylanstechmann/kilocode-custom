@@ -1,5 +1,6 @@
 import { Effect } from "effect"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
+import { sanitizeShortError } from "@kilocode/kilo-indexing/engine"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceHttpApi } from "@/server/routes/instance/httpapi/api"
 import { denyUnsupportedKiloOperation } from "@/kilocode/account/http"
@@ -127,7 +128,8 @@ export const indexingHandlers = HttpApiBuilder.group(InstanceHttpApi, "indexing"
           return await mod.KiloIndexing.fleetDatabaseAction(ctx.payload)
         } catch (err) {
           const listed = await mod.KiloIndexing.listDatabases().catch(() => ({ databases: [] }))
-          return { ok: false, message: err instanceof Error ? err.message : String(err), databases: listed.databases }
+          const raw = err instanceof Error ? err.message : String(err)
+          return { ok: false, message: sanitizeShortError(raw) || "Fleet action failed", databases: listed.databases }
         }
       })
     })

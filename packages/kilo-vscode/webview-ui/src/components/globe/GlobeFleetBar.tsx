@@ -22,11 +22,14 @@ import {
   missingOrPartialFolderPaths,
   resolvePriorityInput,
   visibleFinishedJobs,
+  type FleetProfileFilter,
 } from "./globe-fleet"
 
 interface Props {
   databases: () => VectorDatabaseEntry[]
   subfolders: () => string[]
+  subfoldersLoaded: () => boolean
+  profile: () => FleetProfileFilter | undefined
   tabIncludePaths: () => string[]
   fleet: () => FleetJobSnapshot[]
   maintenance: () => MaintenanceQueueSnapshot
@@ -58,7 +61,9 @@ const GlobeFleetBar: Component<Props> = (props) => {
     const p = priority()
     return p.ok ? p.priorityPaths : undefined
   })
-  const missingCount = createMemo(() => missingOrPartialFolderPaths(props.databases(), props.subfolders()).length)
+  const missingCount = createMemo(
+    () => missingOrPartialFolderPaths(props.databases(), props.subfolders(), props.profile()).length,
+  )
   const runningJobs = createMemo(() => props.fleet().filter((job) => job.state === "running"))
   const finishedJobs = createMemo(() => visibleFinishedJobs(props.fleet(), dismissedIds()))
   const maintText = createMemo(() => maintenanceSummary(props.maintenance(), props.activeMaintenanceCount()))
@@ -69,19 +74,24 @@ const GlobeFleetBar: Component<Props> = (props) => {
     if (running === 0 && maint === 0) return "Idle"
     return `${running} fleet running · ${maint} maintenance active`
   })
-  const indexMissingTip = createMemo(() =>
-    missingCount() === 0
+  const indexMissingTip = createMemo(() => {
+    if (!props.subfoldersLoaded()) return "Loading workspace folders…"
+    return missingCount() === 0
       ? "All known workspace folders are complete with no error folders and no missing folder databases."
-      : `Queues incremental index for ${missingCount()} missing, partial, or error folder(s) only, without scanning the root fallback database. Uses the active workspace embedding profile.`,
-  )
+      : `Queues incremental index for ${missingCount()} missing, partial, or error folder(s) only, without scanning the root fallback database. Uses the active workspace embedding profile.`
+  })
 
   const submitIndexMissing = () => {
+    if (!props.subfoldersLoaded()) {
+      props.onNotice("Loading workspace folders…")
+      return
+    }
     const pri = priority()
     if (!pri.ok) {
       props.onNotice(pri.error)
       return
     }
-    const input = fleetIndexMissingInput(props.databases(), props.subfolders(), pri.priorityPaths)
+    const input = fleetIndexMissingInput(props.databases(), props.subfolders(), pri.priorityPaths, props.profile())
     if (!input) {
       props.onNotice("No missing or partial folders to index.")
       return
@@ -95,11 +105,11 @@ const GlobeFleetBar: Component<Props> = (props) => {
       props.onNotice(pri.error)
       return
     }
-    props.onFleetAction(fleetIndexAllInput(pri.priorityPaths))
+    props.onFleetAction(fleetIndexAllInput(pri.priorityPaths, props.profile()))
   }
 
   const submitCleanAll = () => {
-    props.onFleetAction(fleetCleanAllInput())
+    props.onFleetAction(fleetCleanAllInput(props.profile()))
   }
 
   const submitCancelAll = () => {
@@ -154,7 +164,7 @@ const GlobeFleetBar: Component<Props> = (props) => {
             <Button
               size="small"
               variant="primary"
-              disabled={props.busy() || Boolean(priorityError()) || missingCount() === 0}
+              disabled={!props.subfoldersLoaded() || props.busy() || Boolean(priorityError()) || missingCount() === 0}
               onClick={submitIndexMissing}
             >
               Index Missing & Partial

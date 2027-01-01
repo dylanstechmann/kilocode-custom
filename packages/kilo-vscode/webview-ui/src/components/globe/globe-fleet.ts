@@ -113,56 +113,109 @@ function folderRelPath(db: VectorDatabaseEntry): string | undefined {
   return (normalizeIncludePaths(db.includePaths) ?? [])[0]
 }
 
+export interface FleetProfileFilter {
+  provider?: VectorDatabaseEntry["provider"]
+  modelId?: string
+  dimension?: number
+}
+
+export function normalizeFleetProfile(profile?: FleetProfileFilter | null): FleetProfileFilter | undefined {
+  const provider = profile?.provider?.trim()
+  const modelId = profile?.modelId?.trim()
+  const dimension =
+    profile?.dimension !== undefined && Number.isFinite(profile.dimension) && profile.dimension > 0
+      ? Math.floor(profile.dimension)
+      : undefined
+  if (!provider && !modelId && dimension === undefined) return undefined
+  return {
+    ...(provider ? { provider: provider as VectorDatabaseEntry["provider"] } : {}),
+    ...(modelId ? { modelId } : {}),
+    ...(dimension !== undefined ? { dimension } : {}),
+  }
+}
+
+function matchesFleetProfile(db: VectorDatabaseEntry, profile: FleetProfileFilter | undefined): boolean {
+  if (!profile) return true
+  if (profile.provider && db.provider !== profile.provider) return false
+  if (profile.modelId && db.modelId.trim() !== profile.modelId) return false
+  if (profile.dimension !== undefined && db.dimension !== profile.dimension) return false
+  return true
+}
+
+function profileFields(profile: FleetProfileFilter | undefined): Partial<FleetDatabaseActionInput> {
+  if (!profile) return {}
+  return {
+    ...(profile.provider ? { provider: profile.provider } : {}),
+    ...(profile.modelId ? { model: profile.modelId } : {}),
+    ...(profile.dimension !== undefined ? { dimension: profile.dimension } : {}),
+  }
+}
+
 /**
- * Workspace-relative folder DB paths that are missing (no folder unit DB for a top-level subfolder),
- * incomplete, or in Error state. Never includes root DB or external DBs, and never ".".
+ * Workspace-relative folder DB paths that are missing (no matching-profile folder unit DB for a top-level
+ * subfolder), incomplete, or in Error state. A folder is covered when any matching row is healthy, so
+ * duplicate rows cannot hide a complete DB. With an active profile, rows for other embedding profiles do
+ * not cover the folder, and a partial profile only enforces its known/defined fields. Never includes root
+ * DB or external DBs, and never ".".
  */
 export function missingOrPartialFolderPaths(
   databases: readonly VectorDatabaseEntry[],
   subfolders: readonly string[],
+  profile?: FleetProfileFilter | null,
 ): string[] {
-  const existing = new Map<string, boolean>()
+  const filter = normalizeFleetProfile(profile)
+  const present = new Set<string>()
+  const healthy = new Set<string>()
   for (const db of databases) {
     const rel = folderRelPath(db)
-    if (!rel || existing.has(rel)) continue
-    existing.set(rel, db.complete && db.status.state !== "Error")
+    if (!rel) continue
+    present.add(rel)
+    if (!matchesFleetProfile(db, filter)) continue
+    if (db.complete && db.status.state !== "Error") healthy.add(rel)
   }
-  const out: string[] = []
-  for (const [rel, healthy] of existing) {
-    if (!healthy) out.push(rel)
+  const out = new Set<string>()
+  for (const rel of present) {
+    if (!healthy.has(rel)) out.add(rel)
   }
   for (const sub of subfolders) {
     const rel = normalizeIncludePaths([sub])?.[0]
-    if (rel && !existing.has(rel)) out.push(rel)
+    if (rel && !healthy.has(rel)) out.add(rel)
   }
-  return Array.from(new Set(out)).sort((a, b) => a.localeCompare(b))
+  return Array.from(out).sort((a, b) => a.localeCompare(b))
 }
 
 export function fleetIndexMissingInput(
   databases: readonly VectorDatabaseEntry[],
   subfolders: readonly string[],
   priorityPaths?: readonly string[],
+  profile?: FleetProfileFilter | null,
 ): FleetDatabaseActionInput | null {
-  const includePaths = missingOrPartialFolderPaths(databases, subfolders)
+  const resolved = normalizeFleetProfile(profile)
+  const includePaths = missingOrPartialFolderPaths(databases, subfolders, resolved)
   if (includePaths.length === 0) return null
   return {
     action: "index",
     includePaths,
     includeRootFallback: false,
+    ...profileFields(resolved),
     ...(priorityPaths && priorityPaths.length > 0 ? { priorityPaths: [...priorityPaths] } : {}),
   }
 }
 
-export function fleetIndexAllInput(priorityPaths?: readonly string[]): FleetDatabaseActionInput {
+export function fleetIndexAllInput(
+  priorityPaths?: readonly string[],
+  profile?: FleetProfileFilter | null,
+): FleetDatabaseActionInput {
   return {
     action: "index",
     includeRootFallback: false,
+    ...profileFields(normalizeFleetProfile(profile)),
     ...(priorityPaths && priorityPaths.length > 0 ? { priorityPaths: [...priorityPaths] } : {}),
   }
 }
 
-export function fleetCleanAllInput(): FleetDatabaseActionInput {
-  return { action: "clean" }
+export function fleetCleanAllInput(profile?: FleetProfileFilter | null): FleetDatabaseActionInput {
+  return { action: "clean", ...profileFields(normalizeFleetProfile(profile)) }
 }
 
 export function shouldPollFleet(input: {

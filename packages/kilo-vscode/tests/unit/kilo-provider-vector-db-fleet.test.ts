@@ -321,11 +321,44 @@ describe("KiloProvider vectorDatabaseFleet handler", () => {
         includeRootFallback: true,
       }),
     ).toEqual({
-      action: "clean",
-      includePaths: ["packages/a"],
-      model: "m",
-      dimension: 1024,
-      includeRootFallback: true,
+      ok: true,
+      body: {
+        action: "clean",
+        includePaths: ["packages/a"],
+        model: "m",
+        dimension: 1024,
+        includeRootFallback: true,
+      },
     })
+    expect(buildFleetRequestBody({ action: "index", includePaths: ["../outside"] })).toEqual({
+      ok: false,
+      error: "No matching folders for the selected includePaths.",
+    })
+    expect(buildFleetRequestBody({ action: "index", priorityPaths: ["../outside"] })).toEqual({
+      ok: false,
+      error: "No matching folders for the selected priorityPaths.",
+    })
+  })
+
+  it("rejects invalid non-empty includePaths or priorityPaths without POSTing a fleet request", async () => {
+    const f = makeFixture()
+    const originalFetch = globalThis.fetch
+    const urls: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      urls.push(`${init?.method ?? "GET"} ${String(input)}`)
+      return Response.json({ workspacePath: "/repo", lancedbDirectory: "/tmp/lance", totalDiskBytes: 0, databases: [] })
+    }) as typeof fetch
+    try {
+      for (const paths of [{ includePaths: ["../outside"] }, { priorityPaths: ["../outside"] }]) {
+        await f.globe.handleIndexingAndGlobeMessage({ type: "vectorDatabaseFleet", action: "index", ...paths })
+      }
+      expect(urls.some((url) => url.startsWith("POST ") && url.includes("/fleet"))).toBe(false)
+      const errors = f.loaded().map((message) => message.error)
+      expect(errors).toContain("No matching folders for the selected includePaths.")
+      expect(errors).toContain("No matching folders for the selected priorityPaths.")
+      expect(f.globe.vectorDbRefreshTimers.size).toBe(0)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
   })
 })

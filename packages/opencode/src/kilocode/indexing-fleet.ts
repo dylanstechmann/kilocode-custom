@@ -21,6 +21,8 @@ export const MAINT_DEFER_DELAY_MS = 2_000
 
 const JOB_RETENTION_MS = 30 * 60_000
 const FINISHED_MAP_CAP = 32
+const LIST_JOBS_RUNNING_CAP = 16
+const LIST_JOBS_FINISHED_CAP = 10
 const MAX_ERRORS = 20
 const EXCLUDED_DIRS = new Set(["node_modules", "vendor", "bower_components"])
 
@@ -375,13 +377,7 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
   const maintLimit =
     deps.maintenanceConcurrency && deps.maintenanceConcurrency > 0 ? Math.floor(deps.maintenanceConcurrency) : 1
   const now = deps.now ?? (() => Date.now())
-  const setTimerFn =
-    deps.setTimer ??
-    ((fn: () => void, ms: number): unknown => {
-      const h = setTimeout(fn, ms)
-      h.unref?.()
-      return h
-    })
+  const setTimerFn = deps.setTimer ?? ((fn: () => void, ms: number): unknown => setTimeout(fn, ms))
   const clearTimerFn = deps.clearTimer ?? ((h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>))
 
   const autoEnabled = deps.autoMaintenance !== undefined && deps.autoMaintenance.enabled !== false
@@ -451,11 +447,28 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
     job.state = job.errors.length > 0 || job.rootFallbackState === "error" ? "completed_with_errors" : "completed"
     job.completedAt = now()
     job.updatedAt = job.completedAt
+    log.info("fleet job finished", {
+      jobId: job.id,
+      action: job.action,
+      trigger: job.trigger,
+      state: job.state,
+      completedFolders: job.items.filter((item) => item.settled).length,
+      failed: job.failedCount,
+      reclaimedBytes: job.reclaimedBytes,
+    })
   }
 
   const recordError = (job: Job, relPath: string, message: unknown, isRoot = false) => {
+    const clean = sanitize(message)
     if (!isRoot) job.failedCount += 1
-    if (job.errors.length < MAX_ERRORS) job.errors.push({ relPath, message: sanitize(message) })
+    if (job.errors.length < MAX_ERRORS) job.errors.push({ relPath, message: clean })
+    log.warn("fleet job item failed", {
+      jobId: job.id,
+      action: job.action,
+      trigger: job.trigger,
+      relPath,
+      message: clean,
+    })
   }
 
   const settle = (item: Item) => {
@@ -521,7 +534,7 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
       ...(job.rootItem ? { rootFallbackState: job.rootFallbackState ?? "queued" } : {}),
       includeRootFallback: job.includeRootFallback,
     }
-    return structuredClone(snap)
+    return snap
   }
 
   const pruneJobs = () => {
@@ -716,7 +729,12 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
         job.updatedAt = now()
         return
       }
-      recordError(job, item.target.relPath, "Skipped maintenance: folder still indexing after retries")
+      log.info("fleet maintenance skipped: folder still indexing", {
+        jobId: job.id,
+        action: job.action,
+        trigger: job.trigger,
+        relPath: item.target.relPath,
+      })
       settle(item)
       return
     }
@@ -804,7 +822,7 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
     }
   }
 
-  const cancelOne = (job: Job, abortReason: string, stopReason: string): boolean => {
+  const cancelOne = (job: Job, reason: string): boolean => {
     if (job.state !== "running") return false
     job.state = "cancelled"
     job.completedAt = now()
@@ -824,8 +842,8 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
       interrupted.push(root)
     }
     for (const item of interrupted) {
-      safeStopReason(item.target, stopReason)
-      item.ac.abort(new Error(abortReason))
+      safeStopReason(item.target, reason)
+      item.ac.abort(new Error(reason))
     }
     return true
   }
@@ -873,10 +891,9 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
 
   const runAutoMaintenanceOnce = async (): Promise<FleetJobSnapshot | null> => {
     if (disposed) return null
-    const runningAuto = [...jobs.values()].some(
-      (job) => job.state === "running" && job.trigger === "auto" && job.action === "clean",
-    )
-    if (runningAuto || !deps.listAutoMaintenanceTargets) return null
+    const autoCleanRunning = () =>
+      [...jobs.values()].some((job) => job.state === "running" && job.trigger === "auto" && job.action === "clean")
+    if (autoCleanRunning() || !deps.listAutoMaintenanceTargets) return null
     let listed: FleetTarget[]
     try {
       listed = await deps.listAutoMaintenanceTargets()
@@ -884,11 +901,7 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
       log.warn("listAutoMaintenanceTargets failed", { err })
       return null
     }
-    if (disposed) return null
-    const stillRunning = [...jobs.values()].some(
-      (job) => job.state === "running" && job.trigger === "auto" && job.action === "clean",
-    )
-    if (stillRunning) return null
+    if (disposed || autoCleanRunning()) return null
     const folders = (listed ?? []).filter((target) => target.relPath !== "" && !target.isRootFallback)
     if (folders.length === 0) return null
     return startJob({ action: "clean", trigger: "auto", targets: folders, includeRootFallback: false })
@@ -904,7 +917,8 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
     pruneJobs()
     const trigger: FleetTrigger = input.trigger ?? "manual"
     const allTargets = input.targets ?? []
-    const nonRoot: FleetTarget[] = []
+    const autoIndex = trigger === "auto" && input.action === "index"
+    let nonRoot: FleetTarget[] = []
     const keys = new Set<string>()
     for (const target of allTargets) {
       if (target.relPath === "" || target.isRootFallback) continue
@@ -914,7 +928,7 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
       nonRoot.push(target)
     }
     const explicitRoot = allTargets.find((target) => target.relPath === "" || target.isRootFallback)
-    const hasRoot = input.includeRootFallback === true || explicitRoot !== undefined
+    const hasRoot = autoIndex ? false : input.includeRootFallback === true || explicitRoot !== undefined
     const priorityPaths = normalizePriorityPaths(input.priorityPaths)
 
     if (!disposed) {
@@ -932,12 +946,26 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
           pump()
           return snapshotOf(existing, true)
         }
-      } else if (trigger === "auto" && input.action === "index") {
-        const existing = [...jobs.values()].find((job) => job.state === "running" && job.action === "index")
+      } else if (autoIndex) {
+        const running = [...jobs.values()].filter((job) => job.state === "running" && job.action === "index")
+        const existing = running.find((job) => Boolean(job.rootItem) === hasRoot && sameTargets(job, keys))
         if (existing) {
           promote(existing, priorityPaths)
           pump()
           return snapshotOf(existing, true)
+        }
+        if (running.length > 0) {
+          const covered = new Set<string>()
+          for (const job of running) {
+            for (const item of job.items) covered.add(targetKeyOf(item.target))
+          }
+          const remaining = nonRoot.filter((target) => !covered.has(targetKeyOf(target)))
+          if (remaining.length === 0) {
+            const first = running.at(0)
+            if (first) return snapshotOf(first, true)
+          } else {
+            nonRoot = remaining
+          }
         }
       }
     }
@@ -991,16 +1019,60 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
     if (jobId !== undefined) {
       const job = jobs.get(jobId)
       if (!job) return { ok: false, cancelled: 0 }
-      if (cancelOne(job, "Fleet indexing cancelled", "Fleet indexing cancelled")) cancelled = 1
+      if (cancelOne(job, "Fleet indexing cancelled")) cancelled = 1
     } else {
       for (const job of [...jobs.values()]) {
         if (job.state !== "running") continue
-        if (cancelOne(job, "Fleet indexing cancelled", "Fleet indexing cancelled")) cancelled += 1
+        if (cancelOne(job, "Fleet indexing cancelled")) cancelled += 1
       }
     }
     sweepQueues()
     scheduleDeferTimer()
     return { ok: true, cancelled }
+  }
+
+  const pauseJob = (jobId?: string, relPaths?: string[]): { ok: boolean; paused: number } => {
+    if (jobId !== undefined && !jobs.has(jobId)) return { ok: false, paused: 0 }
+    const selected = normalizePriorityPaths(relPaths)
+    const all = selected.length === 0
+    const matches = (rel: string) => all || selected.some((sel) => rel === sel || rel.startsWith(`${sel}/`))
+    const interrupted: Item[] = []
+    const touched: Job[] = []
+    for (const job of jobs.values()) {
+      if (job.state !== "running") continue
+      if (jobId !== undefined && job.id !== jobId) continue
+      let changed = false
+      for (const item of job.items) {
+        if (item.settled || !matches(item.target.relPath)) continue
+        item.paused = true
+        item.settled = true
+        item.done = true
+        interrupted.push(item)
+        changed = true
+      }
+      const root = job.rootItem
+      if (root && !root.settled && (all || (root.target.relPath !== "" && matches(root.target.relPath)))) {
+        root.paused = true
+        root.settled = true
+        root.done = true
+        job.rootFallbackState = "cancelled"
+        interrupted.push(root)
+        changed = true
+      }
+      if (changed) {
+        job.updatedAt = now()
+        touched.push(job)
+      }
+    }
+    for (const item of interrupted) {
+      safeStopReason(item.target, "Paused by user")
+      item.ac.abort(new Error("Paused by user"))
+    }
+    sweepQueues()
+    scheduleDeferTimer()
+    for (const job of touched) finishJobIfDone(job)
+    pump()
+    return { ok: true, paused: interrupted.length }
   }
 
   const pauseTarget = (unitDir: string): void => {
@@ -1047,11 +1119,11 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
     const running = [...jobs.values()]
       .filter((job) => job.state === "running")
       .sort((a, b) => b.startedAt - a.startedAt || b.seq - a.seq)
-      .slice(0, 16)
+      .slice(0, LIST_JOBS_RUNNING_CAP)
     const finished = [...jobs.values()]
       .filter((job) => job.state !== "running")
       .sort((a, b) => (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt) || b.seq - a.seq)
-      .slice(0, 10)
+      .slice(0, LIST_JOBS_FINISHED_CAP)
     return [...running, ...finished].map((job) => snapshotOf(job))
   }
 
@@ -1097,7 +1169,7 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
     deferTimer = undefined
     deferAt = undefined
     for (const job of [...jobs.values()]) {
-      cancelOne(job, "Fleet indexing cancelled", "Fleet indexing cancelled")
+      cancelOne(job, "Fleet indexing cancelled")
     }
     priorityQueue.length = 0
     backgroundQueue.length = 0
@@ -1108,6 +1180,7 @@ export function createIndexingFleet(deps: CreateIndexingFleetOptions) {
   return {
     startJob,
     cancelJob,
+    pauseJob,
     pauseTarget,
     listJobs,
     getMaintenanceSnapshot,

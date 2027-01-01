@@ -1349,8 +1349,8 @@ export async function pruneVectorDatabase(input: {
   try {
     const openedTables = await withNativeLock(resolvedDb, "normal", async () => {
       const tables = await db.tableNames()
-      const table: any = tables.includes("vector") ? await db.openTable("vector") : undefined
-      const metaTable: any = tables.includes("metadata") ? await db.openTable("metadata") : undefined
+      const table = tables.includes("vector") ? await db.openTable("vector") : undefined
+      const metaTable = tables.includes("metadata") ? await db.openTable("metadata") : undefined
       if (table && typeof table.checkoutLatest === "function") await table.checkoutLatest()
       if (metaTable && typeof metaTable.checkoutLatest === "function") await metaTable.checkoutLatest()
       return { table, metaTable }

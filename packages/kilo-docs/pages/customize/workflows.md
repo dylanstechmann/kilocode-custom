@@ -62,7 +62,7 @@ You are helping submit a pull request...
 
 ### Reserved Names
 
-`goal` is reserved for [session goals](/docs/code-with-ai/agents/goals). A command named `goal` in your config or from a plugin is ignored under that name — Kilo reports a configuration warning and keeps `/goal` for its own command, but the command you defined is still reachable as `/goal:command`, the same way a skill that collides with a command is offered as `/name:skill`.
+`goal` and `btw` are reserved for [session goals](/docs/code-with-ai/agents/goals) and `/btw` side questions. A command named `goal` or `btw` in your config or from a plugin is ignored under that name — Kilo reports a configuration warning and keeps `/goal` and `/btw` for their own commands, but the command you defined is still reachable as `/goal:command` or `/btw:command`, the same way a skill that collides with a command is offered as `/name:skill`.
 
 ### Model and Reasoning Variant
 

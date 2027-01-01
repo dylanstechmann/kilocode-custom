@@ -88,7 +88,7 @@ For a fully local, zero-cost setup, combine **Ollama** (embeddings) with **Lance
 
 ### Status indicator
 
-The prompt input panel shows a compact indexing status indicator that reflects the current state (Standby / In Progress / Complete / Error) along with progress when scanning or embedding.
+The prompt input panel shows a compact indexing status indicator that reflects the current state (Standby / In Progress / Complete / Partial / Error) along with progress when scanning or embedding. **Partial** marks a non-live incomplete index that still has saved chunks and can be resumed; live scans show In Progress.
 
 {% /tab %}
 {% tab label="CLI" %}
@@ -164,7 +164,7 @@ For a fully local, zero-cost setup, combine **Ollama** (embeddings) with **Lance
 
 ### Status indicator
 
-When indexing is enabled, the CLI shows an indexing status badge at the bottom of the TUI in the form `IDX <state>` (for example `IDX In Progress 40% 120/300`, `IDX Complete`, `IDX Standby`, or `IDX Error <message>`).
+When indexing is enabled, the CLI shows an indexing status badge at the bottom of the TUI in the form `IDX <state>` (for example `IDX In Progress 40% 120/300`, `IDX Complete`, `IDX Partial`, `IDX Standby`, or `IDX Error <message>`).
 
 {% /tab %}
 {% /tabs %}
@@ -211,8 +211,13 @@ The interface shows real-time status:
 - **Standby**: Not running, awaiting configuration or paused
 - **In Progress**: Currently processing files (with a progress percentage and `processed/total` count)
 - **Complete**: Up-to-date and ready for searches
+- **Partial**: A non-live incomplete index that still has saved chunks; resumable. Live scans show In Progress instead
 - **Error**: Failed state, with an error message
 - **Disabled**: Indexing is turned off or not yet configured
+
+## Maintenance and storage
+
+Vector data is stored in per-folder databases and searches federate across the folder databases matching the active embedding profile. In Globe (VS Code), database cards and the **Fleet Controls** bar show disk usage, a reclaimable storage indicator, and background indexing and maintenance actions. **Compact**, **Prune**, and **Clean & Compact All** reclaim space or remove stale rows without retiring database definitions; workers stay live, and pruning alone does not compact old files on disk. Use **Clean & Compact All** to prune and compact matching non-root folder databases.
 
 ## How Files Are Processed
 
@@ -298,7 +303,7 @@ These advanced settings live under the `indexing` key and are exposed in the CLI
 ## Current Limitations
 
 - **File Size**: 1MB maximum per file
-- **Single Workspace**: One workspace at a time
+- **Per-folder databases**: Each workspace folder keeps its own vector database, and searches federate across matching folder databases
 - **Dependencies**: Requires an embedding provider, and — for Qdrant — a running Qdrant instance
 - **Language Coverage**: Optimal parsing is limited to Tree-sitter supported languages
 

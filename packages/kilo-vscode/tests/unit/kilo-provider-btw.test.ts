@@ -109,6 +109,7 @@ describe("KiloProvider /btw handler", () => {
   it("forks, strips kilo.goal, tags kilo.btw, opens the viewer, and prompts the fork with ask without touching main", async () => {
     const f = makeFixture()
     const execute = spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined)
+    execute.mockClear()
     try {
       await f.internal.handleSendBtw("ses_main", "  What does this function do?  ")
 
@@ -149,6 +150,8 @@ describe("KiloProvider /btw handler", () => {
         providerID?: unknown
       }
       expect(promptInput.parts[0]!.text).toContain("read-only")
+      expect(promptInput.parts[0]!.text).toContain("where the main task left off")
+      expect(promptInput.parts[0]!.text).toContain("spawn subagents")
       expect(promptInput.parts[0]!.text).toContain("What does this function do?")
       expect(promptInput.model).toBeUndefined()
       expect(promptInput.providerID).toBeUndefined()
@@ -185,6 +188,7 @@ describe("KiloProvider /btw handler", () => {
     const f = makeFixture({ promptError: new Error("prompt failed") })
     const execute = spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined)
     const error = spyOn(vscode.window, "showErrorMessage").mockResolvedValue(undefined)
+    execute.mockClear()
     try {
       await f.internal.handleSendBtw("ses_main", "question")
       expect(execute).toHaveBeenCalledTimes(1)
@@ -215,6 +219,8 @@ describe("KiloProvider /btw handler", () => {
       return Promise.resolve(list[0])
     }) as never)
     const execute = spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined)
+    pick.mockClear()
+    execute.mockClear()
     try {
       await f.internal.handleSendBtw("ses_main", "")
       expect(f.calls.list).toHaveLength(1)
@@ -233,6 +239,7 @@ describe("KiloProvider /btw handler", () => {
     const f = makeFixture({ listData: [session("main", 1, { orgId: "org-1" })] })
     const pick = spyOn(vscode.window, "showQuickPick").mockResolvedValue(undefined)
     const info = spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined)
+    pick.mockClear()
     try {
       await f.internal.handleSendBtw("ses_main", "")
       expect(pick).not.toHaveBeenCalled()
@@ -258,6 +265,9 @@ describe("KiloProvider /btw handler", () => {
     const execute = spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined)
     const info = spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined)
     const err2 = spyOn(vscode.window, "showErrorMessage").mockResolvedValue(undefined)
+    execute.mockClear()
+    info.mockClear()
+    err2.mockClear()
     try {
       await canceled.internal.handleSendBtw("ses_main", "")
       expect(execute).not.toHaveBeenCalled()
@@ -275,6 +285,7 @@ describe("KiloProvider /btw handler", () => {
     const f = makeFixture({ updateError: new Error("update failed") })
     const execute = spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined)
     const error = spyOn(vscode.window, "showErrorMessage").mockResolvedValue(undefined)
+    execute.mockClear()
     try {
       await f.internal.handleSendBtw("ses_main", "question")
       expect(error).toHaveBeenCalledWith("update failed")
@@ -317,6 +328,7 @@ describe("KiloProvider /btw handler", () => {
       },
     })
     const handler = spyOn(f.internal, "handleSendBtw").mockResolvedValue(undefined)
+    handler.mockClear()
     try {
       await listener.current?.({ type: "sendBtw", sessionID: "ses_target", text: "  exact question  " })
       expect(handler).toHaveBeenCalledTimes(1)

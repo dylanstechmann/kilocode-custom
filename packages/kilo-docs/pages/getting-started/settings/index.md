@@ -252,7 +252,7 @@ See [Sandboxing](/docs/getting-started/settings/sandboxing) for setup instructio
 
 Kilo Swarm lets a main session and its task descendants, including nested subagents, exchange messages on a shared board. It uses the existing Task tool, not a separate agent runtime. The board is not shared with unrelated sessions, even in the same repository or worktree.
 
-Kilo Swarm is on by default. Turn it off in the VS Code or JetBrains **Agent Behaviour** settings, or set `shared_agent_board` to `false` in `kilo.jsonc`.
+Kilo Swarm is on by default. Turn it off in the VS Code or JetBrains **Agent Behaviour** settings, or set `shared_agent_board` to `false` in `kilo.jsonc`. Run `/swarm` to launch several agents working in parallel on one task, each in its own conversation and collaborating through the shared board.
 
 Use it when agents can benefit from discoveries during work:
 

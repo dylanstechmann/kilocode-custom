@@ -31,6 +31,7 @@ export namespace Btw {
       "You are answering a side question (/btw) branched from the main conversation.",
       "Answer it concisely and accurately, grounded in the forked conversation and read-only evidence.",
       "You are in read-only ask mode: inspect files or search when useful, cite exact file paths/lines or URLs you checked, and do not edit, write, or run mutating commands.",
+      "After answering, end with one short line reminding the user where the main task left off and that you are ready to resume it.",
       "",
       "Side question:",
       question,
@@ -108,11 +109,10 @@ export namespace Btw {
               variant: input.variant ?? session.model.variant,
             }
           : { ...Provider.parseModel("local/btw"), variant: input.variant }
-      const agent = input.agent || session.agent || "ask"
       const info = Notice.assistant({
         sessionID: input.sessionID,
         parentID: input.messageID ?? MessageID.ascending(),
-        agent,
+        agent: "ask",
         model,
         path: { cwd: ctx.directory, root: ctx.worktree },
         time: Date.now(),

@@ -158,6 +158,19 @@ The `kilo console` command and its browser interface are deprecated and will be 
 | `/init` | Create/update AGENTS.md file for the project |
 | `/review` | Review code changes |
 | `/goal [objective \| pause \| resume \| clear]` | Start, pause, resume, or clear a [session goal](/docs/code-with-ai/agents/goals) |
+| `/goal:command` | Single-turn alias distinct from native `/goal`; pauses any active goal and finishes in one turn |
+| `/plan` | Plan carefully before implementing a task |
+| `/deep-plan` | Comprehensive implementation plan (aliases `/deep-planning`, `/deepplan`); plan-only by default writes `implementation_plan.md`, while `--implement` or `--now` runs it in the same turn |
+| `/review-team` | Run a parallel read-only reviewer fleet; single pass by default, iterate fixes only when asked |
+| `/boost` | Invoke the Boost multi-agent orchestrator for complex tasks |
+| `/swarm` | Run parallel agents that collaborate through a shared message board |
+| `/teamwork` | Invoke a team of agents to tackle large projects |
+| `/learn` | Reflect on recent work to capture reusable skills or rules |
+| `/exa-search` | Deep research powered by Exa across the web and literature |
+| `/web-research` | Search and read the live web with Exa, Brave, Jina, or Firecrawl before stating current facts |
+| `/btw <question>` | Ask a side question in a forked read-only `ask` session without touching the main prompt queue, goal, or status |
+
+`/btw` asks a side question in a forked read-only `ask` session without touching the main prompt queue, goal, or session status. In VS Code it opens a separate viewer; an empty `/btw` shows usage in the CLI/TUI and lists recent side questions in VS Code.
 
 ### Importing Claude Code and Codex Sessions
 

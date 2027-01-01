@@ -42,15 +42,28 @@ function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
   ;(timer as { unref?: () => void }).unref?.()
 }
 
+export type FleetRequestBody = { ok: true; body: FleetDatabaseActionInput } | { ok: false; error: string }
+
+function normalizePaths(value: unknown, label: string): { paths?: string[]; error?: string } {
+  const raw = Array.isArray(value) ? value : undefined
+  const paths = normalizeIncludePaths(strings(value))
+  if (raw && raw.length > 0 && (!paths || paths.length === 0)) {
+    return { error: `No matching folders for the selected ${label}.` }
+  }
+  return paths && paths.length > 0 ? { paths } : {}
+}
+
 /**
  * Whitelists webview -> host fleet message fields into a flat POST /indexing/databases/fleet body.
  * Returns null for unknown/unsupported action strings (never silently defaults to a job action).
  */
-export function buildFleetRequestBody(input: Record<string, unknown>): FleetDatabaseActionInput | null {
+export function buildFleetRequestBody(input: Record<string, unknown>): FleetRequestBody | null {
   const action = FLEET_ACTIONS.find((a) => a === input.action)
   if (!action) return null
-  const includePaths = normalizeIncludePaths(strings(input.includePaths))
-  const priorityPaths = normalizeIncludePaths(strings(input.priorityPaths))
+  const include = normalizePaths(input.includePaths, "includePaths")
+  if (include.error) return { ok: false, error: include.error }
+  const priority = normalizePaths(input.priorityPaths, "priorityPaths")
+  if (priority.error) return { ok: false, error: priority.error }
   const provider = PROVIDERS.find((p) => p === input.provider)
   const model = typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined
   const dimension =
@@ -59,14 +72,17 @@ export function buildFleetRequestBody(input: Record<string, unknown>): FleetData
       : undefined
   const jobId = typeof input.jobId === "string" && input.jobId.trim() ? input.jobId.trim() : undefined
   return {
-    action,
-    ...(includePaths && includePaths.length > 0 ? { includePaths } : {}),
-    ...(priorityPaths && priorityPaths.length > 0 ? { priorityPaths } : {}),
-    ...(provider ? { provider } : {}),
-    ...(model ? { model } : {}),
-    ...(dimension !== undefined ? { dimension } : {}),
-    ...(typeof input.includeRootFallback === "boolean" ? { includeRootFallback: input.includeRootFallback } : {}),
-    ...(jobId ? { jobId } : {}),
+    ok: true,
+    body: {
+      action,
+      ...(include.paths ? { includePaths: include.paths } : {}),
+      ...(priority.paths ? { priorityPaths: priority.paths } : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      ...(dimension !== undefined ? { dimension } : {}),
+      ...(typeof input.includeRootFallback === "boolean" ? { includeRootFallback: input.includeRootFallback } : {}),
+      ...(jobId ? { jobId } : {}),
+    },
   }
 }
 

@@ -1248,6 +1248,18 @@ describe("indexing-federation", () => {
         const uncovered = mergeHits([batch(plan("projA"), [], false), batch(plan("", "root"), rootHits)], baseOpts)
         expect(pathsOf(uncovered)).toContain("projA/shared.ts")
 
+        const partialFolder = mergeHits(
+          [
+            batch(plan("projA", "folder", { complete: false }), [
+              hit("partial", 0.7, "a.ts", { codeChunk: "PARTIAL" }),
+            ]),
+            batch(plan("", "root"), [hit("rootShared", 0.95, "projA/shared.ts")]),
+          ],
+          baseOpts,
+        )
+        expect(pathsOf(partialFolder)).toContain("projA/shared.ts")
+        expect(pathsOf(partialFolder)).toContain("projA/a.ts")
+
         const mixed = mergeHits(
           [
             batch(plan("projA"), [], true),

@@ -199,7 +199,8 @@ try {
   assert.equal(initial.get("standby-project")?.querySelector(".globe-status-detail"), null)
 
   const liveBadge = initial.get("active-project")?.querySelector(".indexing-status-badge")
-  assert.equal(liveBadge?.textContent, "IDX Partial")
+  assert.equal(liveBadge?.textContent, "IDX 25% 1/4")
+  assert.ok(liveBadge?.classList.contains("indexing-status-badge--warning"))
   assert.equal(initial.get("active-project")?.querySelector(".globe-status-detail")?.textContent, "Indexing files")
   assert.ok(btnByText(initial.get("active-project"), "Pause"))
   assert.equal(

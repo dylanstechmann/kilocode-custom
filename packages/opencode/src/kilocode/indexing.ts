@@ -2304,7 +2304,10 @@ export namespace KiloIndexing {
       : sessionID
         ? await AppRuntime.runPromise(
             resolveSessionIndexing(sessionID).pipe(Effect.provideService(InstanceRef, instance)),
-          ).catch(() => null)
+          ).catch((err) => {
+            log.warn("resolve session indexing override failed", { sessionID, err })
+            return null
+          })
         : null
   }
 
@@ -3250,10 +3253,10 @@ export namespace KiloIndexing {
 
   function releaseCancelledFleetUnit(hit: Cache, reason: string) {
     if (hit.disposed) return
-    if (hit.isDefault || hit.isDefaultConfig || unitReferencedByFreshScope(hit.key)) return
     void IndexingWorker.cancelUnit(hit.key, { timeoutMs: 5_000 }).catch((err) =>
       log.warn("fleet cancelUnit request failed", { err }),
     )
+    if (hit.isDefault || hit.isDefaultConfig || unitReferencedByFreshScope(hit.key)) return
     if (hit.entry?.current().state === "In Progress") {
       hit.retireWhenIdle = true
       return
@@ -4254,6 +4257,28 @@ export namespace KiloIndexing {
     return { ...listed, ok, message, ...(job ? { job } : {}) }
   }
 
+  function emptyFleetListing(): DatabaseListResult {
+    let workspacePath = ""
+    try {
+      workspacePath = path.resolve(Instance.current.directory)
+    } catch (err) {
+      log.warn("fleet listing workspace path unavailable", { err })
+    }
+    return {
+      workspacePath,
+      lancedbDirectory: "",
+      totalDiskBytes: 0,
+      workspaceDiskBytes: 0,
+      snapshotDiskBytes: 0,
+      externalDiskBytes: 0,
+      reclaimableBytes: 0,
+      databases: [],
+      fleet: [],
+      activeMaintenanceCount: 0,
+      maintenance: { queued: 0, running: 0, items: [] },
+    }
+  }
+
   function dbMatchesProfile(
     u: VectorDatabaseInfo,
     p: { provider: EmbedderProvider; modelId?: string; dimension?: number },
@@ -4640,18 +4665,30 @@ export namespace KiloIndexing {
 
   async function runFleetCancelPause(input: FleetDatabaseActionInput): Promise<FleetActionResult> {
     const workspaceDir = path.resolve(Instance.current.directory)
-    let cancelled = 0
-    for (const entry of coordinatorsForWorkspace(workspaceDir)) {
-      cancelled += entry.coordinator.cancelJob(input.jobId).cancelled
+    const entries = coordinatorsForWorkspace(workspaceDir)
+    let ok = entries.length > 0 || input.jobId === undefined
+    let done = 0
+    let message: string
+    if (input.action === "cancel") {
+      for (const entry of entries) {
+        const res = entry.coordinator.cancelJob(input.jobId)
+        if (!res.ok) ok = false
+        done += res.cancelled
+      }
+      if (!ok) message = "Fleet job not found."
+      else message = done > 0 ? "Cancelled remaining queue." : "No running fleet jobs to cancel."
+    } else {
+      const normalized = normalizeIncludePaths(input.includePaths)
+      for (const entry of entries) {
+        const res = entry.coordinator.pauseJob(input.jobId, normalized)
+        if (!res.ok) ok = false
+        done += res.paused
+      }
+      if (!ok) message = "Fleet job not found."
+      else message = done > 0 ? "Paused remaining queue." : "No running fleet jobs to pause."
     }
-    const message =
-      input.action === "pause"
-        ? "Paused remaining queue."
-        : cancelled > 0
-          ? "Cancelled remaining queue."
-          : "No running fleet jobs to cancel."
     const listed = await listDatabases()
-    return actionDone(listed, true, message)
+    return actionDone(listed, ok, message)
   }
 
   async function runFleetMaintenanceAction(
@@ -4660,6 +4697,10 @@ export namespace KiloIndexing {
     fctx: FleetActionCtx,
   ): Promise<FleetActionResult> {
     const { workspaceDir, storageRoot, lancedbDir, baseline, profile, coordinator } = fctx
+    const normalized = normalizeIncludePaths(input.includePaths)
+    if (input.includePaths && input.includePaths.length > 0 && (!normalized || normalized.length === 0)) {
+      return actionDone(await listDatabases(), false, "No matching folders for the selected includePaths.")
+    }
     const discovered = await discoverVectorDatabases({
       cacheDirectory: storageRoot,
       lancedbDirectory: lancedbDir,
@@ -4677,7 +4718,7 @@ export namespace KiloIndexing {
         d.modelId === profile.modelId &&
         d.dimension === profile.dimension,
     )
-    const normalizedInc = normalizeIncludePaths(input.includePaths) ?? []
+    const normalizedInc = normalized ?? []
     if (normalizedInc.length > 0) {
       const { units: specs } = resolveSubfolderUnits(workspaceDir, normalizedInc, baseline)
       const selected = specs.map((s) => s.relPath).filter(Boolean)
@@ -4720,12 +4761,16 @@ export namespace KiloIndexing {
   ): Promise<FleetActionResult> {
     const { workspaceDir, storageRoot, lancedbDir, baseline, profile, coordinator } = fctx
     const includeRootFallback = input.includeRootFallback === true
-    const normalizedInc = normalizeIncludePaths(input.includePaths) ?? []
-    const explicit = normalizedInc.length > 0
+    const normalizedInc = normalizeIncludePaths(input.includePaths)
+    if (input.includePaths && input.includePaths.length > 0 && (!normalizedInc || normalizedInc.length === 0)) {
+      return actionDone(await listDatabases(), false, "No matching folders for the selected includePaths.")
+    }
+    const selected = normalizedInc ?? []
+    const explicit = selected.length > 0
     let skipped: string[] = []
     let folderTargets: FleetTarget[]
     if (explicit) {
-      const resolved = resolveSubfolderUnits(workspaceDir, normalizedInc, baseline)
+      const resolved = resolveSubfolderUnits(workspaceDir, selected, baseline)
       skipped = [...new Set(resolved.missing)]
       folderTargets = resolved.units
         .filter((s) => s.relPath.length > 0)
@@ -4787,8 +4832,9 @@ export namespace KiloIndexing {
   }
 
   export async function fleetDatabaseAction(input: FleetDatabaseActionInput): Promise<FleetActionResult> {
-    const initial = await listDatabases()
+    let initial: DatabaseListResult | undefined
     try {
+      initial = await listDatabases()
       if (input.action === "cancel" || input.action === "pause") return await runFleetCancelPause(input)
       const instance = Instance.current
       const workspaceDir = path.resolve(instance.directory)
@@ -4808,9 +4854,12 @@ export namespace KiloIndexing {
           `Cannot resolve embedding dimension for "${provider}/${modelId || "default"}". Set an explicit dimension.`,
         )
       }
+      const normalizedInc = normalizeIncludePaths(input.includePaths)
+      const invalidInc = Boolean(
+        input.includePaths && input.includePaths.length > 0 && (!normalizedInc || normalizedInc.length === 0),
+      )
       const autoMaintenance =
-        (input.action === "index" || input.action === "rescan") &&
-        (normalizeIncludePaths(input.includePaths)?.length ?? 0) === 0
+        (input.action === "index" || input.action === "rescan") && !invalidInc && (normalizedInc?.length ?? 0) === 0
       const coordinator = getOrCreateFleetCoordinator({
         instance,
         workspaceDir,
@@ -4835,10 +4884,11 @@ export namespace KiloIndexing {
       return await runFleetIndexAction(action, input, fctx)
     } catch (err) {
       log.warn("fleetDatabaseAction failed", { err, action: input.action })
-      const listed = await listDatabases().catch((listErr) => {
-        log.warn("listDatabases after fleet action error failed", { listErr })
-        return initial
-      })
+      const listed =
+        (await listDatabases().catch((listErr) => {
+          log.warn("listDatabases after fleet action error failed", { listErr })
+          return initial ?? emptyFleetListing()
+        })) ?? emptyFleetListing()
       const raw = err instanceof Error ? err.message : String(err)
       return actionDone(listed, false, sanitizeShortError(raw) || raw || "Fleet action failed")
     }

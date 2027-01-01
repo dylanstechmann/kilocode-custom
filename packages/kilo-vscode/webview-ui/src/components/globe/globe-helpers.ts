@@ -7,25 +7,48 @@ function shortLine(text: string, max = 120): string {
   return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean
 }
 
-export function globeStatusPresentation(
-  db: Pick<VectorDatabaseEntry, "running" | "complete" | "chunkCount" | "status"> &
-    Partial<Pick<VectorDatabaseEntry, "partialReason">>,
-): { label: string; tone: "muted" | "warning" | "success" | "error"; detail?: string; title?: string } {
+type StatusDb = Pick<VectorDatabaseEntry, "running" | "complete" | "chunkCount" | "status"> &
+  Partial<Pick<VectorDatabaseEntry, "partialReason">>
+
+function isNonLivePartial(db: StatusDb): boolean {
+  return !db.running && db.status.state !== "In Progress" && !db.complete && db.chunkCount > 0
+}
+
+function partialPresentation(db: StatusDb, reason: string, message: string): { detail: string; title: string } {
+  const detail = shortLine(reason || message || `Partial index (${db.chunkCount.toLocaleString()} chunks, resumable)`)
+  const title = reason && message && message !== reason ? `${reason}\n${message}` : reason || message || detail
+  return { detail, title }
+}
+
+function liveDetail(state: VectorDatabaseEntry["status"]["state"], message: string): { detail?: string } {
+  return state === "In Progress" && message ? { detail: shortLine(message) } : {}
+}
+
+export function globeStatusPresentation(db: StatusDb): {
+  label: string
+  tone: "muted" | "warning" | "success" | "error"
+  detail?: string
+  title?: string
+} {
   const message = db.status.message.trim()
   const reason = (db.partialReason ?? "").trim()
   if (db.status.state === "Error") {
     const detail = shortLine(reason || message || "Indexing error")
     return { label: "IDX Error", tone: "error", detail, title: reason || message || detail }
   }
-  if (!db.complete && db.chunkCount > 0) {
-    const detail = shortLine(reason || message || `Partial index (${db.chunkCount.toLocaleString()} chunks, resumable)`)
-    const title = reason && message && message !== reason ? `${reason}\n${message}` : reason || message || detail
-    return { label: "IDX Partial", tone: "warning", detail, title }
+  if (isNonLivePartial(db)) {
+    const partial = partialPresentation(db, reason, message)
+    return { label: "IDX Partial", tone: "warning", ...partial }
   }
   if (db.complete && db.chunkCount === 0) {
     return { label: "IDX Complete", tone: "success", title: message || "Indexed (0 chunks)" }
   }
-  return { label: formatIndexingLabel(db.status), tone: indexingTone(db.status), title: message || undefined }
+  return {
+    label: formatIndexingLabel(db.status),
+    tone: indexingTone(db.status),
+    ...liveDetail(db.status.state, message),
+    title: message || undefined,
+  }
 }
 
 export function formatDiskBytes(bytes: number): string {
